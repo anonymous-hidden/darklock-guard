@@ -1,285 +1,213 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <style>html,body{background:#0a0a0f!important;color-scheme:dark}</style>
-    <meta name="color-scheme" content="dark">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Pricing - DarkLock Security</title>
-    <meta name="description" content="DarkLock pricing update: Pro is coming soon. For now, all features are free.">
-    <link rel="stylesheet" href="/site/css/style.css">
-    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
-    <script src="/js/global-theme.js"></script>
-    <script src="/js/theme-effects.js"></script>
-    <link rel="stylesheet" href="/css/darklock-fx.css">
-    <script src="/js/darklock-fx.js" defer></script>
+    <title>Pricing — Darklock</title>
+    <meta name="description" content="Darklock pricing. Core protection is free. Pro billing launches soon — Pro features are currently free for everyone. Enterprise unlocks multi-server moderation.">
+    <meta name="theme-color" content="#0b0d12">
+    <link rel="canonical" href="https://darklock.net/site/pricing">
+    <link rel="icon" type="image/png" href="/site/images/darklock-logo.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Sora:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/site/css/site.css?v=20260705">
+    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="">
+    <script src="/js/global-theme.js"></script>
 </head>
 <body>
-    <!-- Animated Background -->
-    <div class="animated-bg">
-        <div class="gradient-orb orb-1"></div>
-        <div class="gradient-orb orb-2"></div>
-        <div class="gradient-orb orb-3"></div>
-    </div>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <div class="site-bg" aria-hidden="true"></div>
 
-    <!-- Navigation -->
-    <nav class="navbar">
-        <div class="nav-container">
+    <header class="nav" id="siteNav">
+        <div class="nav-inner">
             <a href="/site/" class="nav-brand">
-                <div class="brand-icon">
-                    <i class="fas fa-shield-halved"></i>
-                </div>
-                <span class="brand-text">DarkLock</span>
+                <img src="/site/images/darklock-logo.png" alt="" width="28" height="28">
+                Darklock
             </a>
-            
-            <div class="nav-menu" id="navMenu">
-                <a href="/site/features" class="nav-link">Features</a>
-                <a href="/site/security" class="nav-link">Security</a>
-                <a href="/site/pricing" class="nav-link active">Pricing</a>
-                <a href="/site/documentation" class="nav-link">Docs</a>
-                <a href="/platform/status" class="nav-link">Status</a>
-                <a href="/platform" class="nav-link">Platform</a>
-            </div>
-            
-            <div class="nav-actions">
-                <a href="/login?next=/dashboard" class="btn btn-ghost">
-                    <i class="fas fa-rocket"></i>
-                    <span>Dashboard</span>
-                </a>
-                <a href="/site/pricing?notice=free" class="btn btn-primary" id="upgradeTopBtn">
-                    <i class="fas fa-credit-card"></i>
-                    <span>Pro Coming Soon</span>
-                </a>
-            </div>
-            
-            <button class="nav-toggle" id="navToggle" aria-label="Toggle menu">
-                <span></span>
-                <span></span>
-                <span></span>
-            </button>
+            <nav class="nav-links" id="navLinks" aria-label="Main">
+                <a href="/site/features">Features</a>
+                <a href="/site/pricing" class="active">Pricing</a>
+                <a href="/site/docs">Docs</a>
+                <a href="/site/support">Support</a>
+                <a href="/platform/status">Status</a>
+                <a href="/dashboard">Dashboard</a>
+                <a href="/invite" class="nav-cta js-invite">Add Darklock</a>
+            </nav>
+            <button class="nav-toggle" id="navToggle" aria-expanded="false" aria-controls="navLinks">Menu</button>
         </div>
-    </nav>
+    </header>
 
-    <!-- Page Header -->
-    <section class="page-header" style="padding: calc(100px + var(--space-3xl)) 0 var(--space-2xl);">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge">Pricing</span>
-                <h1 class="section-title">Simple Plans for Discord Security</h1>
-                <p class="section-subtitle">Pro plan is coming soon! For now, all features are free.</p>
-                <div id="freeNotice" class="feature-card" style="max-width:900px;margin:1.25rem auto 0;padding:1rem 1.25rem;border:1px solid var(--accent-primary);background:rgba(107,70,255,.12)">
-                    <strong style="color:var(--accent-primary)">Pro plan is coming soon! For now, all features are free.</strong>
+    <main id="main">
+        <section class="page-head">
+            <div class="container">
+                <span class="kicker">Pricing</span>
+                <h1>Start free. Upgrade when it matters.</h1>
+                <p>Core protection costs nothing. Pro billing hasn't launched yet, so Pro features are currently free for everyone. Enterprise unlocks the full multi-server network.</p>
+            </div>
+        </section>
+
+        <section class="section" style="padding-top:0.5rem">
+            <div class="container">
+                <div class="notice-banner" id="freeNotice" hidden>
+                    Pro billing is not live yet — every Pro feature is currently free. Add Darklock and use them today.
                 </div>
-            </div>
-        </div>
-    </section>
 
-    <!-- Pricing Section -->
-    <section id="pricing" class="pricing-section">
-        <div class="container">
-            <div class="pricing-grid">
-                <!-- Free Plan -->
-                <div class="pricing-card dl-glow-card">
-                    <div class="plan-header">
-                        <h3 class="plan-name">Free</h3>
-                        <div class="plan-price">
-                            <span class="price">$0</span>
-                            <span class="period">/month</span>
-                        </div>
-                        <p class="plan-description">Core protection for communities getting started.</p>
+                <div class="plans reveal">
+                    <div class="plan">
+                        <h3>Free</h3>
+                        <div class="plan-price">$0</div>
+                        <p class="plan-desc">Essential protection for a single community.</p>
+                        <ul class="plan-list">
+                            <li>Anti-raid and anti-spam</li>
+                            <li>Anti-phishing filtering</li>
+                            <li>Verification gate</li>
+                            <li>Moderation commands and logs</li>
+                            <li>Welcome messages and auto-roles</li>
+                            <li>Web dashboard</li>
+                        </ul>
+                        <a href="/invite" class="btn btn-ghost btn-full js-invite">Add Darklock</a>
                     </div>
-                    <ul class="plan-features">
-                        <li><i class="fas fa-check"></i> Anti-spam protection</li>
-                        <li><i class="fas fa-check"></i> Anti-raid detection</li>
-                        <li><i class="fas fa-check"></i> Basic moderation tools</li>
-                        <li><i class="fas fa-check"></i> Welcome messages</li>
-                        <li><i class="fas fa-check"></i> Auto-roles</li>
-                        <li><i class="fas fa-check"></i> Advanced command access (temporarily free)</li>
-                        <li><i class="fas fa-check"></i> Analytics command access (temporarily free)</li>
-                    </ul>
-                    <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-outline btn-block">Get Started Free</a>
-                </div>
-                
-                <!-- Pro Plan -->
-                <div class="pricing-card dl-glow-card featured">
-                    <div class="popular-badge">Pro</div>
-                    <div class="plan-header">
-                        <h3 class="plan-name">Pro</h3>
-                        <div class="plan-price">
-                            <span class="price">Coming</span>
-                            <span class="period">soon</span>
-                        </div>
-                        <p class="plan-description">Pro billing is not live yet. All Pro-level features are currently unlocked for everyone.</p>
+
+                    <div class="plan featured">
+                        <span class="plan-tag">Currently free for everyone</span>
+                        <h3>Pro</h3>
+                        <div class="plan-price">$5 <small>/mo when billing launches</small></div>
+                        <p class="plan-desc">Advanced protection for growing servers. Billing isn't live yet — use it free today.</p>
+                        <ul class="plan-list">
+                            <li>Everything in Free</li>
+                            <li>Anti-nuke and webhook protection</li>
+                            <li>Advanced automod (<code>/automod</code>)</li>
+                            <li>Ticket and appeal systems</li>
+                            <li>Server backups and analytics</li>
+                            <li>Modmail, schedules and trust scores</li>
+                        </ul>
+                        <a href="/invite" class="btn btn-primary btn-full js-invite">Use Pro free today</a>
                     </div>
-                    <ul class="plan-features">
-                        <li><i class="fas fa-check"></i> Everything in Free</li>
-                        <li><i class="fas fa-check"></i> Pro-gated bot commands (currently free)</li>
-                        <li><i class="fas fa-check"></i> Anti-nuke and webhook protection commands</li>
-                        <li><i class="fas fa-check"></i> Anti-phishing and automod command access</li>
-                        <li><i class="fas fa-check"></i> Server backup and analytics commands</li>
-                        <li><i class="fas fa-check"></i> Modmail, schedule, and trust score commands</li>
-                        <li><i class="fas fa-check"></i> Paid billing will be enabled in a future update</li>
-                    </ul>
-                    <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-primary btn-block">Use Free Features Now</a>
-                </div>
 
-                <!-- Enterprise Plan -->
-                <div class="pricing-card dl-glow-card">
-                    <div class="plan-header">
-                        <h3 class="plan-name">DarkLock Enterprise</h3>
-                        <div class="plan-price">
-                            <span class="price">$50</span>
-                            <span class="period">/month</span>
-                        </div>
-                        <p class="plan-description">Full access to every feature, command, and future addition.</p>
+                    <div class="plan">
+                        <h3>Enterprise</h3>
+                        <div class="plan-price">$50 <small>/mo</small></div>
+                        <p class="plan-desc">Full multi-server moderation for networks and large communities.</p>
+                        <ul class="plan-list">
+                            <li>Everything in Pro</li>
+                            <li>Multi-server moderation and sync</li>
+                            <li>Shared threat intelligence</li>
+                            <li>Network watchlist and audit log</li>
+                            <li>Role-based dashboard access</li>
+                            <li>Priority support</li>
+                        </ul>
+                        <a href="/payment" class="btn btn-ghost btn-full">Get Enterprise</a>
                     </div>
-                    <ul class="plan-features">
-                        <li><i class="fas fa-check"></i> Everything in Pro</li>
-                        <li><i class="fas fa-check"></i> Advanced analytics dashboard</li>
-                        <li><i class="fas fa-check"></i> Voice monitoring &amp; channel access control</li>
-                        <li><i class="fas fa-check"></i> Trust score system</li>
-                        <li><i class="fas fa-check"></i> Scheduled announcements</li>
-                        <li><i class="fas fa-check"></i> XP &amp; leaderboard system</li>
-                        <li><i class="fas fa-check"></i> Early access to beta features &amp; apps</li>
-                        <li><i class="fas fa-check"></i> Priority support</li>
-                    </ul>
-                    <a href="/payment" class="btn btn-outline btn-block"><i class="fas fa-crown"></i> Get Enterprise - $50/mo</a>
                 </div>
             </div>
-        </div>
-    </section>
+        </section>
 
-    <!-- FAQ Section -->
-    <section class="faq-section" style="padding: var(--space-4xl) 0;">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge">FAQ</span>
-                <h2 class="section-title">Frequently Asked Questions</h2>
+        <section class="section">
+            <div class="container-narrow">
+                <div class="section-head center reveal">
+                    <span class="kicker">FAQ</span>
+                    <h2>Common questions</h2>
+                </div>
+                <div class="faq reveal">
+                    <details>
+                        <summary>Is Pro really free right now?</summary>
+                        <div class="faq-body">Yes. Pro billing hasn't launched, so every Pro-level feature is unlocked for all servers. When billing goes live, we'll give clear notice before anything changes.</div>
+                    </details>
+                    <details>
+                        <summary>What happens when Pro billing launches?</summary>
+                        <div class="faq-body">You'll be able to subscribe from the dashboard. Until then there's nothing to set up, cancel or pay for.</div>
+                    </details>
+                    <details>
+                        <summary>How does Enterprise billing work?</summary>
+                        <div class="faq-body">Enterprise is billed monthly through Stripe checkout. You can manage or cancel the subscription at any time from the billing portal.</div>
+                    </details>
+                    <details>
+                        <summary>Do I need Enterprise for one server?</summary>
+                        <div class="faq-body">No. Enterprise exists for people running multiple servers who want synchronized moderation. A single community is fully covered by Free and Pro features.</div>
+                    </details>
+                    <details>
+                        <summary>What payment methods are accepted?</summary>
+                        <div class="faq-body">Payments are processed by Stripe, which supports major credit and debit cards.</div>
+                    </details>
+                </div>
             </div>
-            
-            <div class="faq-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: var(--space-lg); max-width: 1000px; margin: 0 auto;">
-                <div class="feature-card">
-                    <h4 style="color: var(--accent-primary); margin-bottom: var(--space-sm);">Can I upgrade from the dashboard?</h4>
-                    <p style="color: var(--text-secondary);">Not yet. Pro billing is coming soon, and all features are currently free for everyone.</p>
-                </div>
-                
-                <div class="feature-card">
-                    <h4 style="color: var(--accent-primary); margin-bottom: var(--space-sm);">How do I upgrade my plan?</h4>
-                    <p style="color: var(--text-secondary);">You do not need to upgrade right now. Pro plan is coming soon, and all features are free.</p>
-                </div>
-                
-                <div class="feature-card">
-                    <h4 style="color: var(--accent-primary); margin-bottom: var(--space-sm);">What payment methods are accepted?</h4>
-                    <p style="color: var(--text-secondary);">Billing is not active yet. Stripe checkout will be enabled when Pro officially launches.</p>
-                </div>
-                
-                <div class="feature-card">
-                    <h4 style="color: var(--accent-primary); margin-bottom: var(--space-sm);">Can I cancel anytime?</h4>
-                    <p style="color: var(--text-secondary);">There is nothing to cancel right now because all features are free during this pre-launch period.</p>
-                </div>
-            </div>
-        </div>
-    </section>
+        </section>
 
-    <!-- CTA Section -->
-    <section class="cta-section">
-        <div class="container">
-            <div class="cta-content">
-                <h2>Start Protecting Your Server Today</h2>
-                <p>Get started now. Pro plan is coming soon, and all features are currently free.</p>
-                <div class="cta-buttons">
-                    <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-primary btn-lg">
-                        <i class="fas fa-plus"></i>
-                        <span>Add to Discord Free</span>
-                    </a>
-                    <a href="/site/pricing?notice=free" class="btn btn-outline btn-lg" id="ctaProSoonBtn">
-                        <i class="fas fa-clock"></i>
-                        <span>Pro Coming Soon</span>
-                    </a>
+        <section class="cta">
+            <div class="container reveal">
+                <h2>Protect your server today</h2>
+                <p>Add Darklock free — every current feature included while Pro billing is in pre-launch.</p>
+                <div class="hero-actions">
+                    <a href="/invite" class="btn btn-primary btn-lg js-invite">Add Darklock</a>
+                    <a href="/site/features" class="btn btn-ghost btn-lg">See all features</a>
                 </div>
             </div>
-        </div>
-    </section>
+        </section>
+    </main>
 
-    <!-- Footer -->
     <footer class="footer">
         <div class="container">
             <div class="footer-grid">
-                <div class="footer-brand">
-                    <a href="/site/" class="brand-link">
-                        <div class="brand-icon">
-                            <i class="fas fa-shield-halved"></i>
-                        </div>
-                        <span>DarkLock</span>
+                <div>
+                    <a href="/site/" class="footer-brand">
+                        <img src="/site/images/darklock-logo.png" alt="" width="26" height="26">
+                        Darklock
                     </a>
-                    <p>Security tools for Discord communities that need stronger moderation and protection controls.</p>
-                    <div class="social-links">
-                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" aria-label="Discord"><i class="fab fa-discord"></i></a>
-                    </div>
+                    <p class="footer-tagline">Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals — from one dashboard.</p>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Product</h4>
                     <ul>
                         <li><a href="/site/features">Features</a></li>
                         <li><a href="/site/pricing">Pricing</a></li>
-                        <li><a href="/login?next=/dashboard">Dashboard</a></li>
                         <li><a href="/site/add-bot">Add Bot</a></li>
+                        <li><a href="/dashboard">Dashboard</a></li>
                     </ul>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Resources</h4>
                     <ul>
-                        <li><a href="/site/documentation">Documentation</a></li>
+                        <li><a href="/site/docs">Documentation</a></li>
                         <li><a href="/platform/status">Status</a></li>
                         <li><a href="/site/bug-reports">Bug Reports</a></li>
-                        <li><a href="/site/support">Support</a></li>
-                    </ul>
-                </div>
-                
-                <div class="footer-links">
-                    <h4>Legal</h4>
-                    <ul>
-                        <li><a href="/site/privacy">Privacy Policy</a></li>
-                        <li><a href="/site/terms">Terms of Service</a></li>
-                        <li><a href="/site/security">Security</a></li>
                         <li><a href="/site/sitemap">Sitemap</a></li>
                     </ul>
                 </div>
+                <div class="footer-col">
+                    <h4>Community</h4>
+                    <ul>
+                        <li><a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener">Support Server</a></li>
+                        <li><a href="/site/support">Support</a></li>
+                        <li><a href="/invite" class="js-invite">Add to Discord</a></li>
+                    </ul>
+                </div>
+                <div class="footer-col">
+                    <h4>Legal</h4>
+                    <ul>
+                        <li><a href="/site/privacy">Privacy</a></li>
+                        <li><a href="/site/terms">Terms</a></li>
+                        <li><a href="/site/security">Security</a></li>
+                    </ul>
+                </div>
             </div>
-            
             <div class="footer-bottom">
-                <p>&copy; 2026 DarkLock. All rights reserved.</p>
+                <span>&copy; <span id="siteYear">2026</span> Darklock. All rights reserved.</span>
+                <span>Not affiliated with Discord Inc.</span>
             </div>
         </div>
     </footer>
 
+    <script src="/site/js/site.js?v=20260705"></script>
     <script>
-        function showProSoonNotice(e) {
-            if (e) e.preventDefault();
-            alert('Pro plan is coming soon! For now, all features are free.');
-        }
-
-        document.getElementById('navToggle').addEventListener('click', function() {
-            document.getElementById('navMenu').classList.toggle('active');
-            this.classList.toggle('active');
-        });
-
-        const noticeParam = new URLSearchParams(window.location.search).get('notice');
-        if (noticeParam === 'free') {
-            showProSoonNotice();
-        }
-
-        const upgradeTopBtn = document.getElementById('upgradeTopBtn');
-        if (upgradeTopBtn) upgradeTopBtn.addEventListener('click', showProSoonNotice);
-
-        const ctaProSoonBtn = document.getElementById('ctaProSoonBtn');
-        if (ctaProSoonBtn) ctaProSoonBtn.addEventListener('click', showProSoonNotice);
+        // Show the free-period banner when redirected from /site/payment (?notice=free)
+        (function () {
+            'use strict';
+            if (new URLSearchParams(window.location.search).get('notice') === 'free') {
+                var el = document.getElementById('freeNotice');
+                if (el) el.hidden = false;
+            }
+        })();
     </script>
 </body>
 </html>

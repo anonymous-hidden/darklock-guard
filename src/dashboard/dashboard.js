@@ -678,6 +678,11 @@ DarkLock`
             res.redirect('/platform/status');
         });
 
+        // Canonical bug report page: redirect legacy static URL to the styled site page.
+        this.app.get('/site/bug-report.html', (req, res) => {
+            res.redirect('/site/bug-reports');
+        });
+
         // Static files
         // Serve the marketing website under /site to avoid asset path conflicts with dashboard
         this.app.use('/site', express.static(path.join(process.cwd(), 'website')));
@@ -2711,12 +2716,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         // Registration route
         this.app.post('/api/auth/register', this.registerUser.bind(this));
         
-        // Serve static website pages
+        // Bug report page: canonical version lives at /site/bug-reports.
         this.app.get('/bug-report', (req, res) => {
-            res.sendFile(path.join(__dirname, '../website/bug-report.html'));
+            res.redirect('/site/bug-reports');
         });
+        // Registration page (website/ lives at the project root, not under src/)
         this.app.get('/register', (req, res) => {
-            res.sendFile(path.join(__dirname, '../website/register.html'));
+            res.sendFile(path.join(process.cwd(), 'website', 'register.html'));
         });
 
         // Error handler

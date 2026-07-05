@@ -1,403 +1,437 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <style>html,body{background:#0a0a0f!important;color-scheme:dark}</style>
-    <meta name="color-scheme" content="dark">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Features - DarkLock Security</title>
-    <meta name="description" content="Explore all the powerful security features DarkLock offers to protect your Discord server.">
-    <link rel="stylesheet" href="/site/css/style.css">
-    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
-    <script src="/js/global-theme.js"></script>
-    <script src="/js/theme-effects.js"></script>
-    <link rel="stylesheet" href="/css/darklock-fx.css">
-    <script src="/js/darklock-fx.js" defer></script>
+    <title>Features — Darklock</title>
+    <meta name="description" content="Everything Darklock does: anti-raid, anti-nuke, anti-phishing, anti-spam, verification, tickets, appeals, moderation logs and multi-server moderation.">
+    <meta name="theme-color" content="#0b0d12">
+    <link rel="canonical" href="https://darklock.net/site/features">
+    <link rel="icon" type="image/png" href="/site/images/darklock-logo.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Sora:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/site/css/site.css?v=20260705">
+    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="">
+    <script src="/js/global-theme.js"></script>
 </head>
 <body>
-    <!-- Animated Background -->
-    <div class="animated-bg">
-        <div class="gradient-orb orb-1"></div>
-        <div class="gradient-orb orb-2"></div>
-        <div class="gradient-orb orb-3"></div>
-    </div>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <div class="site-bg" aria-hidden="true"></div>
 
-    <!-- Navigation -->
-    <nav class="navbar">
-        <div class="nav-container">
+    <header class="nav" id="siteNav">
+        <div class="nav-inner">
             <a href="/site/" class="nav-brand">
-                <div class="brand-icon">
-                    <i class="fas fa-shield-halved"></i>
-                </div>
-                <span class="brand-text">DarkLock</span>
+                <img src="/site/images/darklock-logo.png" alt="" width="28" height="28">
+                Darklock
             </a>
-            
-            <div class="nav-menu" id="navMenu">
-                <a href="/site/features" class="nav-link active">Features</a>
-                <a href="/site/security" class="nav-link">Security</a>
-                <a href="/site/pricing" class="nav-link">Pricing</a>
-                <a href="/site/documentation" class="nav-link">Docs</a>
-                <a href="/platform/status" class="nav-link">Status</a>
-                <a href="/platform" class="nav-link">Platform</a>
-            </div>
-            
-            <div class="nav-actions">
-                <a href="https://admin.darklock.net/dashboard" class="btn btn-ghost">
-                    <i class="fas fa-rocket"></i>
-                    <span>Dashboard</span>
-                </a>
-                <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-primary">
-                    <i class="fas fa-plus"></i>
-                    <span>Add to Discord</span>
-                </a>
-            </div>
-            
-            <button class="nav-toggle" id="navToggle" aria-label="Toggle menu">
-                <span></span>
-                <span></span>
-                <span></span>
-            </button>
+            <nav class="nav-links" id="navLinks" aria-label="Main">
+                <a href="/site/features" class="active">Features</a>
+                <a href="/site/pricing">Pricing</a>
+                <a href="/site/docs">Docs</a>
+                <a href="/site/support">Support</a>
+                <a href="/platform/status">Status</a>
+                <a href="/dashboard">Dashboard</a>
+                <a href="/invite" class="nav-cta js-invite">Add Darklock</a>
+            </nav>
+            <button class="nav-toggle" id="navToggle" aria-expanded="false" aria-controls="navLinks">Menu</button>
         </div>
-    </nav>
+    </header>
 
-    <!-- Page Header -->
-    <section class="page-header" style="padding: calc(100px + var(--space-3xl)) 0 var(--space-3xl);">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge">Features</span>
-                <h1 class="section-title">Powerful Security Features</h1>
-                <p class="section-subtitle">Everything you need to protect and manage your Discord community</p>
+    <main id="main">
+        <section class="page-head">
+            <div class="container">
+                <span class="kicker">Features</span>
+                <h1>Everything Darklock does</h1>
+                <p>Layered security, clean moderation tools and the ability to run every server you own as one network. Enable what you need — each system works on its own.</p>
             </div>
-        </div>
-    </section>
+        </section>
 
-    <!-- Security Features -->
-    <section class="features-section">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge"><i class="fas fa-shield-halved"></i> Security</span>
-                <h2 class="section-title">Security & Protection</h2>
-            </div>
-            
-            <div class="features-grid">
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-shield-halved"></i>
-                    </div>
-                    <h3>Anti-Raid Protection</h3>
-                    <p>Detect and prevent coordinated attacks with advanced join rate monitoring and automatic lockdown.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Real-time threat detection</li>
-                        <li><i class="fas fa-check"></i> Auto-lockdown triggers</li>
-                        <li><i class="fas fa-check"></i> Account age filtering</li>
-                    </ul>
+        <!-- Security systems -->
+        <section class="section" id="security">
+            <div class="container">
+                <div class="section-head reveal">
+                    <span class="kicker">Security</span>
+                    <h2>Protection layers</h2>
                 </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-ban"></i>
-                    </div>
-                    <h3>Anti-Spam System</h3>
-                    <p>Stop message flooding and spam bots with advanced pattern recognition and rate limiting.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Duplicate detection</li>
-                        <li><i class="fas fa-check"></i> Rate limiting</li>
-                        <li><i class="fas fa-check"></i> Bot spam prevention</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-link-slash"></i>
-                    </div>
-                    <h3>Anti-Phishing</h3>
-                    <p>Protect members from malicious links with real-time URL scanning and threat intelligence.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> URL reputation checking</li>
-                        <li><i class="fas fa-check"></i> Known scam detection</li>
-                        <li><i class="fas fa-check"></i> Nitro scam blocking</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-bomb"></i>
-                    </div>
-                    <h3>Anti-Nuke Protection</h3>
-                    <p>Prevent server destruction with automatic detection and rollback of mass deletions.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Mass delete prevention</li>
-                        <li><i class="fas fa-check"></i> Role change detection</li>
-                        <li><i class="fas fa-check"></i> Automatic rollback</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-user-secret"></i>
-                    </div>
-                    <h3>Alt Account Detection</h3>
-                    <p>Identify suspicious accounts and potential ban evaders with automated profiling.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Account age analysis</li>
-                        <li><i class="fas fa-check"></i> Pattern matching</li>
-                        <li><i class="fas fa-check"></i> Suspicious behavior flags</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-user-check"></i>
-                    </div>
-                    <h3>Verification System</h3>
-                    <p>Require verification before granting access to prevent bot attacks.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> CAPTCHA challenges</li>
-                        <li><i class="fas fa-check"></i> Button verification</li>
-                        <li><i class="fas fa-check"></i> Custom requirements</li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-    </section>
 
-    <!-- Moderation Features -->
-    <section class="features-section" style="background: var(--bg-secondary);">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge"><i class="fas fa-gavel"></i> Moderation</span>
-                <h2 class="section-title">Moderation Tools</h2>
-            </div>
-            
-            <div class="features-grid">
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-gavel"></i>
+                <div class="feature-row reveal">
+                    <div class="feature-copy">
+                        <span class="kicker">Anti-Raid</span>
+                        <h3>Coordinated joins, contained</h3>
+                        <p>Darklock tracks join velocity, account age and naming patterns. When a wave hits, it quarantines the accounts and can lock the server until the raid passes.</p>
+                        <ul class="feature-points">
+                            <li>Join-rate thresholds you control</li>
+                            <li>Quarantine-first response — reversible by design</li>
+                            <li>Automatic lockdown and release</li>
+                            <li>Manage with <code>/automod</code> or the dashboard</li>
+                        </ul>
                     </div>
-                    <h3>Comprehensive Moderation</h3>
-                    <p>Full suite of moderation commands with detailed logging and case management.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Kick, ban, timeout</li>
-                        <li><i class="fas fa-check"></i> Warning system</li>
-                        <li><i class="fas fa-check"></i> Case history</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-robot"></i>
+                    <div class="feature-visual">
+                        <div class="dc" role="img" aria-label="Discord mockup of an anti-raid alert">
+                            <div class="dc-head"><span class="dc-hash">#</span> raid-alerts</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 8:12 PM</span></div>
+                                        <div class="dc-embed red">
+                                            <div class="dc-embed-title">Raid contained</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>Joins</label><b>38 in 8s</b></div>
+                                                <div class="dc-field"><label>Action</label><b>Quarantine</b></div>
+                                                <div class="dc-field"><label>Risk Level</label><b>High</b></div>
+                                                <div class="dc-field"><label>Case ID</label><b>#1487</b></div>
+                                            </div>
+                                        </div>
+                                        <div class="dc-actions">
+                                            <button class="dc-btn primary" tabindex="-1">Review</button>
+                                            <button class="dc-btn success" tabindex="-1">Approve</button>
+                                            <button class="dc-btn" tabindex="-1">Deny</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
-                    <h3>Auto-Moderation</h3>
-                    <p>Automated content filtering and rule enforcement with customizable triggers.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Word filters</li>
-                        <li><i class="fas fa-check"></i> Link blocking</li>
-                        <li><i class="fas fa-check"></i> Custom rules</li>
-                    </ul>
                 </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-scroll"></i>
-                    </div>
-                    <h3>Audit Logging</h3>
-                    <p>Complete audit trails with searchable logs and export capabilities.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> All actions logged</li>
-                        <li><i class="fas fa-check"></i> Searchable history</li>
-                        <li><i class="fas fa-check"></i> Export to CSV/JSON</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-ticket"></i>
-                    </div>
-                    <h3>Ticket System</h3>
-                    <p>Create and manage support tickets with staff assignment and transcripts.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Private channels</li>
-                        <li><i class="fas fa-check"></i> Staff claiming</li>
-                        <li><i class="fas fa-check"></i> Transcript saving</li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-    </section>
 
-    <!-- Utility Features -->
-    <section class="features-section">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge"><i class="fas fa-wrench"></i> Utilities</span>
-                <h2 class="section-title">Utility & Management</h2>
-            </div>
-            
-            <div class="features-grid">
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-chart-line"></i>
+                <div class="feature-row flip reveal">
+                    <div class="feature-copy">
+                        <span class="kicker">Anti-Nuke</span>
+                        <h3>Destruction stopped mid-swing</h3>
+                        <p>Mass deletions, mass bans, webhook floods and permission grabs are detected as they start. Darklock strips the offending account's roles and reports the incident in full.</p>
+                        <ul class="feature-points">
+                            <li>Watches channels, roles, bans and webhooks</li>
+                            <li>Whitelist trusted admins for planned changes</li>
+                            <li>Sub-second automated response</li>
+                        </ul>
                     </div>
-                    <h3>Analytics Dashboard</h3>
-                    <p>Comprehensive server analytics with real-time charts and statistics.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Member activity</li>
-                        <li><i class="fas fa-check"></i> Message stats</li>
-                        <li><i class="fas fa-check"></i> Security events</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-hand-wave"></i>
+                    <div class="feature-visual">
+                        <div class="dc" role="img" aria-label="Discord mockup of an anti-nuke report">
+                            <div class="dc-head"><span class="dc-hash">#</span> mod-logs</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 3:04 AM</span></div>
+                                        <div class="dc-embed red">
+                                            <div class="dc-embed-title">Anti-nuke triggered</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>User</label><b>compromised_admin</b></div>
+                                                <div class="dc-field"><label>Action</label><b>Roles stripped</b></div>
+                                                <div class="dc-field"><label>Reason</label><b>6 channels deleted in 4s</b></div>
+                                                <div class="dc-field"><label>Case ID</label><b>#1491</b></div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
-                    <h3>Welcome System</h3>
-                    <p>Custom welcome messages, images, and auto-role assignment for new members.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Custom messages</li>
-                        <li><i class="fas fa-check"></i> Welcome images</li>
-                        <li><i class="fas fa-check"></i> Auto-roles</li>
-                    </ul>
                 </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-star"></i>
-                    </div>
-                    <h3>XP & Leveling</h3>
-                    <p>Engage your community with XP rewards, levels, and rank cards.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Activity rewards</li>
-                        <li><i class="fas fa-check"></i> Role rewards</li>
-                        <li><i class="fas fa-check"></i> Leaderboards</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-tags"></i>
-                    </div>
-                    <h3>Reaction Roles</h3>
-                    <p>Let members self-assign roles with reaction-based role menus.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Multiple styles</li>
-                        <li><i class="fas fa-check"></i> Custom embeds</li>
-                        <li><i class="fas fa-check"></i> Role limits</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-cloud-arrow-down"></i>
-                    </div>
-                    <h3>Server Backup</h3>
-                    <p>Create and restore full server backups including roles, channels, and settings.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> Full snapshots</li>
-                        <li><i class="fas fa-check"></i> Scheduled backups</li>
-                        <li><i class="fas fa-check"></i> Easy restore</li>
-                    </ul>
-                </div>
-                
-                <div class="feature-card dl-glow-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-globe"></i>
-                    </div>
-                    <h3>Multi-Language</h3>
-                    <p>Support for multiple languages with community translations.</p>
-                    <ul class="feature-list">
-                        <li><i class="fas fa-check"></i> 10+ languages</li>
-                        <li><i class="fas fa-check"></i> Per-server setting</li>
-                        <li><i class="fas fa-check"></i> Easy switching</li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-    </section>
 
-    <!-- CTA Section -->
-    <section class="cta-section">
-        <div class="container">
-            <div class="cta-content">
-                <h2>Ready to Experience These Features?</h2>
-                <p>Add DarkLock to your server and start protecting your community today.</p>
-                <div class="cta-buttons">
-                    <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-primary btn-lg">
-                        <i class="fas fa-plus"></i>
-                        <span>Add to Discord</span>
-                    </a>
-                    <a href="/site/documentation" class="btn btn-ghost btn-lg">
-                        <i class="fas fa-book"></i>
-                        <span>Read Documentation</span>
-                    </a>
+                <div class="feature-row reveal">
+                    <div class="feature-copy">
+                        <span class="kicker">Anti-Phishing &amp; Anti-Spam</span>
+                        <h3>Bad messages never land</h3>
+                        <p>Scam links are matched against a live threat database and lookalike-domain checks, then deleted instantly. Floods, duplicate spam and mention storms get rate-limited before they bury your chat.</p>
+                        <ul class="feature-points">
+                            <li>Known scam domains and lookalike URLs blocked</li>
+                            <li>Message floods and mention storms throttled</li>
+                            <li>Word filters and link rules per channel</li>
+                            <li>Sender contained pending review</li>
+                        </ul>
+                    </div>
+                    <div class="feature-visual">
+                        <div class="dc" role="img" aria-label="Discord mockup of a blocked phishing link">
+                            <div class="dc-head"><span class="dc-hash">#</span> general</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar alert">?</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name red">sketchy-user</span><span class="dc-time">Today at 5:20 PM</span></div>
+                                        <div class="dc-text"><s>free-nitro&middot;steamcommunlty.ru/claim</s> <span class="dc-pill bad">Removed</span></div>
+                                    </div>
+                                </div>
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 5:20 PM</span></div>
+                                        <div class="dc-embed red">
+                                            <div class="dc-embed-title">Phishing link blocked</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>Action</label><b>Deleted + timeout</b></div>
+                                                <div class="dc-field"><label>Reason</label><b>Known scam domain</b></div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="feature-row flip reveal">
+                    <div class="feature-copy">
+                        <span class="kicker">Verification</span>
+                        <h3>A front door that checks IDs</h3>
+                        <p>Button or captcha gates keep automated accounts out. Members who verify get their role instantly; accounts that never verify are removed after a timeout you choose.</p>
+                        <ul class="feature-points">
+                            <li>Button or captcha challenge</li>
+                            <li>Automatic role grant on success</li>
+                            <li>Configurable kick timer for the unverified</li>
+                        </ul>
+                    </div>
+                    <div class="feature-visual">
+                        <div class="dc" role="img" aria-label="Discord mockup of the verification gate">
+                            <div class="dc-head"><span class="dc-hash">#</span> verification</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 6:01 PM</span></div>
+                                        <div class="dc-embed green">
+                                            <div class="dc-embed-title">Verification complete</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>User</label><b>newmember</b></div>
+                                                <div class="dc-field"><label>Action</label><b>@Verified granted</b></div>
+                                                <div class="dc-field"><label>Method</label><b>Captcha</b></div>
+                                                <div class="dc-field"><label>Status</label><b>Passed</b></div>
+                                            </div>
+                                        </div>
+                                        <div class="dc-actions"><button class="dc-btn success" tabindex="-1">Verify</button></div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
-        </div>
-    </section>
+        </section>
 
-    <!-- Footer -->
+        <!-- Moderation -->
+        <section class="section" id="moderation">
+            <div class="container">
+                <div class="section-head reveal">
+                    <span class="kicker">Moderation</span>
+                    <h2>Tools your staff will actually use</h2>
+                </div>
+
+                <div class="feature-row reveal">
+                    <div class="feature-copy">
+                        <span class="kicker">Tickets &amp; Appeals</span>
+                        <h3>Support and second chances</h3>
+                        <p>Members open private tickets with one click; staff claim, resolve and close with transcripts saved. Banned users appeal through a form that lands in your review channel with the original case attached.</p>
+                        <ul class="feature-points">
+                            <li>Private ticket channels with claiming and priorities</li>
+                            <li>Transcripts saved on close</li>
+                            <li>Appeals linked to the original case</li>
+                            <li>Approve or deny with one click</li>
+                        </ul>
+                    </div>
+                    <div class="feature-visual">
+                        <div class="dc" role="img" aria-label="Discord mockup of an appeal review">
+                            <div class="dc-head"><span class="dc-hash">#</span> appeals</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 11:26 AM</span></div>
+                                        <div class="dc-embed yellow">
+                                            <div class="dc-embed-title">Ban appeal submitted</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>User</label><b>reformed_user</b></div>
+                                                <div class="dc-field"><label>Case ID</label><b>#1341</b></div>
+                                                <div class="dc-field"><label>Status</label><b>Pending review</b></div>
+                                            </div>
+                                        </div>
+                                        <div class="dc-actions">
+                                            <button class="dc-btn success" tabindex="-1">Approve</button>
+                                            <button class="dc-btn danger" tabindex="-1">Deny</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="feature-row flip reveal">
+                    <div class="feature-copy">
+                        <span class="kicker">Moderation Logs</span>
+                        <h3>Full context on every action</h3>
+                        <p>Warns, kicks, bans, timeouts and automod actions all get a case number and a log entry with the user, the moderator and the reason. Search the history any time from the dashboard.</p>
+                        <ul class="feature-points">
+                            <li>Case management with searchable history</li>
+                            <li>Message edit and delete logging</li>
+                            <li>Member, role and channel change tracking</li>
+                        </ul>
+                    </div>
+                    <div class="feature-visual">
+                        <div class="dc" role="img" aria-label="Discord mockup of a moderation log entry">
+                            <div class="dc-head"><span class="dc-hash">#</span> mod-logs</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 9:15 PM</span></div>
+                                        <div class="dc-embed">
+                                            <div class="dc-embed-title">Member timed out</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>User</label><b>loudperson</b></div>
+                                                <div class="dc-field"><label>Moderator</label><b>Auto-Mod</b></div>
+                                                <div class="dc-field"><label>Reason</label><b>Mention spam</b></div>
+                                                <div class="dc-field"><label>Case ID</label><b>#1494</b></div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Multi-server -->
+        <section class="showcase" id="multiserver">
+            <div class="container">
+                <div class="section-head reveal">
+                    <span class="kicker">Enterprise</span>
+                    <h2>Multi-Server Moderation</h2>
+                    <p>The feature that sets Darklock apart. Link every server you run into one security network — moderation follows bad actors across all of them.</p>
+                </div>
+                <div class="showcase-grid">
+                    <div class="feature-copy reveal">
+                        <ul class="feature-points">
+                            <li><strong>Network linking</strong> — connect servers with a code, leave any time</li>
+                            <li><strong>Synced actions</strong> — bans and mutes propagate after approval</li>
+                            <li><strong>Shared threat intel</strong> — one detection protects every server</li>
+                            <li><strong>Watchlist</strong> — flagged users are announced when they join any network server</li>
+                            <li><strong>Exemptions</strong> — per-server overrides when context differs</li>
+                            <li><strong>Network audit log</strong> — one history across all communities</li>
+                        </ul>
+                        <p style="margin-top:1.4rem">Configure it in the dashboard under <strong>Setup → Multi-Server Moderation</strong>.</p>
+                    </div>
+                    <div class="feature-visual reveal">
+                        <div class="dc" role="img" aria-label="Discord mockup of a network watchlist alert">
+                            <div class="dc-head"><span class="dc-hash">#</span> network-security</div>
+                            <div class="dc-body">
+                                <div class="dc-msg">
+                                    <div class="dc-avatar">D</div>
+                                    <div>
+                                        <div class="dc-meta"><span class="dc-name blurple">Darklock</span><span class="dc-bot-tag">Bot</span><span class="dc-time">Today at 7:30 PM</span></div>
+                                        <div class="dc-embed yellow">
+                                            <div class="dc-embed-title">Watchlisted user joined</div>
+                                            <div class="dc-fields">
+                                                <div class="dc-field"><label>User</label><b>known_troll</b></div>
+                                                <div class="dc-field"><label>Source Server</label><b>Design Hub</b></div>
+                                                <div class="dc-field"><label>Reason</label><b>Ban evasion attempts</b></div>
+                                                <div class="dc-field"><label>Severity</label><b>Medium</b></div>
+                                            </div>
+                                            <div class="dc-foot">Flagged 12 days ago &middot; visible to all network staff</div>
+                                        </div>
+                                        <div class="dc-actions">
+                                            <button class="dc-btn primary" tabindex="-1">Review</button>
+                                            <button class="dc-btn danger" tabindex="-1">Quarantine</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Everything else -->
+        <section class="section" id="more">
+            <div class="container">
+                <div class="section-head reveal">
+                    <span class="kicker">And the rest</span>
+                    <h2>Community tools included</h2>
+                    <p>Security is the focus, but Darklock covers the everyday features servers expect — no second bot required.</p>
+                </div>
+                <ul class="check-cols reveal">
+                    <li>Welcome messages with auto-roles</li>
+                    <li>XP, levels and leaderboards</li>
+                    <li>Reaction roles and self-assign menus</li>
+                    <li>Polls, giveaways and fun commands</li>
+                    <li>Scheduled announcements</li>
+                    <li>Server backups and restore</li>
+                    <li>Voice channel monitoring</li>
+                    <li>Server analytics and reports</li>
+                    <li>Multi-language support</li>
+                    <li>Role-based dashboard permissions</li>
+                </ul>
+            </div>
+        </section>
+
+        <section class="cta">
+            <div class="container reveal">
+                <h2>See it in your own server</h2>
+                <p>Setup takes about a minute. Everything above works out of the box with safe defaults.</p>
+                <div class="hero-actions">
+                    <a href="/invite" class="btn btn-primary btn-lg js-invite">Add Darklock</a>
+                    <a href="/site/docs" class="btn btn-ghost btn-lg">Read Docs</a>
+                </div>
+            </div>
+        </section>
+    </main>
+
     <footer class="footer">
         <div class="container">
             <div class="footer-grid">
-                <div class="footer-brand">
-                    <a href="/site/" class="brand-link">
-                        <div class="brand-icon">
-                            <i class="fas fa-shield-halved"></i>
-                        </div>
-                        <span>DarkLock</span>
+                <div>
+                    <a href="/site/" class="footer-brand">
+                        <img src="/site/images/darklock-logo.png" alt="" width="26" height="26">
+                        Darklock
                     </a>
-                    <p>Enterprise-grade security for Discord communities of all sizes.</p>
-                    <div class="social-links">
-                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" aria-label="Discord"><i class="fab fa-discord"></i></a>
-                    </div>
+                    <p class="footer-tagline">Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals — from one dashboard.</p>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Product</h4>
                     <ul>
                         <li><a href="/site/features">Features</a></li>
                         <li><a href="/site/pricing">Pricing</a></li>
-                        <li><a href="https://admin.darklock.net/dashboard">Dashboard</a></li>
                         <li><a href="/site/add-bot">Add Bot</a></li>
+                        <li><a href="/dashboard">Dashboard</a></li>
                     </ul>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Resources</h4>
                     <ul>
-                        <li><a href="/site/documentation">Documentation</a></li>
+                        <li><a href="/site/docs">Documentation</a></li>
                         <li><a href="/platform/status">Status</a></li>
                         <li><a href="/site/bug-reports">Bug Reports</a></li>
-                        <li><a href="/site/support">Support</a></li>
-                    </ul>
-                </div>
-                
-                <div class="footer-links">
-                    <h4>Legal</h4>
-                    <ul>
-                        <li><a href="/site/privacy">Privacy Policy</a></li>
-                        <li><a href="/site/terms">Terms of Service</a></li>
-                        <li><a href="/site/security">Security</a></li>
                         <li><a href="/site/sitemap">Sitemap</a></li>
                     </ul>
                 </div>
+                <div class="footer-col">
+                    <h4>Community</h4>
+                    <ul>
+                        <li><a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener">Support Server</a></li>
+                        <li><a href="/site/support">Support</a></li>
+                        <li><a href="/invite" class="js-invite">Add to Discord</a></li>
+                    </ul>
+                </div>
+                <div class="footer-col">
+                    <h4>Legal</h4>
+                    <ul>
+                        <li><a href="/site/privacy">Privacy</a></li>
+                        <li><a href="/site/terms">Terms</a></li>
+                        <li><a href="/site/security">Security</a></li>
+                    </ul>
+                </div>
             </div>
-            
             <div class="footer-bottom">
-                <p>&copy; 2026 DarkLock. All rights reserved.</p>
+                <span>&copy; <span id="siteYear">2026</span> Darklock. All rights reserved.</span>
+                <span>Not affiliated with Discord Inc.</span>
             </div>
         </div>
     </footer>
 
-    <script>
-        document.getElementById('navToggle').addEventListener('click', function() {
-            document.getElementById('navMenu').classList.toggle('active');
-            this.classList.toggle('active');
-        });
-    </script>
+    <script src="/site/js/site.js?v=20260705"></script>
 </body>
 </html>

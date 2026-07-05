@@ -75,7 +75,7 @@ class AdvancedLinkDetector {
                 this.checkIPLogger(domain),
                 this.checkTokenGrabber(url, urlObj),
                 this.checkUnicodeSpoofing(domain),
-                this.checkLookalikeD omain(domain),
+                this.checkLookalikeDomain(domain),
                 this.checkURLShortener(domain),
                 this.checkRedirectChain(url)
             ]);
@@ -176,7 +176,7 @@ class AdvancedLinkDetector {
     /**
      * Check for lookalike domains
      */
-    async checkLookalikeD omain(domain) {
+    async checkLookalikeDomain(domain) {
         const lookalikePatterns = [
             { real: 'discord.com', fakes: ['discordapp.com', 'discörd.com', 'disc0rd.com', 'discоrd.com', 'disсord.com'] },
             { real: 'steam.com', fakes: ['steаm.com', 'steamcommunity.ru', 'steamcоmmunity.com'] },

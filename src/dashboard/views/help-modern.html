@@ -356,6 +356,24 @@
                                     <code>/verification role @role</code>
                                 </div>
                             </div>
+
+                            <div class="security-feature">
+                                <div class="feature-header">
+                                    <i class="fas fa-network-wired feature-icon"></i>
+                                    <h3>Multi-Server Moderation <span class="badge badge-info" style="margin-left:6px;">Enterprise</span></h3>
+                                </div>
+                                <p>Link multiple servers into a shared moderation network — bans and other configured actions on one server automatically propagate to every linked server.</p>
+                                <ul class="feature-list">
+                                    <li><strong>Network Linking:</strong> Send and accept link requests to join a trusted server network</li>
+                                    <li><strong>Synced Actions:</strong> Bans and other configured moderation actions sync across all linked servers</li>
+                                    <li><strong>Exemptions:</strong> Exempt specific users or roles from cross-server sync</li>
+                                    <li><strong>Watchlist:</strong> Flag accounts for network-wide monitoring before they cause trouble</li>
+                                    <li><strong>Audit Log:</strong> Full history of every synced action and network change</li>
+                                </ul>
+                                <div class="feature-commands">
+                                    <code>Dashboard → Setup → Multi-Server Moderation</code>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </details>
@@ -376,8 +394,26 @@
                         <div class="command-category">
                             <div class="command-item">
                                 <div class="command-header">
+                                    <code class="command-name">/automod status</code>
+                                    <span class="badge badge-success">New</span>
+                                    <span class="badge badge-warning">Pro</span>
+                                </div>
+                                <p class="command-desc"><strong>Unified auto-moderation hub</strong> — configure Anti-Spam, Anti-Raid, Anti-Links, Anti-Phishing, and Emoji-Spam from one place: <code>/automod spam|raid|links|phishing|emoji on|off|config</code>. Replaces the individual legacy commands below.</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/admin lockdown|unlock|slowmode|audit</code>
+                                    <span class="badge badge-success">New</span>
+                                </div>
+                                <p class="command-desc"><strong>⚠️ Destructive server actions</strong> — lock/unlock every text channel for @everyone, set slowmode across channels, and audit dangerous role permissions. Use with caution.</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
                                     <code class="command-name">/anti-raid on|off|status</code>
                                     <span class="badge badge-admin">Admin</span>
+                                    <span class="badge badge-muted">Legacy → /automod raid</span>
                                 </div>
                                 <p class="command-desc">Manage Anti-Raid Protection with automatic monitoring</p>
                             </div>
@@ -386,6 +422,7 @@
                                 <div class="command-header">
                                     <code class="command-name">/anti-spam on|off|status</code>
                                     <span class="badge badge-admin">Admin</span>
+                                    <span class="badge badge-muted">Legacy → /automod spam</span>
                                 </div>
                                 <p class="command-desc">Manage Anti-Spam Protection across all channels</p>
                             </div>
@@ -394,6 +431,7 @@
                                 <div class="command-header">
                                     <code class="command-name">/anti-phishing on|off|scan</code>
                                     <span class="badge badge-admin">Admin</span>
+                                    <span class="badge badge-muted">Legacy → /automod phishing</span>
                                 </div>
                                 <p class="command-desc">Manage Anti-Phishing Protection and scan links</p>
                             </div>
@@ -402,6 +440,7 @@
                                 <div class="command-header">
                                     <code class="command-name">/anti-links on|off|status</code>
                                     <span class="badge badge-admin">Admin</span>
+                                    <span class="badge badge-muted">Legacy → /automod links</span>
                                 </div>
                                 <p class="command-desc">Manage anti-links protection settings</p>
                             </div>
@@ -666,6 +705,14 @@
 
                             <div class="command-item">
                                 <div class="command-header">
+                                    <code class="command-name">/invite</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Get the bot's invite link to add DarkLock to another server</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
                                     <code class="command-name">/serverinfo</code>
                                     <span class="badge badge-everyone">Everyone</span>
                                 </div>
@@ -774,6 +821,95 @@
                                     <span class="badge badge-everyone">Everyone</span>
                                 </div>
                                 <p class="command-desc">View the server XP leaderboard</p>
+                            </div>
+                        </div>
+                    </div>
+                </details>
+
+                <!-- Fun & Community Commands Section -->
+                <details class="card help-section">
+                    <summary class="help-summary">
+                        <div class="help-summary-content">
+                            <i class="fas fa-dice help-icon"></i>
+                            <div>
+                                <h2>🎮 Fun &amp; Community Commands</h2>
+                                <p>Entertainment commands for your community</p>
+                            </div>
+                        </div>
+                        <i class="fas fa-chevron-down help-chevron"></i>
+                    </summary>
+                    <div class="help-content">
+                        <div class="command-category">
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun 8ball [question]</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Ask the magic 8-ball a yes/no question</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun dice [sides] [count]</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Roll one or more dice (2-100 sides, up to 10 dice)</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun coinflip</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Flip a coin</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun avatar [@user]</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Display a user's avatar in full size</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun meme</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Get a random meme</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun joke</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Get a random joke</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun poll [question] [option1-4] [duration] [multiselect]</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Create a quick poll with up to 4 options and an optional duration (1-336 hours)</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun rps [choice]</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Play Rock, Paper, Scissors against the bot</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/fun rate [thing]</code>
+                                    <span class="badge badge-everyone">Everyone</span>
+                                </div>
+                                <p class="command-desc">Rate anything out of 10</p>
                             </div>
                         </div>
                     </div>
@@ -911,6 +1047,15 @@
                                     <span class="badge badge-admin">Admin</span>
                                 </div>
                                 <p class="command-desc">Manage the XP leveling system</p>
+                            </div>
+
+                            <div class="command-item">
+                                <div class="command-header">
+                                    <code class="command-name">/voicemonitor setup|config|enable|disable|logs</code>
+                                    <span class="badge badge-admin">Admin</span>
+                                    <span class="badge badge-success">New</span>
+                                </div>
+                                <p class="command-desc">Configure voice channel activity monitoring — track joins, leaves, moves, and mute/deaf changes, with alerts for suspicious voice activity</p>
                             </div>
 
                             <div class="command-item">

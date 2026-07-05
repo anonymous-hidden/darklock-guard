@@ -1,416 +1,173 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <style>html,body{background:#0a0a0f!important;color-scheme:dark}</style>
-    <meta name="color-scheme" content="dark">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Support - DarkLock Security</title>
-    <meta name="description" content="Get help with DarkLock. Find answers to common questions and contact our support team.">
-    <link rel="stylesheet" href="/site/css/style.css">
-    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
-    <script src="/js/global-theme.js"></script>
-    <script src="/js/theme-effects.js"></script>
-    <link rel="stylesheet" href="/css/darklock-fx.css">
-    <script src="/js/darklock-fx.js" defer></script>
+    <title>Support — Darklock</title>
+    <meta name="description" content="Get help with Darklock: support server, documentation, bug reports and answers to common questions.">
+    <meta name="theme-color" content="#0b0d12">
+    <link rel="canonical" href="https://darklock.net/site/support">
+    <link rel="icon" type="image/png" href="/site/images/darklock-logo.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <style>
-        .support-options {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-            gap: var(--space-lg);
-            margin-bottom: var(--space-3xl);
-        }
-        
-        .support-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-lg);
-            padding: var(--space-xl);
-            text-align: center;
-            transition: var(--transition-base);
-        }
-        
-        .support-card:hover {
-            border-color: var(--accent-primary);
-            transform: translateY(-4px);
-        }
-        
-        .support-card .card-icon {
-            width: 64px;
-            height: 64px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            background: var(--accent-gradient);
-            border-radius: var(--radius-lg);
-            margin: 0 auto var(--space-lg);
-            font-size: 1.5rem;
-            color: var(--bg-primary);
-        }
-        
-        .support-card h3 {
-            color: var(--text-primary);
-            margin-bottom: var(--space-sm);
-        }
-        
-        .support-card p {
-            color: var(--text-secondary);
-            margin-bottom: var(--space-lg);
-            font-size: 0.9rem;
-        }
-        
-        .faq-item {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-lg);
-            margin-bottom: var(--space-md);
-            overflow: hidden;
-        }
-        
-        .faq-question {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: var(--space-lg);
-            cursor: pointer;
-            transition: var(--transition-base);
-        }
-        
-        .faq-question:hover {
-            background: var(--bg-tertiary);
-        }
-        
-        .faq-question h4 {
-            color: var(--text-primary);
-            font-weight: 500;
-            margin: 0;
-        }
-        
-        .faq-question i {
-            color: var(--accent-primary);
-            transition: var(--transition-base);
-        }
-        
-        .faq-item.open .faq-question i {
-            transform: rotate(180deg);
-        }
-        
-        .faq-answer {
-            max-height: 0;
-            overflow: hidden;
-            transition: max-height 0.3s ease;
-        }
-        
-        .faq-item.open .faq-answer {
-            max-height: 500px;
-        }
-        
-        .faq-answer-content {
-            padding: 0 var(--space-lg) var(--space-lg);
-            color: var(--text-secondary);
-            line-height: 1.7;
-        }
-    </style>
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Sora:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/site/css/site.css?v=20260705">
+    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="">
+    <script src="/js/global-theme.js"></script>
 </head>
 <body>
-    <!-- Animated Background -->
-    <div class="animated-bg">
-        <div class="gradient-orb orb-1"></div>
-        <div class="gradient-orb orb-2"></div>
-        <div class="gradient-orb orb-3"></div>
-    </div>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <div class="site-bg" aria-hidden="true"></div>
 
-    <!-- Navigation -->
-    <nav class="navbar">
-        <div class="nav-container">
+    <header class="nav" id="siteNav">
+        <div class="nav-inner">
             <a href="/site/" class="nav-brand">
-                <div class="brand-icon">
-                    <i class="fas fa-shield-halved"></i>
-                </div>
-                <span class="brand-text">DarkLock</span>
+                <img src="/site/images/darklock-logo.png" alt="" width="28" height="28">
+                Darklock
             </a>
-            
-            <div class="nav-menu" id="navMenu">
-                <a href="/site/features" class="nav-link">Features</a>
-                <a href="/site/security" class="nav-link">Security</a>
-                <a href="/site/pricing" class="nav-link">Pricing</a>
-                <a href="/site/documentation" class="nav-link">Docs</a>
-                <a href="/platform/status" class="nav-link">Status</a>
-                <a href="/platform" class="nav-link">Platform</a>
-            </div>
-            
-            <div class="nav-actions">
-                <a href="https://admin.darklock.net/dashboard" class="btn btn-ghost">
-                    <i class="fas fa-rocket"></i>
-                    <span>Dashboard</span>
-                </a>
-                <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-primary">
-                    <i class="fas fa-plus"></i>
-                    <span>Add to Discord</span>
-                </a>
-            </div>
-            
-            <button class="nav-toggle" id="navToggle" aria-label="Toggle menu">
-                <span></span>
-                <span></span>
-                <span></span>
-            </button>
+            <nav class="nav-links" id="navLinks" aria-label="Main">
+                <a href="/site/features">Features</a>
+                <a href="/site/pricing">Pricing</a>
+                <a href="/site/docs">Docs</a>
+                <a href="/site/support" class="active">Support</a>
+                <a href="/platform/status">Status</a>
+                <a href="/dashboard">Dashboard</a>
+                <a href="/invite" class="nav-cta js-invite">Add Darklock</a>
+            </nav>
+            <button class="nav-toggle" id="navToggle" aria-expanded="false" aria-controls="navLinks">Menu</button>
         </div>
-    </nav>
+    </header>
 
-    <!-- Page Header -->
-    <section class="page-header" style="padding: calc(100px + var(--space-3xl)) 0 var(--space-2xl);">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge"><i class="fas fa-headset"></i> Support</span>
-                <h1 class="section-title">How Can We Help?</h1>
-                <p class="section-subtitle">Find answers, get help, and connect with our community</p>
+    <main id="main">
+        <section class="page-head">
+            <div class="container">
+                <span class="kicker">Support</span>
+                <h1>How can we help?</h1>
+                <p>Pick the channel that fits. For most questions, the support server is the fastest answer.</p>
             </div>
-        </div>
-    </section>
+        </section>
 
-    <!-- Support Options -->
-    <section style="padding: 0 0 var(--space-2xl);">
-        <div class="container">
-            <div class="support-options">
-                <div class="support-card">
-                    <div class="card-icon">
-                        <i class="fab fa-discord"></i>
+        <section class="section" style="padding-top:1rem">
+            <div class="container-narrow">
+                <div class="link-cols reveal">
+                    <div class="link-group">
+                        <h3>Talk to people</h3>
+                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener" class="ext">Support Server — live help from the team and community</a>
+                        <a href="/site/bug-reports">Bug Reports — something broken? tell us here</a>
                     </div>
-                    <h3>Discord Server</h3>
-                    <p>Join our community for real-time support and chat with other users.</p>
-                    <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" class="btn btn-primary btn-block">
-                        Join Server
-                    </a>
-                </div>
-                
-                <div class="support-card">
-                    <div class="card-icon">
-                        <i class="fas fa-book"></i>
-                    </div>
-                    <h3>Documentation</h3>
-                    <p>Browse our comprehensive guides and tutorials to learn DarkLock.</p>
-                    <a href="/site/documentation" class="btn btn-outline btn-block">
-                        Read Docs
-                    </a>
-                </div>
-                
-                <div class="support-card">
-                    <div class="card-icon">
-                        <i class="fas fa-bug"></i>
-                    </div>
-                    <h3>Bug Reports</h3>
-                    <p>Found a bug? Report it to help us improve DarkLock.</p>
-                    <a href="/site/bug-reports" class="btn btn-outline btn-block">
-                        Report Bug
-                    </a>
-                </div>
-                
-                <div class="support-card">
-                    <div class="card-icon">
-                        <i class="fas fa-signal"></i>
-                    </div>
-                    <h3>System Status</h3>
-                    <p>Check if there are any ongoing issues affecting services.</p>
-                    <a href="/platform/status" class="btn btn-outline btn-block">
-                        View Status
-                    </a>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- FAQ Section -->
-    <section style="padding: 0 0 var(--space-4xl);">
-        <div class="container" style="max-width: 900px;">
-            <div class="section-header" style="margin-bottom: var(--space-2xl);">
-                <span class="section-badge">FAQ</span>
-                <h2 class="section-title">Frequently Asked Questions</h2>
-            </div>
-
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>How do I add DarkLock to my server?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        Click the "Add to Discord" button on our website or use the <a href="/site/add-bot" style="color: var(--accent-primary);">invite link</a>. Select your server from the dropdown, authorize the required permissions, and you're done! Run <code>/setup</code> in your server to configure DarkLock.
+                    <div class="link-group">
+                        <h3>Help yourself</h3>
+                        <a href="/site/docs">Documentation — setup, commands and systems</a>
+                        <a href="/platform/status">Status — uptime and incident history</a>
+                        <a href="/dashboard">Dashboard — configure your servers</a>
                     </div>
                 </div>
             </div>
+        </section>
 
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>What permissions does DarkLock need?</h4>
-                    <i class="fas fa-chevron-down"></i>
+        <section class="section">
+            <div class="container-narrow">
+                <div class="section-head reveal">
+                    <span class="kicker">FAQ</span>
+                    <h2>Common questions</h2>
                 </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        DarkLock requires Administrator permission to function properly. This allows the bot to manage channels, roles, bans, messages, and access audit logs for security features. DarkLock only uses permissions when necessary for its security and moderation features.
-                    </div>
+                <div class="faq reveal">
+                    <details>
+                        <summary>The bot isn't responding to commands</summary>
+                        <div class="faq-body">First check the <a href="/platform/status">status page</a>. If Darklock is online, make sure its role sits above the roles it needs to manage, and that it can view and send messages in the channel. Re-inviting with the <a href="/invite" class="js-invite">official link</a> fixes missing slash commands.</div>
+                    </details>
+                    <details>
+                        <summary>How do I set up the bot for the first time?</summary>
+                        <div class="faq-body">Run <code>/setup</code> after inviting. It creates log channels, turns on protection with safe defaults and offers optional modules. The <a href="/site/add-bot">Add Bot guide</a> walks through it step by step.</div>
+                    </details>
+                    <details>
+                        <summary>A protection feature is being too aggressive</summary>
+                        <div class="faq-body">Open <code>/automod</code> or the dashboard and lower the sensitivity of the module in question. Every automated action has a case entry in your moderation log, so anything can be reviewed and reversed.</div>
+                    </details>
+                    <details>
+                        <summary>How do appeals work?</summary>
+                        <div class="faq-body">When appeals are enabled, banned users receive an appeal link. Submissions appear in your review channel with the original case attached; staff approve or deny with one click and the user is notified automatically.</div>
+                    </details>
+                    <details>
+                        <summary>How do I link my servers together?</summary>
+                        <div class="faq-body">Multi-server moderation is an Enterprise feature. In the dashboard, go to <strong>Setup → Multi-Server Moderation</strong>, generate a link code on the primary server and redeem it on the others. Details are in the <a href="/site/docs#multiserver">docs</a>.</div>
+                    </details>
+                    <details>
+                        <summary>How do I remove my data?</summary>
+                        <div class="faq-body">Kicking Darklock stops all collection for that server, and stored server data is deleted on the schedule described in the <a href="/site/privacy">privacy policy</a>. For manual data requests, contact privacy@darklock.net.</div>
+                    </details>
+                    <details>
+                        <summary>I found a security vulnerability</summary>
+                        <div class="faq-body">Please report it privately — see the <a href="/site/security">security page</a> for the disclosure process. Don't post vulnerabilities in public channels.</div>
+                    </details>
                 </div>
             </div>
+        </section>
 
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>Is DarkLock free to use?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        Yes! DarkLock offers a free tier with essential security features including anti-spam, anti-raid, basic moderation, and more. Premium plans are available for advanced features like anti-nuke protection, custom branding, and priority support.
-                    </div>
+        <section class="cta">
+            <div class="container reveal">
+                <h2>Still stuck?</h2>
+                <p>Join the support server and ask — a human will answer.</p>
+                <div class="hero-actions">
+                    <a href="https://discord.gg/Vsq9PUTrgb" class="btn btn-primary btn-lg" target="_blank" rel="noopener">Join Support Server</a>
+                    <a href="/site/bug-reports" class="btn btn-ghost btn-lg">File a Bug Report</a>
                 </div>
             </div>
+        </section>
+    </main>
 
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>How do I configure DarkLock settings?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        You can configure DarkLock in two ways: 1) Use slash commands directly in Discord (e.g., <code>/settings</code>, <code>/anti-spam settings</code>), or 2) Use the web dashboard at <a href="https://admin.darklock.net/dashboard" style="color: var(--accent-primary);">dashboard</a> for a visual interface with all settings.
-                    </div>
-                </div>
-            </div>
-
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>Why isn't DarkLock responding to commands?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        First, check if DarkLock is online by checking its status in the member list. Make sure DarkLock has permission to read and send messages in the channel. Also ensure you're using slash commands (type "/" to see available commands). If issues persist, try re-inviting the bot with the proper permissions.
-                    </div>
-                </div>
-            </div>
-
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>How do I set up anti-raid protection?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        Use the <code>/anti-raid enable</code> command to enable anti-raid protection. You can then configure the sensitivity and actions with <code>/anti-raid settings</code>. The bot will automatically detect suspicious join patterns and take action based on your settings.
-                    </div>
-                </div>
-            </div>
-
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>Can I whitelist users from security features?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        Yes! You can whitelist trusted users and roles for most security features. For example, <code>/antinuke whitelist @user</code> will exempt a user from anti-nuke protection. Similar options are available for other features in their respective settings.
-                    </div>
-                </div>
-            </div>
-
-            <div class="faq-item">
-                <div class="faq-question" onclick="toggleFaq(this)">
-                    <h4>How do I contact support?</h4>
-                    <i class="fas fa-chevron-down"></i>
-                </div>
-                <div class="faq-answer">
-                    <div class="faq-answer-content">
-                        The best way to get support is to join our <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" style="color: var(--accent-primary);">Discord support server</a>. Our team and community members are active there to help with any questions or issues.
-                    </div>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- CTA Section -->
-    <section class="cta-section">
-        <div class="container">
-            <div class="cta-content">
-                <h2>Still Need Help?</h2>
-                <p>Our support team is ready to assist you.</p>
-                <div class="cta-buttons">
-                    <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" class="btn btn-primary btn-lg">
-                        <i class="fab fa-discord"></i>
-                        <span>Join Support Server</span>
-                    </a>
-                </div>
-            </div>
-        </div>
-    </section>
-
-    <!-- Footer -->
     <footer class="footer">
         <div class="container">
             <div class="footer-grid">
-                <div class="footer-brand">
-                    <a href="/site/" class="brand-link">
-                        <div class="brand-icon">
-                            <i class="fas fa-shield-halved"></i>
-                        </div>
-                        <span>DarkLock</span>
+                <div>
+                    <a href="/site/" class="footer-brand">
+                        <img src="/site/images/darklock-logo.png" alt="" width="26" height="26">
+                        Darklock
                     </a>
-                    <p>Enterprise-grade security for Discord communities of all sizes.</p>
-                    <div class="social-links">
-                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" aria-label="Discord"><i class="fab fa-discord"></i></a>
-                    </div>
+                    <p class="footer-tagline">Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals — from one dashboard.</p>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Product</h4>
                     <ul>
                         <li><a href="/site/features">Features</a></li>
                         <li><a href="/site/pricing">Pricing</a></li>
-                        <li><a href="https://admin.darklock.net/dashboard">Dashboard</a></li>
                         <li><a href="/site/add-bot">Add Bot</a></li>
+                        <li><a href="/dashboard">Dashboard</a></li>
                     </ul>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Resources</h4>
                     <ul>
-                        <li><a href="/site/documentation">Documentation</a></li>
+                        <li><a href="/site/docs">Documentation</a></li>
                         <li><a href="/platform/status">Status</a></li>
                         <li><a href="/site/bug-reports">Bug Reports</a></li>
-                        <li><a href="/site/support">Support</a></li>
-                    </ul>
-                </div>
-                
-                <div class="footer-links">
-                    <h4>Legal</h4>
-                    <ul>
-                        <li><a href="/site/privacy">Privacy Policy</a></li>
-                        <li><a href="/site/terms">Terms of Service</a></li>
-                        <li><a href="/site/security">Security</a></li>
                         <li><a href="/site/sitemap">Sitemap</a></li>
                     </ul>
                 </div>
+                <div class="footer-col">
+                    <h4>Community</h4>
+                    <ul>
+                        <li><a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener">Support Server</a></li>
+                        <li><a href="/site/support">Support</a></li>
+                        <li><a href="/invite" class="js-invite">Add to Discord</a></li>
+                    </ul>
+                </div>
+                <div class="footer-col">
+                    <h4>Legal</h4>
+                    <ul>
+                        <li><a href="/site/privacy">Privacy</a></li>
+                        <li><a href="/site/terms">Terms</a></li>
+                        <li><a href="/site/security">Security</a></li>
+                    </ul>
+                </div>
             </div>
-            
             <div class="footer-bottom">
-                <p>&copy; 2026 DarkLock. All rights reserved.</p>
+                <span>&copy; <span id="siteYear">2026</span> Darklock. All rights reserved.</span>
+                <span>Not affiliated with Discord Inc.</span>
             </div>
         </div>
     </footer>
 
-    
-    <script>
-        function toggleFaq(element) {
-            const item = element.parentElement;
-            item.classList.toggle('open');
-        }
-
-        document.getElementById('navToggle').addEventListener('click', function() {
-            document.getElementById('navMenu').classList.toggle('active');
-            this.classList.toggle('active');
-        });
-    </script>
+    <script src="/site/js/site.js?v=20260705"></script>
 </body>
 </html>

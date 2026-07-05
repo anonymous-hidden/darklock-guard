@@ -1,109 +1,54 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <style>html,body{background:#0a0a0f!important;color-scheme:dark}</style>
-    <meta name="color-scheme" content="dark">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Terms of Service - DarkLock</title>
-    <meta name="description" content="DarkLock Terms of Service - Rules and guidelines for using our platform.">
-    <link rel="stylesheet" href="/site/css/style.css">
-    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
-    <script src="/js/global-theme.js"></script>
-    <script src="/js/theme-effects.js"></script>
-    <link rel="stylesheet" href="/css/darklock-fx.css">
-    <script src="/js/darklock-fx.js" defer></script>
+    <title>Terms of Service — Darklock</title>
+    <meta name="description" content="The terms that govern your use of Darklock's Discord security and moderation services.">
+    <meta name="theme-color" content="#0b0d12">
+    <link rel="canonical" href="https://darklock.net/site/terms">
+    <link rel="icon" type="image/png" href="/site/images/darklock-logo.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <style>
-        .legal-content { max-width: 900px; margin: 0 auto; padding: 0 var(--space-lg); }
-        .legal-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border-color);
-            border-radius: var(--radius-lg);
-            padding: var(--space-2xl);
-            margin-bottom: var(--space-xl);
-        }
-        .legal-card h2 {
-            color: var(--accent-primary);
-            font-size: 1.5rem;
-            margin: var(--space-xl) 0 var(--space-md);
-            padding-bottom: var(--space-sm);
-            border-bottom: 1px solid var(--border-color);
-        }
-        .legal-card h2:first-child { margin-top: 0; }
-        .legal-card h3 { color: var(--text-primary); font-size: 1.15rem; margin: var(--space-lg) 0 var(--space-sm); }
-        .legal-card p { color: var(--text-secondary); line-height: 1.8; margin-bottom: var(--space-md); }
-        .legal-card ul { color: var(--text-secondary); margin-left: 1.5rem; margin-bottom: var(--space-md); }
-        .legal-card li { margin-bottom: var(--space-sm); line-height: 1.8; }
-        .legal-card strong { color: var(--text-primary); }
-        .legal-card a { color: var(--accent-primary); text-decoration: none; }
-        .legal-card a:hover { text-decoration: underline; }
-    </style>
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Sora:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/site/css/site.css?v=20260705">
+    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="">
+    <script src="/js/global-theme.js"></script>
 </head>
 <body>
-    <!-- Animated Background -->
-    <div class="animated-bg">
-        <div class="gradient-orb orb-1"></div>
-        <div class="gradient-orb orb-2"></div>
-        <div class="gradient-orb orb-3"></div>
-    </div>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <div class="site-bg" aria-hidden="true"></div>
 
-    <!-- Navigation -->
-    <nav class="navbar">
-        <div class="nav-container">
+    <header class="nav" id="siteNav">
+        <div class="nav-inner">
             <a href="/site/" class="nav-brand">
-                <div class="brand-icon">
-                    <i class="fas fa-shield-halved"></i>
-                </div>
-                <span class="brand-text">DarkLock</span>
+                <img src="/site/images/darklock-logo.png" alt="" width="28" height="28">
+                Darklock
             </a>
-            
-            <div class="nav-menu" id="navMenu">
-                <a href="/site/features" class="nav-link">Features</a>
-                <a href="/site/security" class="nav-link">Security</a>
-                <a href="/site/pricing" class="nav-link">Pricing</a>
-                <a href="/site/documentation" class="nav-link">Docs</a>
-                <a href="/platform/status" class="nav-link">Status</a>
-                <a href="/platform" class="nav-link">Platform</a>
-            </div>
-            
-            <div class="nav-actions">
-                <a href="https://admin.darklock.net/dashboard" class="btn btn-ghost">
-                    <i class="fas fa-rocket"></i>
-                    <span>Dashboard</span>
-                </a>
-                <a href="https://discord.com/api/oauth2/authorize?client_id=1439793800309379114&permissions=8&scope=bot%20applications.commands" class="btn btn-primary">
-                    <i class="fas fa-plus"></i>
-                    <span>Add to Discord</span>
-                </a>
-            </div>
-            
-            <button class="nav-toggle" id="navToggle" aria-label="Toggle menu">
-                <span></span>
-                <span></span>
-                <span></span>
-            </button>
+            <nav class="nav-links" id="navLinks" aria-label="Main">
+                <a href="/site/features">Features</a>
+                <a href="/site/pricing">Pricing</a>
+                <a href="/site/docs">Docs</a>
+                <a href="/site/support">Support</a>
+                <a href="/platform/status">Status</a>
+                <a href="/dashboard">Dashboard</a>
+                <a href="/invite" class="nav-cta js-invite">Add Darklock</a>
+            </nav>
+            <button class="nav-toggle" id="navToggle" aria-expanded="false" aria-controls="navLinks">Menu</button>
         </div>
-    </nav>
+    </header>
 
-    <!-- Page Header -->
-    <section class="page-header" style="padding: calc(100px + var(--space-3xl)) 0 var(--space-2xl);">
-        <div class="container">
-            <div class="section-header">
-                <span class="section-badge"><i class="fas fa-file-contract"></i> Legal</span>
-                <h1 class="section-title">Terms of Service</h1>
-                <p class="section-subtitle">Last updated: February 6, 2026</p>
+    <main id="main">
+        <section class="page-head">
+            <div class="container">
+                <span class="kicker">Legal</span>
+                <h1>Terms of Service</h1>
+                <p>Last updated: February 6, 2026</p>
             </div>
-        </div>
-    </section>
+        </section>
 
-    <!-- Content -->
-    <section style="padding: 0 0 var(--space-4xl);">
-        <div class="legal-content">
-            <div class="legal-card">
+        <section class="section" style="padding-top:1rem">
+            <div class="container-narrow prose">
                 <h2>1. Acceptance of Terms</h2>
                 <p>By accessing and using DarkLock services, you agree to be bound by these Terms of Service. If you do not agree to these terms, do not use our services.</p>
 
@@ -179,68 +124,61 @@
                 <h2>12. Contact</h2>
                 <p>Questions about these terms? Contact us at: <a href="mailto:support@darklock.net">support@darklock.net</a></p>
             </div>
-        </div>
-    </section>
+        </section>
+    </main>
 
-    <!-- Footer -->
     <footer class="footer">
         <div class="container">
             <div class="footer-grid">
-                <div class="footer-brand">
-                    <a href="/site/" class="brand-link">
-                        <div class="brand-icon">
-                            <i class="fas fa-shield-halved"></i>
-                        </div>
-                        <span>DarkLock</span>
+                <div>
+                    <a href="/site/" class="footer-brand">
+                        <img src="/site/images/darklock-logo.png" alt="" width="26" height="26">
+                        Darklock
                     </a>
-                    <p>Enterprise-grade security for Discord communities of all sizes.</p>
-                    <div class="social-links">
-                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" aria-label="Discord"><i class="fab fa-discord"></i></a>
-                    </div>
+                    <p class="footer-tagline">Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals — from one dashboard.</p>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Product</h4>
                     <ul>
                         <li><a href="/site/features">Features</a></li>
                         <li><a href="/site/pricing">Pricing</a></li>
-                        <li><a href="https://admin.darklock.net/dashboard">Dashboard</a></li>
                         <li><a href="/site/add-bot">Add Bot</a></li>
+                        <li><a href="/dashboard">Dashboard</a></li>
                     </ul>
                 </div>
-                
-                <div class="footer-links">
+                <div class="footer-col">
                     <h4>Resources</h4>
                     <ul>
-                        <li><a href="/site/documentation">Documentation</a></li>
+                        <li><a href="/site/docs">Documentation</a></li>
                         <li><a href="/platform/status">Status</a></li>
                         <li><a href="/site/bug-reports">Bug Reports</a></li>
-                        <li><a href="/site/support">Support</a></li>
-                    </ul>
-                </div>
-                
-                <div class="footer-links">
-                    <h4>Legal</h4>
-                    <ul>
-                        <li><a href="/site/privacy">Privacy Policy</a></li>
-                        <li><a href="/site/terms">Terms of Service</a></li>
-                        <li><a href="/site/security">Security</a></li>
                         <li><a href="/site/sitemap">Sitemap</a></li>
                     </ul>
                 </div>
+                <div class="footer-col">
+                    <h4>Community</h4>
+                    <ul>
+                        <li><a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener">Support Server</a></li>
+                        <li><a href="/site/support">Support</a></li>
+                        <li><a href="/invite" class="js-invite">Add to Discord</a></li>
+                    </ul>
+                </div>
+                <div class="footer-col">
+                    <h4>Legal</h4>
+                    <ul>
+                        <li><a href="/site/privacy">Privacy</a></li>
+                        <li><a href="/site/terms">Terms</a></li>
+                        <li><a href="/site/security">Security</a></li>
+                    </ul>
+                </div>
             </div>
-            
             <div class="footer-bottom">
-                <p>&copy; 2026 DarkLock. All rights reserved.</p>
+                <span>&copy; <span id="siteYear">2026</span> Darklock. All rights reserved.</span>
+                <span>Not affiliated with Discord Inc.</span>
             </div>
         </div>
     </footer>
 
-    <script>
-        document.getElementById('navToggle').addEventListener('click', function() {
-            document.getElementById('navMenu').classList.toggle('active');
-            this.classList.toggle('active');
-        });
-    </script>
+    <script src="/site/js/site.js?v=20260705"></script>
 </body>
 </html>
