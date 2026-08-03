@@ -197,6 +197,11 @@ function isStrictAuthPath(reqPath) {
         reqPath.startsWith('/api/admin/');
 }
 
+function isStrictPublicProductPath(reqPath) {
+    return reqPath === '/site/' ||
+        reqPath === '/platform/ridgeline';
+}
+
 function applyRouteSplitCsp(app, isSecure) {
     const strictCsp = getStrictAuthCsp();
     const compatibilityCsp = getPlatformCompatibilityCsp(isSecure);
@@ -207,7 +212,7 @@ function applyRouteSplitCsp(app, isSecure) {
             return next();
         }
 
-        if (isStrictAuthPath(req.path)) {
+        if (isStrictAuthPath(req.path) || isStrictPublicProductPath(req.path)) {
             res.setHeader('Content-Security-Policy', strictCsp);
             return next();
         }
@@ -2947,7 +2952,7 @@ class DarklockPlatform {
             return next();
         });
         this.app.get('/site/', (req, res) => {
-            res.sendFile(path.join(siteViewsDir, 'index.html'));
+            res.sendFile(path.join(siteAssetsDir, 'index.html'));
         });
         this.app.get('/site/privacy', (req, res) => {
             res.sendFile(path.join(siteViewsDir, 'privacy.html'));

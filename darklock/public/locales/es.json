@@ -361,5 +361,21 @@
       },
       "notice": "Las funciones beta pueden ser inestables y están sujetas a cambios"
     }
+  },
+  "publicNav": {
+    "platform": "Plataforma",
+    "discordBot": "Bot de Discord",
+    "ridgeline": "Ridgeline",
+    "features": "Funciones",
+    "security": "Seguridad",
+    "multiServer": "Varios servidores",
+    "pricing": "Precios",
+    "status": "Estado",
+    "support": "Soporte",
+    "dashboard": "Panel",
+    "signIn": "Iniciar sesion",
+    "getStarted": "Comenzar",
+    "addDarklock": "Agregar Darklock",
+    "backToPlatform": "Volver a la plataforma"
   }
 }

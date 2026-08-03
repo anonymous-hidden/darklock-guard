@@ -119,16 +119,219 @@
     /* ── Nav scroll state ───────────────────────────────── */
     function initNav() {
         var nav = document.getElementById('mainNav') || document.querySelector('.nav');
+        var toggle = document.getElementById('navToggle');
+        var links = document.getElementById('navLinks');
+        var previousFocus = null;
+
         if (nav) {
-            var onScroll = function () { nav.classList.toggle('scrolled', window.scrollY > 40); };
+            var onScroll = function () { nav.classList.toggle('scrolled', window.scrollY > 24); };
             window.addEventListener('scroll', onScroll, { passive: true });
             onScroll();
         }
-        var toggle = document.getElementById('navToggle');
-        var links = document.getElementById('navLinks');
-        if (toggle && links) {
-            toggle.addEventListener('click', function () { links.classList.toggle('nav-open'); });
+
+        function mobileMenuActive() {
+            return window.matchMedia('(max-width: 768px)').matches;
         }
+
+        function setMenu(open) {
+            if (!toggle || !links) return;
+            links.classList.toggle('nav-open', open);
+            toggle.setAttribute('aria-expanded', String(open));
+            toggle.setAttribute('aria-label', open ? 'Close navigation menu' : 'Open navigation menu');
+            document.body.classList.toggle('nav-open', open && mobileMenuActive());
+            if (open) {
+                previousFocus = document.activeElement;
+                var first = links.querySelector('a[href], button:not([disabled])');
+                if (first) first.focus();
+            } else if (previousFocus && typeof previousFocus.focus === 'function') {
+                previousFocus.focus();
+            }
+        }
+
+        if (toggle && links) {
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.setAttribute('aria-controls', links.id || 'navLinks');
+            toggle.addEventListener('click', function () {
+                setMenu(toggle.getAttribute('aria-expanded') !== 'true');
+            });
+            links.addEventListener('click', function (event) {
+                if (event.target.closest('a') && mobileMenuActive()) setMenu(false);
+            });
+            document.addEventListener('keydown', function (event) {
+                if (event.key === 'Escape' && toggle.getAttribute('aria-expanded') === 'true') {
+                    setMenu(false);
+                    return;
+                }
+                if (event.key !== 'Tab' || toggle.getAttribute('aria-expanded') !== 'true' || !mobileMenuActive()) return;
+                var focusable = Array.from(links.querySelectorAll('a[href], button:not([disabled])')).filter(function (element) {
+                    return !element.hidden && element.offsetParent !== null;
+                });
+                if (!focusable.length) return;
+                var first = focusable[0];
+                var last = focusable[focusable.length - 1];
+                if (event.shiftKey && document.activeElement === first) {
+                    event.preventDefault();
+                    last.focus();
+                } else if (!event.shiftKey && document.activeElement === last) {
+                    event.preventDefault();
+                    first.focus();
+                }
+            });
+            window.addEventListener('resize', function () {
+                if (!mobileMenuActive()) setMenu(false);
+            }, { passive: true });
+        }
+
+        initPublicLanguage(links);
+    }
+
+    var publicLanguages = [
+        { code: 'en', label: 'English' },
+        { code: 'es', label: 'Espanol' },
+        { code: 'fr', label: 'Francais' },
+        { code: 'de', label: 'Deutsch' },
+        { code: 'pt', label: 'Portugues' }
+    ];
+    var publicLanguageStorage = 'darklock-public-language';
+
+    function nestedValue(object, path) {
+        return path.split('.').reduce(function (value, key) {
+            return value && typeof value === 'object' ? value[key] : undefined;
+        }, object);
+    }
+
+    function applyPublicNavigation(translations, links) {
+        if (!links) return;
+        var routes = {
+            '/platform': 'platform',
+            '/site/': 'discordBot',
+            '/platform/ridgeline': 'ridgeline',
+            '/platform/status': 'status',
+            '/platform/auth/login': 'signIn',
+            '/platform/auth/signup': 'getStarted',
+            '/platform/dashboard': 'dashboard'
+        };
+        links.querySelectorAll('a').forEach(function (link) {
+            var key = link.getAttribute('data-public-i18n');
+            if (!key) {
+                try { key = routes[new URL(link.href, window.location.origin).pathname]; } catch (_) { key = null; }
+            }
+            if (!key) return;
+            var text = nestedValue(translations, 'publicNav.' + key);
+            if (typeof text === 'string' && text.trim()) link.textContent = text;
+        });
+        document.querySelectorAll('[data-public-i18n]').forEach(function (element) {
+            var text = nestedValue(translations, 'publicNav.' + element.getAttribute('data-public-i18n'));
+            if (typeof text === 'string' && text.trim()) {
+                if (element.classList.contains('back-platform')) {
+                    var arrow = document.createElement('span');
+                    arrow.setAttribute('aria-hidden', 'true');
+                    arrow.textContent = '\u2190';
+                    element.replaceChildren(arrow, document.createTextNode(' ' + text));
+                } else {
+                    element.textContent = text;
+                }
+            }
+        });
+    }
+
+    function loadPublicLanguage(code, links) {
+        return fetch('/platform/static/locales/' + encodeURIComponent(code) + '.json', { credentials: 'same-origin' })
+            .then(function (response) {
+                if (!response.ok) throw new Error('Language file unavailable');
+                return response.json();
+            })
+            .then(function (translations) {
+                applyPublicNavigation(translations, links);
+                document.documentElement.lang = code;
+                localStorage.setItem(publicLanguageStorage, code);
+                return code;
+            })
+            .catch(function () {
+                if (code !== 'en') return loadPublicLanguage('en', links);
+                return 'en';
+            });
+    }
+
+    function initPublicLanguage(links) {
+        if (!links || links.querySelector('.language-control')) return;
+        var slot = links.querySelector('[data-language-slot]');
+        if (!slot) {
+            slot = document.createElement('div');
+            slot.className = 'platform-language-slot';
+            slot.setAttribute('data-language-slot', '');
+            var action = links.querySelector('.btn-cta');
+            links.insertBefore(slot, action || null);
+        }
+        var stored = localStorage.getItem(publicLanguageStorage);
+        var current = publicLanguages.some(function (language) { return language.code === stored; }) ? stored : 'en';
+        var wrapper = document.createElement('div');
+        wrapper.className = 'language-control';
+        var trigger = document.createElement('button');
+        trigger.type = 'button';
+        trigger.className = 'language-trigger';
+        trigger.setAttribute('aria-haspopup', 'menu');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-label', 'Choose language');
+        var globe = document.createElement('span');
+        globe.setAttribute('aria-hidden', 'true');
+        globe.textContent = '\u25ce';
+        var currentLabel = document.createElement('span');
+        currentLabel.textContent = current.toUpperCase();
+        trigger.append(globe, currentLabel);
+        var menu = document.createElement('div');
+        menu.className = 'language-menu';
+        menu.setAttribute('role', 'menu');
+        menu.hidden = true;
+
+        function closeMenu(restoreFocus) {
+            menu.hidden = true;
+            trigger.setAttribute('aria-expanded', 'false');
+            if (restoreFocus) trigger.focus();
+        }
+
+        publicLanguages.forEach(function (language) {
+            var option = document.createElement('button');
+            option.type = 'button';
+            option.className = 'language-option';
+            option.dataset.language = language.code;
+            option.setAttribute('role', 'menuitemradio');
+            option.setAttribute('aria-checked', String(language.code === current));
+            var label = document.createElement('span');
+            label.textContent = language.label;
+            var code = document.createElement('span');
+            code.textContent = language.code.toUpperCase();
+            option.append(label, code);
+            option.addEventListener('click', function () {
+                loadPublicLanguage(language.code, links).then(function (active) {
+                    current = active;
+                    currentLabel.textContent = active.toUpperCase();
+                    menu.querySelectorAll('.language-option').forEach(function (item) {
+                        item.setAttribute('aria-checked', String(item.dataset.language === active));
+                    });
+                    closeMenu(true);
+                });
+            });
+            menu.appendChild(option);
+        });
+        trigger.addEventListener('click', function () {
+            var open = menu.hidden;
+            menu.hidden = !open;
+            trigger.setAttribute('aria-expanded', String(open));
+            if (open) {
+                var selected = menu.querySelector('[aria-checked="true"]');
+                if (selected) selected.focus();
+            }
+        });
+        wrapper.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape' && !menu.hidden) closeMenu(true);
+        });
+        document.addEventListener('pointerdown', function (event) {
+            if (!wrapper.contains(event.target)) closeMenu(false);
+        });
+        wrapper.append(trigger, menu);
+        slot.appendChild(wrapper);
+        loadPublicLanguage(current, links).then(function (active) { currentLabel.textContent = active.toUpperCase(); });
     }
 
     /* ── Scroll progress + back-to-top ──────────────────── */

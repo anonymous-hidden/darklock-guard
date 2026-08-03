@@ -361,5 +361,21 @@
       },
       "notice": "Beta-Funktionen können instabil sein und sich ändern"
     }
+  },
+  "publicNav": {
+    "platform": "Plattform",
+    "discordBot": "Discord Bot",
+    "ridgeline": "Ridgeline",
+    "features": "Funktionen",
+    "security": "Sicherheit",
+    "multiServer": "Mehrere Server",
+    "pricing": "Preise",
+    "status": "Status",
+    "support": "Support",
+    "dashboard": "Dashboard",
+    "signIn": "Anmelden",
+    "getStarted": "Loslegen",
+    "addDarklock": "Darklock hinzufugen",
+    "backToPlatform": "Zuruck zur Plattform"
   }
 }

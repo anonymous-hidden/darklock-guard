@@ -63,6 +63,68 @@ a { color: var(--accent-light); text-decoration: none; transition: color var(--t
 a:hover { color: #a5b4fc; }
 img { max-width: 100%; display: block; }
 
+.skip-link {
+    position: fixed;
+    z-index: 500;
+    top: 8px;
+    left: 8px;
+    transform: translateY(-150%);
+    padding: 10px 16px;
+    border-radius: 8px;
+    color: #fff;
+    background: var(--accent);
+}
+.skip-link:focus { transform: none; }
+
+.platform-language-slot { display: flex; align-items: center; }
+.language-control { position: relative; }
+.language-trigger {
+    min-height: 38px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-secondary);
+    background: transparent;
+    font: inherit;
+    font-size: 0.78rem;
+    cursor: pointer;
+}
+.language-trigger:hover { color: var(--text); border-color: var(--border-hover); }
+.language-menu {
+    position: absolute;
+    z-index: 160;
+    top: calc(100% + 8px);
+    right: 0;
+    min-width: 170px;
+    padding: 6px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: #11131a;
+    box-shadow: 0 18px 50px rgba(0,0,0,.4);
+}
+.language-menu[hidden] { display: none; }
+.language-option {
+    width: 100%;
+    min-height: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    background: transparent;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+.language-option:hover,
+.language-option[aria-checked="true"] { color: var(--text); background: rgba(255,255,255,.055); }
+body.nav-open { overflow: hidden; }
+
 /* ── CONTAINER ──────────────────────────────────────────── */
 .container { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
 
@@ -131,6 +193,11 @@ img { max-width: 100%; display: block; }
     }
     .nav-links.nav-open a { font-size: 1rem; }
     .nav-toggle { display: flex; align-items: center; justify-content: center; }
+    .platform-language-slot { width: 100%; padding: 8px 0; }
+    .language-control,
+    .language-trigger { width: 100%; }
+    .language-trigger { min-height: 46px; justify-content: space-between; }
+    .language-menu { position: static; width: 100%; margin-top: 6px; box-shadow: none; }
 }
 
 /* ── HERO ───────────────────────────────────────────────── */

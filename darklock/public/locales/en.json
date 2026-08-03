@@ -361,5 +361,21 @@
       },
       "notice": "Beta features may be unstable and are subject to change"
     }
+  },
+  "publicNav": {
+    "platform": "Platform",
+    "discordBot": "Discord Bot",
+    "ridgeline": "Ridgeline",
+    "features": "Features",
+    "security": "Security",
+    "multiServer": "Multi Server",
+    "pricing": "Pricing",
+    "status": "Status",
+    "support": "Support",
+    "dashboard": "Dashboard",
+    "signIn": "Sign In",
+    "getStarted": "Get Started",
+    "addDarklock": "Add Darklock",
+    "backToPlatform": "Back to Platform"
   }
 }
