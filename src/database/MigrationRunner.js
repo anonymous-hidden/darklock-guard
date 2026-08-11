@@ -945,8 +945,45 @@ class MigrationRunner {
                         )
                     `);
 
+                    // Migration 011 used channel/content/added_by_* names. Keep
+                    // those columns intact while exposing the canonical dashboard
+                    // schema and copying any existing note data across.
                     await this.safeAddColumn('ticket_notes', 'guild_id', 'TEXT');
+                    await this.safeAddColumn('ticket_notes', 'ticket_id', 'TEXT');
+                    await this.safeAddColumn('ticket_notes', 'staff_id', 'TEXT');
+                    await this.safeAddColumn('ticket_notes', 'staff_name', 'TEXT');
+                    await this.safeAddColumn('ticket_notes', 'note', 'TEXT');
                     await this.safeAddColumn('ticket_history', 'guild_id', 'TEXT');
+
+                    if (await this.columnExists('ticket_notes', 'channel_id')) {
+                        await this.execSQL(`
+                            UPDATE ticket_notes
+                            SET ticket_id = channel_id
+                            WHERE ticket_id IS NULL OR ticket_id = ''
+                        `);
+                    }
+                    if (await this.columnExists('ticket_notes', 'added_by_id')) {
+                        await this.execSQL(`
+                            UPDATE ticket_notes
+                            SET staff_id = added_by_id
+                            WHERE staff_id IS NULL OR staff_id = ''
+                        `);
+                    }
+                    if (await this.columnExists('ticket_notes', 'added_by_tag')) {
+                        await this.execSQL(`
+                            UPDATE ticket_notes
+                            SET staff_name = COALESCE(NULLIF(added_by_tag, ''), staff_id)
+                            WHERE staff_name IS NULL OR staff_name = ''
+                        `);
+                    }
+                    if (await this.columnExists('ticket_notes', 'content')) {
+                        await this.execSQL(`
+                            UPDATE ticket_notes
+                            SET note = content
+                            WHERE note IS NULL OR note = ''
+                        `);
+                    }
+
                     await this.execSQL('CREATE INDEX IF NOT EXISTS idx_ticket_notes_guild_ticket ON ticket_notes(guild_id, ticket_id)');
                     await this.execSQL('CREATE INDEX IF NOT EXISTS idx_ticket_history_guild_ticket ON ticket_history(guild_id, ticket_id)');
                 }

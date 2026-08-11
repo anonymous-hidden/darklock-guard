@@ -39,6 +39,69 @@ describe('guild-scoped help tickets', () => {
         expect(source).toMatch(/delete\('\/api\/help-tickets\/:ticketId', this\._requireGuildAccess\(\{ ownerOnly: true \}\)/);
     });
 
+    test('migration 026 upgrades legacy ticket notes without losing data', async () => {
+        const db = new sqlite3.Database(':memory:');
+        try {
+            await run(db, `
+                CREATE TABLE ticket_notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel_id TEXT NOT NULL,
+                    guild_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    added_by_id TEXT NOT NULL,
+                    added_by_tag TEXT,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+            `);
+            await run(db, `
+                CREATE TABLE ticket_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            `);
+            await run(db, `
+                INSERT INTO ticket_notes (
+                    channel_id, guild_id, content, added_by_id, added_by_tag
+                ) VALUES (?, ?, ?, ?, ?)
+            `, ['ticket-123', 'guild-456', 'Legacy note', 'staff-789', 'Staff User']);
+
+            const runner = new MigrationRunner(db, { info() {}, warn() {}, error() {} });
+            const migration = runner.getMigrations().find(item => item.version === '026_ticket_audit_guild_scope');
+            expect(migration).toBeDefined();
+
+            await migration.up();
+            await migration.up();
+
+            const columns = await all(db, 'PRAGMA table_info("ticket_notes")');
+            expect(columns.map(column => column.name)).toEqual(expect.arrayContaining([
+                'guild_id',
+                'ticket_id',
+                'staff_id',
+                'staff_name',
+                'note'
+            ]));
+            await expect(get(db, `
+                SELECT guild_id, ticket_id, staff_id, staff_name, note
+                FROM ticket_notes
+                WHERE id = 1
+            `)).resolves.toEqual({
+                guild_id: 'guild-456',
+                ticket_id: 'ticket-123',
+                staff_id: 'staff-789',
+                staff_name: 'Staff User',
+                note: 'Legacy note'
+            });
+            const indexes = await all(db, "SELECT name FROM sqlite_master WHERE type = 'index'");
+            expect(indexes.map(row => row.name)).toContain('idx_ticket_notes_guild_ticket');
+        } finally {
+            await close(db);
+        }
+    });
+
     test('migration 036 owns the help-ticket schema and indexes', async () => {
         const db = new sqlite3.Database(':memory:');
         try {
