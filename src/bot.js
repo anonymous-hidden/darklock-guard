@@ -14,7 +14,7 @@
         "../file-protection/agent/file-enumerator.js": "ec90cb0812b7a1fba628e03ebf3faa57c66db18f0e6268f10f386dab54ec2752",
         "../file-protection/agent/environment-guard.js": "80779afb4f2173fb95e13ec6f3d074f3adcb5ca4a1868cd0832a33373ae6d6f1",
         "../file-protection/agent/hasher.js": "34ad46b31b89b845f300c7548b8d1da161df0aa78b65c919536bc058c55145ca",
-        "../file-protection/agent/constants.js": "ec37c4e3e5c2801e4f0d01167d7617874df0cc2ba31e06aa2a95dbee73ec54d4",
+        "../file-protection/agent/constants.js": "12c6578d3ffdc693c594657a2281792c6bd1292faece5e3821d17dade65f5a9e",
         "utils/antiTamperGuard.js": "57afe060518fcaa913688e5b4cd8c0a03791faab4df3da0f3fa6b89bbf226054"
     };
     const failures = [];
