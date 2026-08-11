@@ -2,7 +2,7 @@
  * Darklock Platform - Main Server
  * Entry point for the Darklock platform shell
  * Integrates with existing Discord bot dashboard without modification
- * 
+ *
  * Security Features:
  * - Comprehensive security headers (CSP, X-Frame-Options, etc.)
  * - Rate limiting on auth endpoints
@@ -21,6 +21,12 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
+const { validateAllSecrets } = require('./utils/env-validator');
+const {
+    buildBotReachMetrics,
+    normalizeServiceRecords
+} = require('./utils/status-telemetry');
+const { generateAlphanumericCode } = require('../src/security/verification-code');
 
 // Database initialization
 const db = require('./utils/database');
@@ -33,13 +39,14 @@ const debugLogger = require('./utils/debug-logger');
 
 // Import routes
 const authRoutes = require('./routes/auth');
-const { requireAuth } = require('./admin-v4/middleware');
+const adminSecurityMiddleware = require('./admin-v4/middleware');
+const { requireAuth } = adminSecurityMiddleware;
 const profileRoutes = require('./routes/profile');
 const { router: platformRoutes, setDiscordBot: setPlatformDiscordBot } = require('./routes/platform');
-const { 
-    router: adminAuthRoutes, 
-    initializeAdminTables, 
-    requireAdminAuth 
+const {
+    router: adminAuthRoutes,
+    initializeAdminTables,
+    requireAdminAuth
 } = require('./routes/admin-auth');
 
 // CSRF Protection
@@ -60,11 +67,41 @@ const { initializeDefaultAdmins } = require('./default-admin');
 const adminV4Routes = require('./admin-v4/routes');
 const { setDiscordBot: setAdminV4DiscordBot } = require('./admin-v4/routes');
 const { initializeV4Schema } = require('./admin-v4/db/schema');
+const { registerPublicBugReportRoutes } = require('./admin-v4/public-bug-reports');
 // Room Control - hidden room control panel for trusted friends
 const roomControlStore = require('./utils/room-control-store');
 const { buildRouter: buildRoomControlRouter } = require('./routes/room-control');
 const { getHardwareSecurityHub } = require('./services/HardwareSecurityHubService');
 const hardwareApiRoutes = require('./routes/api/hardware');
+
+const hardwareAdminAccess = [
+    adminSecurityMiddleware.attachRequestContext,
+    adminSecurityMiddleware.requireAuth,
+    adminSecurityMiddleware.requirePermission('security'),
+    adminSecurityMiddleware.apiLimiter,
+    adminSecurityMiddleware.setCSRFCookie,
+    adminSecurityMiddleware.requireCSRF,
+    adminSecurityMiddleware.auditLog('hardware_security'),
+];
+
+const roomControlAdminAccess = [
+    adminSecurityMiddleware.attachRequestContext,
+    requireAdminAuth,
+    adminSecurityMiddleware.requirePermission('security'),
+    adminSecurityMiddleware.ownerOnly,
+    adminSecurityMiddleware.apiLimiter,
+    adminSecurityMiddleware.setCSRFCookie,
+    adminSecurityMiddleware.requireCSRF,
+    adminSecurityMiddleware.auditLog('room_control'),
+];
+
+const legacyAdminOverviewAccess = [
+    adminSecurityMiddleware.attachRequestContext,
+    requireAdminAuth,
+    adminSecurityMiddleware.requirePermission('overview'),
+    adminSecurityMiddleware.apiLimiter,
+    adminSecurityMiddleware.setCSRFCookie,
+];
 
 function registerDiscordAuthAliases(app) {
     const redirectWithQuery = (targetPath) => (req, res) => {
@@ -445,7 +482,8 @@ function getSecureChannelVersionPayload(channel = 'stable') {
 
 const RIDGELINE_DOWNLOAD_AUTH_REALM = 'Ridgeline Downloads';
 const RIDGELINE_DOWNLOAD_AUTH_USER = process.env.RIDGELINE_DOWNLOAD_USER || 'ridgeline';
-const RIDGELINE_DOWNLOAD_AUTH_PASSWORD = process.env.RIDGELINE_DOWNLOAD_PASSWORD || '6529758382279902309520032831946629292131332202086489634301241512871872195555556461275893045975783074547475848922973361805518417612766198800055112692640389483711634823448512874747862156222795790076211598712627213232798119309740205576779987435041739295004554';
+// No hardcoded fallback: an unset env var yields a per-process random secret, denying access instead of leaking a real password.
+const RIDGELINE_DOWNLOAD_AUTH_PASSWORD = process.env.RIDGELINE_DOWNLOAD_PASSWORD || crypto.randomBytes(32).toString('hex');
 
 function safeEqual(value, expected) {
     const left = Buffer.from(String(value || ''), 'utf8');
@@ -544,6 +582,26 @@ function readBotStatusSnapshot() {
     }
 }
 
+function buildPublicBotStats(discordBot) {
+    return buildBotReachMetrics({
+        client: discordBot?.client,
+        snapshot: readBotStatusSnapshot(),
+        staleMs: Number(process.env.BOT_STATUS_STALE_MS || 30000)
+    });
+}
+
+function sendPublicBotStats(res, discordBot) {
+    try {
+        const metrics = buildPublicBotStats(discordBot);
+        res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=20');
+        return res.json(metrics);
+    } catch (error) {
+        console.error('[API] Public bot metrics failed:', error.message);
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(503).json(buildBotReachMetrics());
+    }
+}
+
 async function buildRuntimeBotServiceStatus() {
     const botPort = Number(process.env.BOT_PORT || 3001);
     const staleMs = Number(process.env.BOT_STATUS_STALE_MS || 30000);
@@ -558,7 +616,7 @@ async function buildRuntimeBotServiceStatus() {
         : false;
 
     let status = 'offline';
-    if (portOpen && (!snapshot.exists || (snapshot.online === true && fileFresh))) {
+    if (portOpen && snapshot.online === true && fileFresh) {
         status = 'online';
     } else if (portOpen || (snapshot.online === true && !fileFresh)) {
         status = 'degraded';
@@ -703,17 +761,17 @@ class DarklockPlatform {
         this.existingApp = options.existingApp || null;
         this.discordBot = options.bot || null;
         this.hardwareHub = getHardwareSecurityHub();
-        
+
         // If bot is provided, set it for platform routes
         if (this.discordBot) {
             setPlatformDiscordBot?.(this.discordBot);
             setAdminV4DiscordBot?.(this.discordBot);
         }
-        
+
         this.setupMiddleware();
         this.setupRoutes();
     }
-    
+
     /**
      * Set the Discord bot reference (can be called after initialization)
      * @param {Object} bot - The Discord bot instance
@@ -724,21 +782,21 @@ class DarklockPlatform {
         setAdminV4DiscordBot?.(bot);
         debugLogger.log('[Darklock Platform] Discord bot reference set');
     }
-    
+
     /**
      * Configure Express middleware with comprehensive security
      */
     setupMiddleware() {
         // Trust proxy for secure cookies behind reverse proxy
         this.app.set('trust proxy', 1);
-        
+
         // Determine if we're on a secure connection
         // Check for SSL certificates in addition to environment variables
         const sslKeyPath = path.join(__dirname, 'ssl', 'key.pem');
         const sslCertPath = path.join(__dirname, 'ssl', 'cert.pem');
         const hasSslCerts = fs.existsSync(sslKeyPath) && fs.existsSync(sslCertPath);
         const isSecure = process.env.NODE_ENV === 'production' || process.env.FORCE_HTTPS === 'true' || hasSslCerts;
-        
+
         // Comprehensive security headers
         this.app.use(helmet({
             // Content Security Policy
@@ -772,7 +830,7 @@ class DarklockPlatform {
         }));
 
         applyRouteSplitCsp(this.app, isSecure);
-        
+
         // Additional security headers not covered by helmet
         this.app.use((req, res, next) => {
             // Prevent caching of sensitive pages
@@ -782,19 +840,19 @@ class DarklockPlatform {
                 res.setHeader('Expires', '0');
                 res.setHeader('Surrogate-Control', 'no-store');
             }
-            
+
             // Permissions Policy (formerly Feature-Policy)
-            res.setHeader('Permissions-Policy', 
+            res.setHeader('Permissions-Policy',
                 'accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()'
             );
-            
+
             next();
         });
-        
+
         // CORS configuration - SECURE: Explicit allowlist, no reflected origins
-        const allowedOrigins = process.env.CORS_ORIGINS 
+        const allowedOrigins = process.env.CORS_ORIGINS
             ? process.env.CORS_ORIGINS.split(',').map(o => o.trim())
-            : (process.env.NODE_ENV === 'production' 
+            : (process.env.NODE_ENV === 'production'
                 ? [
                     'https://darklock.net',
                     'https://www.darklock.net',
@@ -808,7 +866,7 @@ class DarklockPlatform {
                     'http://localhost:1421',   // Electron/Vite dev port
                   ]
                 : [
-                    'http://localhost:3000', 
+                    'http://localhost:3000',
                     'http://127.0.0.1:3000',
                     'http://localhost:3002',  // Darklock server itself
                     'http://127.0.0.1:3002',
@@ -821,22 +879,22 @@ class DarklockPlatform {
                     'tauri://localhost',      // Tauri app
                     'http://tauri.localhost'  // Tauri alternative
                   ]);
-        
+
         this.app.use(cors({
             origin: function(origin, callback) {
                 // Allow requests with no origin (same-origin, Postman, mobile apps, Tauri)
                 // Also allow Origin: null — browsers send this string when proxied through
                 // Cloudflare Tunnel for same-origin fetch requests from the room control panel.
                 if (!origin || origin === 'null') return callback(null, true);
-                
+
                 // Allow Tauri origins
                 if (origin.startsWith('tauri://')) return callback(null, true);
-                
+
                 // Check against explicit allowlist
                 if (allowedOrigins.includes(origin)) {
                     return callback(null, true);
                 }
-                
+
                 // Reject unknown origins
                 console.warn(`[CORS] Blocked request from origin: ${origin}`);
                 return callback(new Error('CORS policy: Origin not allowed'), false);
@@ -845,7 +903,7 @@ class DarklockPlatform {
             methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
             allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token']
         }));
-        
+
         // Global rate limiting (500 requests per 15 minutes per IP - generous for admin dashboard)
         const globalLimiter = rateLimit({
             windowMs: 15 * 60 * 1000,
@@ -859,52 +917,52 @@ class DarklockPlatform {
             }
         });
         this.app.use('/platform', globalLimiter);
-        
+
         // Stricter rate limiting for auth endpoints
         const authLimiter = rateLimit({
             windowMs: 15 * 60 * 1000, // 15 minutes
             max: 10, // 10 requests per window
             standardHeaders: true,
             legacyHeaders: false,
-            message: { 
-                success: false, 
-                error: 'Too many authentication attempts. Please try again in 15 minutes.' 
+            message: {
+                success: false,
+                error: 'Too many authentication attempts. Please try again in 15 minutes.'
             }
         });
         this.app.use('/platform/auth/login', authLimiter);
         this.app.use('/platform/auth/signup', authLimiter);
-        
+
         // Even stricter for 2FA verification
         const twoFALimiter = rateLimit({
             windowMs: 15 * 60 * 1000,
             max: 5,
             standardHeaders: true,
             legacyHeaders: false,
-            message: { 
-                success: false, 
-                error: 'Too many 2FA attempts. Please try again in 15 minutes.' 
+            message: {
+                success: false,
+                error: 'Too many 2FA attempts. Please try again in 15 minutes.'
             }
         });
         this.app.use('/platform/profile/api/2fa/verify', twoFALimiter);
-        
+
         // Stripe webhook needs raw body - must be before express.json()
         // (premium-success page uses normal JSON parsing)
         this.app.use('/platform/premium/webhook', express.raw({ type: 'application/json' }));
-        
+
         // Body parsers with size limits
         this.app.use(express.json({ limit: '10kb' }));
         this.app.use(express.urlencoded({ extended: true, limit: '10kb' }));
-        
+
         // Cookie parser
         this.app.use(cookieParser());
-        
+
         // CSRF protection: set token cookie on all responses, validate on state-changing requests
         this.app.use('/platform', csrfCookie);
         this.app.use('/platform/auth', csrfProtection);
         this.app.use('/platform/profile', csrfProtection);
         this.app.use('/platform/premium', csrfProtection);
         this.app.use('/admin', csrfProtection);
-        
+
         // UTF-8 charset for HTML responses
         this.app.use((req, res, next) => {
             const acceptHeader = String(req.headers.accept || '').toLowerCase();
@@ -919,10 +977,10 @@ class DarklockPlatform {
             if (req.method === 'GET' &&
                 !isApiRequest &&
                 !wantsJson &&
-                !req.path.includes('/static/') && 
-                !req.path.startsWith('/site/css/') && 
-                !req.path.startsWith('/site/js/') && 
-                !req.path.startsWith('/site/images/') && 
+                !req.path.includes('/static/') &&
+                !req.path.startsWith('/site/css/') &&
+                !req.path.startsWith('/site/js/') &&
+                !req.path.startsWith('/site/images/') &&
                 !req.path.startsWith('/js/') &&
                 !req.path.startsWith('/platform/notes/assets/') &&
                 !req.path.startsWith('/platform/notes/manifest') &&
@@ -940,10 +998,10 @@ class DarklockPlatform {
             }
             next();
         });
-        
+
         // Initialize maintenance module with database
         maintenance.init(db);
-        
+
         // Global maintenance mode enforcement - runs BEFORE all routes
         // Uses centralized maintenance configuration
         this.app.use(maintenance.createMiddleware({
@@ -967,7 +1025,7 @@ class DarklockPlatform {
             }
         }));
     }
-    
+
     /**
      * Setup API routes for Darklock Guard Desktop onboarding
      */
@@ -977,42 +1035,42 @@ class DarklockPlatform {
         const jwt = require('jsonwebtoken');
         const { getJwtSecret } = require('./utils/env-validator');
         const { rateLimitMiddleware, generateJti } = require('./utils/security');
-        
+
         // Login endpoint for Guard desktop app
         this.app.post('/api/auth/login', rateLimitMiddleware('login'), async (req, res) => {
             try {
                 const { email, password } = req.body;
-                
+
                 if (!email || !password) {
                     return res.status(400).json({ error: 'Email and password required' });
                 }
-                
+
                 // Get user from database
                 const user = await db.getUserByEmail(email);
                 if (!user) {
                     return res.status(401).json({ error: 'Invalid credentials' });
                 }
-                
+
                 // Verify password
                 const validPassword = await bcrypt.compare(password, user.password);
                 if (!validPassword) {
                     return res.status(401).json({ error: 'Invalid credentials' });
                 }
-                
+
                 // Generate JWT token
                 const jwtSecret = getJwtSecret();
                 const jti = generateJti();
                 const token = jwt.sign(
-                    { 
-                        userId: user.id, 
+                    {
+                        userId: user.id,
                         username: user.username,
                         email: user.email,
-                        jti 
+                        jti
                     },
                     jwtSecret,
                     { expiresIn: '30d' }
                 );
-                
+
                 // Store session
                 await db.createSession({
                     id: crypto.randomUUID(),
@@ -1021,7 +1079,7 @@ class DarklockPlatform {
                     ip: req.ip,
                     userAgent: req.headers['user-agent'] || 'Unknown'
                 });
-                
+
                 res.json({
                     token,
                     user: {
@@ -1036,35 +1094,35 @@ class DarklockPlatform {
                 res.status(500).json({ error: 'Internal server error' });
             }
         });
-        
+
         // Register endpoint for Guard desktop app
         this.app.post('/api/auth/register', rateLimitMiddleware('signup'), async (req, res) => {
             try {
                 const { username, email, password } = req.body;
-                
+
                 // Validation
                 if (!username || !email || !password) {
                     return res.status(400).json({ error: 'Username, email, and password required' });
                 }
-                
+
                 if (password.length < 12) {
                     return res.status(400).json({ error: 'Password must be at least 12 characters' });
                 }
-                
+
                 // Check if user already exists
                 const existingUser = await db.getUserByEmail(email);
                 if (existingUser) {
                     return res.status(409).json({ error: 'Email already registered' });
                 }
-                
+
                 const existingUsername = await db.getUserByUsername(username);
                 if (existingUsername) {
                     return res.status(409).json({ error: 'Username already taken' });
                 }
-                
+
                 // Hash password
                 const hashedPassword = await bcrypt.hash(password, 10);
-                
+
                 // Create user
                 const userId = crypto.randomUUID();
                 const user = await db.createUser({
@@ -1075,26 +1133,26 @@ class DarklockPlatform {
                     displayName: username,
                     role: 'user'
                 });
-                
+
                 if (!user || !user.id) {
                     console.error('[API Auth] createUser returned:', user);
                     throw new Error('Failed to create user');
                 }
-                
+
                 // Generate JWT token
                 const jwtSecret = getJwtSecret();
                 const jti = generateJti();
                 const token = jwt.sign(
-                    { 
-                        userId: user.id, 
+                    {
+                        userId: user.id,
                         username: user.username,
                         email: user.email,
-                        jti 
+                        jti
                     },
                     jwtSecret,
                     { expiresIn: '30d' }
                 );
-                
+
                 // Store session
                 await db.createSession({
                     id: crypto.randomUUID(),
@@ -1103,7 +1161,7 @@ class DarklockPlatform {
                     ip: req.ip,
                     userAgent: req.headers['user-agent'] || 'Unknown'
                 });
-                
+
                 res.status(201).json({
                     token,
                     user: {
@@ -1118,7 +1176,7 @@ class DarklockPlatform {
                 res.status(500).json({ error: 'Internal server error' });
             }
         });
-        
+
         // Device registration endpoint (placeholder - can be enhanced later)
         this.app.post('/api/devices/register', async (req, res) => {
             try {
@@ -1126,17 +1184,17 @@ class DarklockPlatform {
                 if (!authHeader || !authHeader.startsWith('Bearer ')) {
                     return res.status(401).json({ error: 'Unauthorized' });
                 }
-                
+
                 const token = authHeader.split(' ')[1];
                 const jwtSecret = getJwtSecret();
                 const decoded = jwt.verify(token, jwtSecret);
-                
+
                 const { device_id, public_key, name, platform } = req.body;
-                
+
                 if (!device_id || !public_key || !name) {
                     return res.status(400).json({ error: 'device_id, public_key, and name required' });
                 }
-                
+
                 // Store device registration (simple logging for now)
                 console.log('[Guard API] Device registered:', {
                     user_id: decoded.userId,
@@ -1144,7 +1202,7 @@ class DarklockPlatform {
                     name,
                     platform: platform || 'unknown'
                 });
-                
+
                 res.json({
                     success: true,
                     device: {
@@ -1162,7 +1220,7 @@ class DarklockPlatform {
             }
         });
     }
-    
+
     /**
      * Configure routes
      */
@@ -1178,12 +1236,12 @@ class DarklockPlatform {
             });
             res.status(204).send();
         });
-        
+
         this.setupGuardApiRoutes();
-        
+
         // Static files
         this.app.use('/platform/static', express.static(path.join(__dirname, 'public')));
-        
+
         // Dashboard public assets (chart-builder, widget-system, secure-auth, etc.)
         const dashboardPublicDir = path.join(__dirname, '..', 'src', 'dashboard', 'public');
         this.app.use('/js', express.static(path.join(dashboardPublicDir, 'js')));
@@ -1195,10 +1253,10 @@ class DarklockPlatform {
         this.app.use('/site/js', express.static(path.join(siteAssetsDir, 'js')));
         this.app.use('/site/images', express.static(path.join(siteAssetsDir, 'images')));
         this.app.use('/js', express.static(path.join(siteAssetsDir, 'js'))); // Backwards compatibility (website-only files)
-        
+
         // Downloads folder for installers
         this.app.use('/platform/downloads/files', requireRidgelineStaticDownloadAuth, express.static(path.join(__dirname, 'downloads')));
-        
+
         // Secure Channel PWA (mobile web app)
         const scPwaDist = path.join(__dirname, '../secure-channel/apps/dl-secure-channel-mobile/dist-pwa');
         this.app.use('/app/secure-channel', (req, res, next) => {
@@ -1219,15 +1277,15 @@ class DarklockPlatform {
         this.app.get('/app/secure-channel/*', (req, res) => {
             res.sendFile(path.join(scPwaDist, 'pwa.html'));
         });
-        
+
         // Avatars folder for user avatars
         const avatarsPath = path.join(process.env.DATA_PATH || path.join(__dirname, 'data'), 'avatars');
         this.app.use('/platform/avatars', express.static(avatarsPath));
-        
+
         // Banners folder for user profile banners
         const bannersPath = path.join(process.env.DATA_PATH || path.join(__dirname, 'data'), 'banners');
         this.app.use('/platform/banners', express.static(bannersPath));
-        
+
         // Bot dashboard route
         this.app.get('/dashboard', async (req, res) => {
             const hostname = getRequestHostname(req);
@@ -1293,14 +1351,14 @@ class DarklockPlatform {
         this.app.get('/platform', async (req, res) => {
             const token = req.cookies?.darklock_token;
             let userData = null;
-            
+
             if (token) {
                 try {
                     const jwt = require('jsonwebtoken');
                     const { requireEnv } = require('./utils/env-validator');
                     const secret = requireEnv('JWT_SECRET');
                     const decoded = jwt.verify(token, secret);
-                    
+
                     // Get user from database
                     const db = require('./utils/database');
                     const user = await db.getUserById(decoded.userId);
@@ -1318,7 +1376,7 @@ class DarklockPlatform {
                     res.clearCookie('darklock_token');
                 }
             }
-            
+
             // Read HTML file and inject user data
             const fs = require('fs');
             const { resolveView } = require('./utils/theme-resolver');
@@ -1327,19 +1385,19 @@ class DarklockPlatform {
                 htmlPath = path.join(__dirname, 'views', 'status.html');
             }
             let html = fs.readFileSync(htmlPath, 'utf8');
-            
+
             // Inject user data into script
             const userScript = `<script>window.DARKLOCK_USER = ${JSON.stringify(userData)};</script>`;
             html = html.replace('</head>', `${userScript}</head>`);
-            
+
             res.send(html);
         });
-        
+
         // Darklock Guard - Download page (Tauri app)
         this.app.get('/platform/download/darklock-guard', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/download-page.html'));
         });
-        
+
         // Ridgeline (formerly Secure Channel) - Public download page
         this.app.get('/platform/download/ridgeline', requireRidgelineDownloadAuth, (req, res) => {
             res.sendFile(path.join(__dirname, 'views/secure-channel-download.html'));
@@ -1348,7 +1406,7 @@ class DarklockPlatform {
         this.app.get('/platform/download/secure-channel', requireRidgelineDownloadAuth, (req, res) => {
             res.redirect(301, '/platform/download/ridgeline');
         });
-        
+
         // Darklock Guard - Installer download (new Tauri build + legacy fallback)
         this.app.get('/platform/api/download/darklock-guard-installer', (req, res) => {
             const format = (req.query.format || 'deb').toLowerCase();
@@ -2037,7 +2095,7 @@ class DarklockPlatform {
             });
             res.json({ files });
         });
-        
+
         // Darklock Guard - Update check endpoint (used by desktop app)
         this.app.get('/platform/api/updates/:target/:version', async (req, res) => {
             const { target, version: currentVersion } = req.params;
@@ -2047,7 +2105,7 @@ class DarklockPlatform {
                 // Read latest from database (channel-aware)
                 const Q = require('./admin-v4/db/queries');
                 const latest = await Q.getLatestAppUpdate(channel);
-                
+
                 if (!latest) {
                     return res.status(204).send(); // No updates at all
                 }
@@ -2066,7 +2124,7 @@ class DarklockPlatform {
                 // Check if we have uploaded files for this version
                 const updatesDir = path.join(__dirname, 'downloads/updates', latestVersion);
                 const baseUrl = `${req.protocol}://${req.get('host')}`;
-                
+
                 // Build platform-specific URLs
                 const platforms = {};
                 if (fs.existsSync(updatesDir)) {
@@ -2107,25 +2165,25 @@ class DarklockPlatform {
                 res.status(500).json({ error: 'Internal server error' });
             }
         });
-        
+
         // Tauri App - Download page for the new Darklock Guard Tauri application
         this.app.get('/platform/download/darklock-guard-app', (req, res) => {
             const format = req.query.format || 'windows';
             const fs = require('fs');
-            
+
             // Define paths for Tauri app installers
             const tauriBasePath = path.join(__dirname, '../ainti-tampering-app/tauri-app/src-tauri/target/release/bundle');
-            
+
             // Windows installers
             const tauriMsiPath = path.join(tauriBasePath, 'msi/Darklock Guard_1.0.0_x64_en-US.msi');
             const tauriNsisPath = path.join(tauriBasePath, 'nsis/Darklock Guard_1.0.0_x64-setup.exe');
-            
+
             // Linux installers
             const tauriDebPath = path.join(tauriBasePath, 'deb/darklock-guard_1.0.0_amd64.deb');
             const tauriAppImagePath = path.join(tauriBasePath, 'appimage/darklock-guard_1.0.0_amd64.AppImage');
-            
+
             console.log(`[Darklock] Tauri app download request for format: ${format} from IP: ${req.ip}`);
-            
+
             // Handle Windows downloads
             if (format === 'windows' || format === 'msi') {
                 if (fs.existsSync(tauriMsiPath)) {
@@ -2137,7 +2195,7 @@ class DarklockPlatform {
                     return res.download(tauriNsisPath, 'DarklockGuard-Setup.exe');
                 }
             }
-            
+
             // Handle Linux downloads
             if (format === 'linux' || format === 'deb') {
                 if (fs.existsSync(tauriDebPath)) {
@@ -2149,18 +2207,18 @@ class DarklockPlatform {
                     return res.download(tauriAppImagePath, 'DarklockGuard.AppImage');
                 }
             }
-            
+
             // If installer not found, return helpful error page
             return res.status(503).send(`
                 <html>
                     <head>
                         <title>Build Required</title>
                         <style>
-                            body { 
-                                font-family: 'Segoe UI', Arial, sans-serif; 
-                                text-align: center; 
-                                padding: 50px; 
-                                background: linear-gradient(135deg, #1a1f3a 0%, #2d1b4e 100%); 
+                            body {
+                                font-family: 'Segoe UI', Arial, sans-serif;
+                                text-align: center;
+                                padding: 50px;
+                                background: linear-gradient(135deg, #1a1f3a 0%, #2d1b4e 100%);
                                 color: #fff;
                                 margin: 0;
                                 min-height: 100vh;
@@ -2177,12 +2235,12 @@ class DarklockPlatform {
                             }
                             h1 { color: #7c4dff; margin-bottom: 20px; }
                             p { color: #a8b2d1; line-height: 1.8; margin-bottom: 15px; }
-                            .back { 
-                                color: #fff; 
+                            .back {
+                                color: #fff;
                                 background: #7c4dff;
-                                text-decoration: none; 
+                                text-decoration: none;
                                 padding: 12px 24px;
-                                margin-top: 20px; 
+                                margin-top: 20px;
                                 display: inline-block;
                                 border-radius: 6px;
                                 transition: all 0.3s ease;
@@ -2212,17 +2270,17 @@ class DarklockPlatform {
                 </html>
             `);
         });
-        
+
         // Darklock Guard - Launch desktop app (requires authentication)
         this.app.get('/platform/launch/darklock-guard', requireAuth, (req, res) => {
             const { spawn, exec } = require('child_process');
             const fs = require('fs');
             const os = require('os');
-            
+
             // Define possible installation paths based on OS
             let possiblePaths = [];
             const platform = os.platform();
-            
+
             if (platform === 'win32') {
                 // Windows paths
                 possiblePaths = [
@@ -2249,7 +2307,7 @@ class DarklockPlatform {
                     path.join(os.homedir(), 'Applications', 'Darklock Guard.app', 'Contents', 'MacOS', 'darklock-guard')
                 ];
             }
-            
+
             // Find the first existing path
             let appPath = null;
             for (const possiblePath of possiblePaths) {
@@ -2258,7 +2316,7 @@ class DarklockPlatform {
                     break;
                 }
             }
-            
+
             // If app not found, return 404 to prompt download
             if (!appPath) {
                 console.log(`[Darklock] Darklock Guard not installed. Searched paths:`, possiblePaths);
@@ -2268,22 +2326,22 @@ class DarklockPlatform {
                     needsDownload: true
                 });
             }
-            
+
             try {
                 console.log(`[Darklock] Found Darklock Guard at: ${appPath}`);
-                
+
                 // Spawn the app as a detached process
                 const child = spawn(appPath, [], {
                     detached: true,
                     stdio: 'ignore',
                     windowsHide: false
                 });
-                
+
                 // Detach from parent process
                 child.unref();
-                
+
                 console.log(`[Darklock] Launched Darklock Guard for user: ${req.user.username}`);
-                
+
                 res.json({
                     success: true,
                     message: 'Darklock Guard launched successfully'
@@ -2296,7 +2354,7 @@ class DarklockPlatform {
                 });
             }
         });
-        
+
         // Darklock Guard - Web monitor (requires platform user authentication)
         this.app.get('/platform/monitor/darklock-guard', (req, res) => {
             const token = req.cookies?.darklock_token;
@@ -2314,7 +2372,7 @@ class DarklockPlatform {
 
         // API endpoint for metrics
         // No-op here; bot reference injection handled in constructor/setBot
-        
+
         // Public Status API - for status page
         this.app.get('/api/public/status', async (req, res) => {
             try {
@@ -2325,13 +2383,13 @@ class DarklockPlatform {
                 const maintenanceMsgSetting = await db.get(`
                     SELECT value FROM platform_settings WHERE key = 'maintenance_message'
                 `);
-                
+
                 // Get active announcements (global, not expired)
                 const now = new Date().toISOString();
                 const announcements = await db.all(`
                     SELECT id, title, content, type, scope, app_id
                     FROM announcements
-                    WHERE is_active = 1 
+                    WHERE is_active = 1
                     AND (start_at IS NULL OR start_at <= ?)
                     AND (end_at IS NULL OR end_at >= ?)
                     ORDER BY type = 'critical' DESC, created_at DESC
@@ -2347,7 +2405,7 @@ class DarklockPlatform {
                         LIMIT 5
                     `).catch(() => []);
                 }) || [];
-                
+
                 // Get service statuses
                 const services = await db.all(`
                     SELECT service_name, display_name, status, status_message,
@@ -2364,12 +2422,18 @@ class DarklockPlatform {
                         ORDER BY service_name ASC
                     `).catch(() => []);
                 }) || [];
-                
+
                 const runtimeBotService = await buildRuntimeBotServiceStatus();
                 const mergedServices = withRuntimeBotService(services, runtimeBotService);
-                const liveServices = await applyRuntimeReachabilityOverlay(mergedServices);
+                const liveServices = normalizeServiceRecords(
+                    await applyRuntimeReachabilityOverlay(mergedServices)
+                );
+                const partial = liveServices.some(service => service.status === 'unknown');
 
                 res.json({
+                    success: true,
+                    partial,
+                    observedAt: new Date().toISOString(),
                     maintenance: maintenanceSetting?.value === 'true',
                     maintenanceMessage: maintenanceMsgSetting?.value || null,
                     announcements: announcements.map(a => ({
@@ -2383,34 +2447,35 @@ class DarklockPlatform {
                 console.error('[Public API] Status error:', err);
                 const runtimeBotService = await buildRuntimeBotServiceStatus().catch(() => null);
                 res.json({
-                    maintenance: false,
+                    success: false,
+                    partial: true,
+                    observedAt: new Date().toISOString(),
+                    maintenance: null,
                     announcements: [],
-                    services: runtimeBotService ? [runtimeBotService] : [
-                        { service_name: 'api', display_name: 'API', status: 'online' },
-                        { service_name: 'dashboard', display_name: 'Dashboard', status: 'online' }
-                    ]
+                    services: normalizeServiceRecords(runtimeBotService ? [runtimeBotService] : []),
+                    error: 'Some status sources are unavailable'
                 });
             }
         });
-        
+
         // Public Maintenance API - for maintenance page countdown
         // Uses centralized maintenance module
         this.app.get('/api/public/maintenance-status', async (req, res) => {
             try {
                 const config = await maintenance.getMaintenanceConfig();
-                
+
                 const platformMaintenance = config.platform.enabled;
                 const isBotMaintenance = config.bot.enabled;
-                
+
                 // Determine which maintenance is active
                 let maintenanceMessage = config.platform.message;
                 let maintenanceEndTime = config.platform.endTime;
-                
+
                 if (isBotMaintenance && !platformMaintenance) {
                     maintenanceMessage = config.bot.reason || 'The Discord bot is currently undergoing maintenance.';
                     maintenanceEndTime = config.bot.endTime;
                 }
-                
+
                 res.json({
                     success: true,
                     maintenance: {
@@ -2433,38 +2498,38 @@ class DarklockPlatform {
                 });
             }
         });
-        
+
         // Documentation page
         this.app.get('/platform/docs', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/docs.html'));
         });
-        
+
         // Ridgeline product page (coming soon)
         this.app.get('/platform/ridgeline', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/ridgeline.html'));
         });
-        
+
         // System Status page
         this.app.get('/platform/status', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/status.html'));
         });
-        
+
         // Maintenance page (public)
         this.app.get('/maintenance', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/maintenance.html'));
         });
-        
+
         // Platform maintenance page (public)
         this.app.get('/platform/maintenance', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/maintenance.html'));
         });
-        
+
         // Public maintenance status API (for maintenance page)
         this.app.get('/platform/maintenance/status', async (req, res) => {
             try {
                 const scope = req.query.scope || 'platform';
                 const config = await maintenance.getMaintenanceConfig();
-                
+
                 let maintenanceData;
                 if (scope === 'platform') {
                     maintenanceData = {
@@ -2488,7 +2553,7 @@ class DarklockPlatform {
                         endTime: config.platform.endTime || config.bot.endTime
                     };
                 }
-                
+
                 res.json({
                     success: true,
                     maintenance: maintenanceData
@@ -2503,32 +2568,32 @@ class DarklockPlatform {
                 });
             }
         });
-        
+
         // Changelog page
         this.app.get('/platform/changelog', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/changelog.html'));
         });
-        
+
         // Privacy Policy page
         this.app.get('/platform/privacy', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/privacy.html'));
         });
-        
+
         // Terms of Service page
         this.app.get('/platform/terms', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/terms.html'));
         });
-        
+
         // Security page
         this.app.get('/platform/security', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/security.html'));
         });
-        
+
         // Downloads page
         this.app.get('/platform/downloads', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/downloads.html'));
         });
-        
+
         // Health check endpoint for monitoring (public)
         this.app.get('/platform/api/health', async (req, res) => {
             try {
@@ -2538,7 +2603,7 @@ class DarklockPlatform {
                 const runtimeBotService = await buildRuntimeBotServiceStatus();
 
                 const overallStatus = runtimeBotService.status === 'online' ? 'healthy' : 'degraded';
-                
+
                 res.json({
                     status: overallStatus,
                     uptime: process.uptime(),
@@ -2560,44 +2625,8 @@ class DarklockPlatform {
         });
 
         // Public stats endpoint for /site/ landing page (live bot metrics)
-        this.app.get('/api/stats', (req, res) => {
-            try {
-                const fs = require('fs');
-                const client = this.discordBot?.client;
-                const guilds = client?.guilds?.cache;
-                let servers = guilds ? guilds.size : 0;
-                let users = 0;
-                if (guilds) {
-                    guilds.forEach(g => { users += g.memberCount || 0; });
-                }
-
-                // Fallback to persisted bot status when live client cache is unavailable.
-                if ((servers === 0 || users === 0) && !guilds) {
-                    try {
-                        const statusPath = path.join(process.env.DATA_PATH || path.join(__dirname, '..', 'data'), 'bot_status.json');
-                        if (fs.existsSync(statusPath)) {
-                            const status = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-                            if (typeof status.guild_count === 'number') servers = status.guild_count;
-                            if (typeof status.user_count === 'number') users = status.user_count;
-                        }
-                    } catch (fallbackErr) {
-                        console.warn('[API] Stats fallback read failed:', fallbackErr.message);
-                    }
-                }
-
-                const uptimeSeconds = client?.uptime ? Math.floor(client.uptime / 1000) : 0;
-                const uptimePercent = uptimeSeconds > 0 ? '99.9%' : 'N/A';
-                res.json({
-                    servers,
-                    users,
-                    uptime: uptimePercent,
-                    botUptime: uptimeSeconds,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                console.error('[API] Stats error:', err.message);
-                res.json({ servers: 0, users: 0, uptime: 'N/A' });
-            }
+        this.app.get(['/api/stats', '/platform/api/stats'], (req, res) => {
+            return sendPublicBotStats(res, this.discordBot);
         });
 
         // Threats & Protection Status API - for dashboard card
@@ -2611,7 +2640,7 @@ class DarklockPlatform {
                 let threatsBlocked = 0;
                 try {
                     const result = await db.get(`
-                        SELECT COUNT(*) as count FROM mod_actions 
+                        SELECT COUNT(*) as count FROM mod_actions
                         WHERE created_at > datetime('now', '-30 days')
                     `);
                     threatsBlocked = result?.count || 0;
@@ -2624,7 +2653,7 @@ class DarklockPlatform {
                 let raidsDetected = 0;
                 try {
                     const result = await db.get(`
-                        SELECT COUNT(*) as count FROM raid_detection 
+                        SELECT COUNT(*) as count FROM raid_detection
                         WHERE detected_at > datetime('now', '-30 days')
                     `);
                     raidsDetected = result?.count || 0;
@@ -2636,7 +2665,7 @@ class DarklockPlatform {
                 let antinukeIncidents = 0;
                 try {
                     const result = await db.get(`
-                        SELECT COUNT(*) as count FROM antinuke_incidents 
+                        SELECT COUNT(*) as count FROM antinuke_incidents
                         WHERE started_at > datetime('now', '-30 days')
                     `);
                     antinukeIncidents = result?.count || 0;
@@ -2651,20 +2680,20 @@ class DarklockPlatform {
                 try {
                     const sevenDaysAgo = new Date();
                     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-                    
+
                     for (let i = 6; i >= 0; i--) {
                         const dayStart = new Date(sevenDaysAgo);
                         dayStart.setDate(dayStart.getDate() + i);
                         const dayEnd = new Date(dayStart);
                         dayEnd.setDate(dayEnd.getDate() + 1);
-                        
+
                         // Count threats for this day
                         const result = await db.get(`
-                            SELECT COUNT(*) as count FROM mod_actions 
+                            SELECT COUNT(*) as count FROM mod_actions
                             WHERE created_at >= datetime(?)
                             AND created_at < datetime(?)
                         `, [dayStart.toISOString(), dayEnd.toISOString()]);
-                        
+
                         activityTrend.push({
                             date: dayStart.toISOString().split('T')[0],
                             count: result?.count || 0
@@ -2682,7 +2711,7 @@ class DarklockPlatform {
                 const recentLog = [];
                 try {
                     const results = await db.all(`
-                        SELECT 
+                        SELECT
                             'mod_action' as type,
                             action_type as description,
                             created_at as timestamp
@@ -2690,7 +2719,7 @@ class DarklockPlatform {
                         ORDER BY created_at DESC
                         LIMIT 3
                     `);
-                    
+
                     results?.forEach(row => {
                         const actionMap = {
                             'TIMEOUT_REMOVED': 'Timeout removed',
@@ -2746,64 +2775,43 @@ class DarklockPlatform {
             }
             res.json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() });
         });
-        
+
         // Auth routes
         registerDiscordAuthAliases(this.app);
         this.app.use('/platform/auth', authRoutes);
-        
+
         // Polls page (GET /platform/polls) - public, no login required
         this.app.get('/platform/polls', (req, res) => {
             res.type('html').sendFile(path.join(__dirname, 'views/polls.html'));
         });
-        
+
         // Polls API routes
         this.app.use('/platform/polls/api', pollsRouter);
-        
+
         // Room Control admin management page
-        this.app.use('/admin/room-control', requireAdminAuth, require('./routes/room-control-admin'));
+        this.app.use('/admin/room-control', roomControlAdminAccess, require('./routes/room-control-admin'));
 
         // Room Control (hidden panel) — mounted at /r/<random-slug>
         // Slug guard inside the router 404s anything that isn't the secret slug.
         this.app.use('/r', buildRoomControlRouter());
-        
+
         // Admin auth routes (/signin, /signout)
         this.app.use('/', adminAuthRoutes);
-        
-        // Public API routes (maintenance status, health, RFID - no auth required)  
+
+        // Public API routes (maintenance status, health, RFID - no auth required)
         // MUST be mounted BEFORE protected admin routes
         this.app.use('/api', publicApiRoutes);
         this.app.use('/platform/api', publicApiRoutes);
-        
-        // Admin v4 public bug report submission (must be before requireAdminAuth middleware)
-        this.app.post('/api/v4/admin/bug-reports/submit', async (req, res) => {
-            try {
-                const queries = require('./admin-v4/db/queries');
-                const middleware = require('./admin-v4/middleware');
-                const { source, reporter, email, title, description, severity, app_version, environment, logs } = req.body;
-                if (!title || !description) {
-                    return res.status(400).json({ success: false, error: 'Title and description are required' });
-                }
-                const report = await queries.createBugReport({
-                    source: source || 'site',
-                    reporter, email, title, description,
-                    severity: severity || 'medium',
-                    app_version, environment, logs,
-                    user_agent: req.headers['user-agent'],
-                    ip_address: middleware.getClientIP(req),
-                });
-                res.json({ success: true, report });
-            } catch (err) {
-                console.error('[Admin v4] Bug report submit error:', err);
-                res.status(500).json({ success: false, error: 'Failed to submit report' });
-            }
-        });
-        
+
+        // Public report intake must be registered before the authenticated admin router.
+        registerPublicBugReportRoutes(this.app);
+
         // Team Management API routes (under /api/admin for consistency with other admin APIs)
         this.app.use('/api/admin/team', teamManagementRoutes);
 
         // Hardware RFID admin API (USB Pico bridge status/challenges/cards)
-        this.app.use('/api/admin/hardware', requireAdminAuth, hardwareApiRoutes);
-        
+        this.app.use('/api/admin/hardware', hardwareAdminAccess, hardwareApiRoutes);
+
         // Admin v4 API routes (Enterprise RBAC dashboard)
         // Never cache — prevents 304 loops where browser/Cloudflare serves stale redirects
         this.app.use('/api/v4/admin', (req, res, next) => {
@@ -2815,54 +2823,54 @@ class DarklockPlatform {
 
         // Backward-compat redirect: old V3 theme CSS path → V4
         this.app.get('/api/v3/theme/css', (req, res) => res.redirect(301, '/api/v4/admin/theme/css'));
-        
+
         // Admin dashboard v4 - Serve the new SPA
         this.app.get('/admin', requireAdminAuth, (req, res) => {
             res.setHeader('Cache-Control', 'no-store');
             res.sendFile(path.join(__dirname, 'admin-v4', 'views', 'dashboard.html'));
         });
-        
+
         // Admin dashboard v3 - same message
         this.app.get('/admin/v3', requireAdminAuth, (req, res) => {
             res.redirect('/admin');
         });
-        
+
         // Admin SPA catch-all - same message
         this.app.get('/admin/*', requireAdminAuth, (req, res) => {
             res.redirect('/admin');
         });
-        
+
         // Admin dashboard legacy route redirect
         this.app.get('/admin/dashboard', requireAdminAuth, (req, res) => {
             res.redirect('/admin');
         });
-        
+
         // Admin API - Dashboard data (protected) - LEGACY - now use /api/admin/dashboard
-        this.app.get('/api/admin/legacy/dashboard', requireAdminAuth, async (req, res) => {
+        this.app.get('/api/admin/legacy/dashboard', legacyAdminOverviewAccess, async (req, res) => {
             try {
                 const today = new Date().toISOString().split('T')[0];
-                
+
                 // Get stats from audit log
                 const loginsToday = await db.get(`
-                    SELECT COUNT(*) as count FROM admin_audit_log 
+                    SELECT COUNT(*) as count FROM admin_audit_log
                     WHERE event_type = 'LOGIN_SUCCESS' AND created_at >= ?
                 `, [today]) || { count: 0 };
-                
+
                 const failedToday = await db.get(`
-                    SELECT COUNT(*) as count FROM admin_audit_log 
+                    SELECT COUNT(*) as count FROM admin_audit_log
                     WHERE event_type = 'LOGIN_FAILED' AND created_at >= ?
                 `, [today]) || { count: 0 };
-                
+
                 const activeAdmins = await db.get(`
                     SELECT COUNT(*) as count FROM admins WHERE active = 1
                 `) || { count: 0 };
-                
+
                 // Get recent audit logs
                 const auditLog = await db.all(`
-                    SELECT * FROM admin_audit_log 
+                    SELECT * FROM admin_audit_log
                     ORDER BY created_at DESC LIMIT 20
                 `) || [];
-                
+
                 res.json({
                     success: true,
                     admin: req.admin,
@@ -2878,16 +2886,16 @@ class DarklockPlatform {
                 res.status(500).json({ success: false, error: 'Failed to load dashboard data' });
             }
         });
-        
+
         // Dashboard routes disabled - SecurityDashboard manages its own routes
-        
+
         // Profile API routes
         this.app.use('/platform/profile', profileRoutes);
-        
+
         // Premium payment routes
         const premiumRoutes = require('./routes/premium-api');
         this.app.use('/platform/premium', premiumRoutes);
-        
+
         // Web verification routes
         // GET route to serve the verification page HTML
         this.app.get(['/verify/:token', '/verify/:guildId/:userId'], (req, res) => {
@@ -2917,7 +2925,7 @@ class DarklockPlatform {
                 if (!res.headersSent) res.status(err.statusCode || 500).send('Verification page unavailable');
             });
         });
-        
+
         // POST routes for verification API
         this.app.use('/api/web-verify', (req, res, next) => {
             res.set({
@@ -2933,16 +2941,16 @@ class DarklockPlatform {
         this.app.post('/api/web-verify/init', this.handleWebVerifyInit.bind(this));
         this.app.post('/api/web-verify/submit', this.handleWebVerifySubmit.bind(this));
         this.app.post('/api/web-verify/refresh', this.handleWebVerifyRefresh.bind(this));
-        
+
         // Updates routes (public + admin)
         const updatesRoutes = require('./routes/platform/updates');
         const adminUpdatesRoutes = require('./routes/platform/admin-updates');
         this.app.use('/platform/update', updatesRoutes);
         this.app.use('/api', adminUpdatesRoutes);
-        
+
         // Platform portal routes (Connected Mode)
         this.app.use('/platform', platformRoutes);
-        
+
         // Site routes (public pages)
         const siteViewsDir = path.join(__dirname, '../src/dashboard/views/site');
         this.app.get('/site', (req, res, next) => {
@@ -2996,61 +3004,27 @@ class DarklockPlatform {
         this.app.get('/site/pricing', (req, res) => {
             res.sendFile(path.join(siteViewsDir, 'pricing.html'));
         });
-        // Pro checkout is not active for public site flow yet.
-        // Keep /site/payment stable by sending users back to pricing with a notice.
-        this.app.get('/site/payment', (req, res) => {
-            res.redirect('/site/pricing?notice=free');
-        });
-        this.app.get('/site/payment.html', (req, res) => {
-            res.redirect('/site/pricing?notice=free');
-        });
+        // Checkout lives on the authenticated bot dashboard (Discord login +
+        // Stripe). Forward plan selection so the hub can preselect it.
+        const paymentRedirect = (req, res) => {
+            const plan = String(req.query.plan || '').toLowerCase();
+            const suffix = ['pro', 'enterprise'].includes(plan) ? `?plan=${plan}` : '';
+            res.redirect(`https://admin.darklock.net/payment.html${suffix}`);
+        };
+        this.app.get('/site/payment', paymentRedirect);
+        this.app.get('/site/payment.html', paymentRedirect);
         this.app.get('/site/updates', (req, res) => {
             res.sendFile(path.join(siteViewsDir, 'updates.html'));
         });
         this.app.get('/site/add-bot', (req, res) => {
             res.sendFile(path.join(siteViewsDir, 'add-bot.html'));
         });
-        
-        // Root homepage — brand landing page (with user state)
-        this.app.get('/', async (req, res) => {
-            const token = req.cookies?.darklock_token;
-            let userData = null;
 
-            if (token) {
-                try {
-                    const jwt = require('jsonwebtoken');
-                    const { requireEnv } = require('./utils/env-validator');
-                    const secret = requireEnv('JWT_SECRET');
-                    const decoded = jwt.verify(token, secret);
-                    const db = require('./utils/database');
-                    const user = await db.getUserById(decoded.userId);
-                    if (user) {
-                        userData = {
-                            id: user.id,
-                            username: user.username,
-                            email: user.email,
-                            role: user.role,
-                            displayName: user.display_name
-                        };
-                    }
-                } catch (err) {
-                    res.clearCookie('darklock_token');
-                }
-            }
-
-            const fs = require('fs');
-            const { resolveView } = require('./utils/theme-resolver');
-            let htmlPath = resolveView('landing.html');
-            if (!fs.existsSync(htmlPath)) {
-                // Fallback to the platform page if the landing view is missing
-                return res.redirect('/platform');
-            }
-            let html = fs.readFileSync(htmlPath, 'utf8');
-            const userScript = `<script>window.DARKLOCK_USER = ${JSON.stringify(userData)};</script>`;
-            html = html.replace('</head>', `${userScript}</head>`);
-            res.send(html);
+        // Keep standalone mode consistent with the embedded public entry point.
+        this.app.get('/', (req, res) => {
+            res.redirect('/platform');
         });
-        
+
         // Platform dashboard auth helper
         const dashAuth = async (req, res, next) => {
             const session = await resolveDashboardSession(req);
@@ -3493,7 +3467,7 @@ class DarklockPlatform {
             res.status(404).sendFile(path.join(__dirname, 'views/404.html'));
         });
     }
-    
+
     /**
      * Mount platform routes on existing Express app
      * This allows Darklock to coexist with the Discord bot dashboard
@@ -3509,7 +3483,7 @@ class DarklockPlatform {
         const isSecure = process.env.NODE_ENV === 'production' || process.env.FORCE_HTTPS === 'true' || hasSslCerts;
 
         applyRouteSplitCsp(existingApp, isSecure);
-        
+
         // Store and set bot reference if provided
         if (bot) {
             this.discordBot = bot;
@@ -3517,7 +3491,7 @@ class DarklockPlatform {
             setAdminV4DiscordBot?.(bot);
             console.log('[Darklock Platform] Discord bot reference set for admin API');
         }
-        
+
         // Initialize database and admin tables before mounting routes
         try {
             await db.initialize();
@@ -3525,7 +3499,7 @@ class DarklockPlatform {
             await initializeAdminSchema();
             // Team schema initialized manually via setup-team-db.js
             // await initializeTeamSchema();
-            
+
             // Initialize RBAC schema (roles, permissions, maintenance state, etc.)
             console.log('[Darklock Platform] Initializing RBAC schema...');
             // Fix legacy role_permissions table schema conflict
@@ -3535,13 +3509,13 @@ class DarklockPlatform {
                 await db.run(`DROP TABLE IF EXISTS role_permissions`);
             }
             await rbacSchema.initializeRBACSchema();
-            
+
             await initializeDefaultAdmins();
-            
+
             // Initialize Admin v4 schema (announcements, app_updates, bug_reports_v2, etc.)
             console.log('[Darklock Platform] Initializing Admin v4 schema...');
             await initializeV4Schema();
-            
+
             console.log('[Darklock Platform] ✅ Database and admin tables initialized');
 
             try {
@@ -3553,11 +3527,11 @@ class DarklockPlatform {
         } catch (err) {
             console.error('[Darklock Platform] Database initialization failed:', err);
         }
-        
+
         // Initialize maintenance module with database
         maintenance.init(db);
         console.log('[Darklock Platform] Maintenance module initialized');
-        
+
         // Add maintenance middleware for /platform routes
         // This runs BEFORE all /platform routes to enforce maintenance mode
         existingApp.use('/platform', maintenance.createMiddleware({
@@ -3581,29 +3555,29 @@ class DarklockPlatform {
             }
         }));
         console.log('[Darklock Platform] Maintenance middleware added for /platform routes');
-        
+
         // Static files
         existingApp.use('/platform/static', express.static(path.join(__dirname, 'public')));
-        
+
         // Downloads folder for installers
         existingApp.use('/platform/downloads/files', requireRidgelineStaticDownloadAuth, express.static(path.join(__dirname, 'downloads')));
-        
+
         // Avatars folder for user avatars
         const avatarsPath = path.join(process.env.DATA_PATH || path.join(__dirname, 'data'), 'avatars');
         existingApp.use('/platform/avatars', express.static(avatarsPath));
-        
+
         // Main homepage (with user state)
         existingApp.get('/platform', async (req, res) => {
             const token = req.cookies?.darklock_token;
             let userData = null;
-            
+
             if (token) {
                 try {
                     const jwt = require('jsonwebtoken');
                     const { requireEnv } = require('./utils/env-validator');
                     const secret = requireEnv('JWT_SECRET');
                     const decoded = jwt.verify(token, secret);
-                    
+
                     // Get user from database
                     const db = require('./utils/database');
                     const user = await db.getUserById(decoded.userId);
@@ -3621,7 +3595,7 @@ class DarklockPlatform {
                     res.clearCookie('darklock_token');
                 }
             }
-            
+
             // Read HTML file and inject user data
             const fs = require('fs');
             const { resolveView } = require('./utils/theme-resolver');
@@ -3630,11 +3604,11 @@ class DarklockPlatform {
                 htmlPath = path.join(__dirname, 'views', 'status.html');
             }
             let html = fs.readFileSync(htmlPath, 'utf8');
-            
+
             // Inject user data into script
             const userScript = `<script>window.DARKLOCK_USER = ${JSON.stringify(userData)};</script>`;
             html = html.replace('</head>', `${userScript}</head>`);
-            
+
             res.send(html);
         });
 
@@ -3652,7 +3626,7 @@ class DarklockPlatform {
             if (!(hasDashToken || token)) return res.redirect('/login');
             return res.sendFile(path.join(__dirname, '../src/dashboard/views/access-share.html'));
         });
-        
+
         // Darklock Guard - Download page
         existingApp.get('/platform/shop', (req, res) => {
             res.sendFile(path.join(__dirname, 'public', 'ridgeline-shop.html'));
@@ -3908,7 +3882,7 @@ class DarklockPlatform {
                 </html>
             `);
         });
-        
+
         // Darklock Secure Channel - Installer download (existingApp integration)
         existingApp.get('/platform/api/download/secure-channel-installer', requireRidgelineDownloadAuth, (req, res) => {
             const format = (req.query.format || 'deb').toLowerCase();
@@ -3977,7 +3951,7 @@ class DarklockPlatform {
                 </html>
             `);
         });
-        
+
         // Darklock Guard - Web Monitor (requires platform user authentication)
         existingApp.get('/platform/monitor/darklock-guard', (req, res) => {
             const token = req.cookies?.darklock_token;
@@ -3992,47 +3966,47 @@ class DarklockPlatform {
             }
             res.sendFile(path.join(__dirname, 'views/monitor.html'));
         });
-        
+
         // Documentation page
         existingApp.get('/platform/docs', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/docs.html'));
         });
-        
+
         // Ridgeline product page (coming soon)
         existingApp.get('/platform/ridgeline', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/ridgeline.html'));
         });
-        
+
         // System Status page
         existingApp.get('/platform/status', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/status.html'));
         });
-        
+
         // Changelog page
         existingApp.get('/platform/changelog', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/changelog.html'));
         });
-        
+
         // Privacy Policy page
         existingApp.get('/platform/privacy', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/privacy.html'));
         });
-        
+
         // Terms of Service page
         existingApp.get('/platform/terms', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/terms.html'));
         });
-        
+
         // Security page
         existingApp.get('/platform/security', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/security.html'));
         });
-        
+
         // Downloads page
         existingApp.get('/platform/downloads', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/downloads.html'));
         });
-        
+
         // Health check endpoint for monitoring (public)
         existingApp.get('/platform/api/health', async (req, res) => {
             try {
@@ -4115,9 +4089,15 @@ class DarklockPlatform {
 
                 const runtimeBotService = await buildRuntimeBotServiceStatus();
                 const mergedServices = withRuntimeBotService(services, runtimeBotService);
-                const liveServices = await applyRuntimeReachabilityOverlay(mergedServices);
+                const liveServices = normalizeServiceRecords(
+                    await applyRuntimeReachabilityOverlay(mergedServices)
+                );
+                const partial = liveServices.some(service => service.status === 'unknown');
 
                 res.json({
+                    success: true,
+                    partial,
+                    observedAt: new Date().toISOString(),
                     maintenance: maintenanceSetting?.value === 'true',
                     maintenanceMessage: maintenanceMsgSetting?.value || null,
                     announcements: announcements.map(a => ({
@@ -4131,12 +4111,13 @@ class DarklockPlatform {
                 console.error('[Public API] Status error:', err);
                 const runtimeBotService = await buildRuntimeBotServiceStatus().catch(() => null);
                 res.json({
-                    maintenance: false,
+                    success: false,
+                    partial: true,
+                    observedAt: new Date().toISOString(),
+                    maintenance: null,
                     announcements: [],
-                    services: runtimeBotService ? [runtimeBotService] : [
-                        { service_name: 'api', display_name: 'API', status: 'online' },
-                        { service_name: 'dashboard', display_name: 'Dashboard', status: 'online' }
-                    ]
+                    services: normalizeServiceRecords(runtimeBotService ? [runtimeBotService] : []),
+                    error: 'Some status sources are unavailable'
                 });
             }
         };
@@ -4146,44 +4127,9 @@ class DarklockPlatform {
 
         // Platform-prefixed stats alias for status page compatibility
         existingApp.get('/platform/api/stats', (req, res) => {
-            try {
-                const fs = require('fs');
-                const client = this.discordBot?.client;
-                const guilds = client?.guilds?.cache;
-                let servers = guilds ? guilds.size : 0;
-                let users = 0;
-                if (guilds) {
-                    guilds.forEach(g => { users += g.memberCount || 0; });
-                }
-
-                if ((servers === 0 || users === 0) && !guilds) {
-                    try {
-                        const statusPath = path.join(process.env.DATA_PATH || path.join(__dirname, '..', 'data'), 'bot_status.json');
-                        if (fs.existsSync(statusPath)) {
-                            const status = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-                            if (typeof status.guild_count === 'number') servers = status.guild_count;
-                            if (typeof status.user_count === 'number') users = status.user_count;
-                        }
-                    } catch (fallbackErr) {
-                        console.warn('[API] Stats fallback read failed:', fallbackErr.message);
-                    }
-                }
-
-                const uptimeSeconds = client?.uptime ? Math.floor(client.uptime / 1000) : 0;
-                const uptimePercent = uptimeSeconds > 0 ? '99.9%' : 'N/A';
-                res.json({
-                    servers,
-                    users,
-                    uptime: uptimePercent,
-                    botUptime: uptimeSeconds,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                console.error('[API] Stats error:', err.message);
-                res.json({ servers: 0, users: 0, uptime: 'N/A' });
-            }
+            return sendPublicBotStats(res, this.discordBot);
         });
-        
+
         // Simple root health when mounted on existing app + Pico watchdog
         existingApp.get('/health', (req, res) => {
             const monitorToken = process.env.PICO_MONITOR_TOKEN;
@@ -4195,18 +4141,18 @@ class DarklockPlatform {
             }
             res.json({ status: 'ok', uptime: process.uptime(), timestamp: new Date().toISOString() });
         });
-        
+
         // Maintenance page (public, no auth required)
         existingApp.get('/platform/maintenance', (req, res) => {
             res.sendFile(path.join(__dirname, 'views/maintenance.html'));
         });
-        
+
         // Public maintenance status API (for maintenance page) - /status endpoint
         existingApp.get('/platform/maintenance/status', async (req, res) => {
             try {
                 const scope = req.query.scope || 'platform';
                 const config = await maintenance.getMaintenanceConfig();
-                
+
                 let maintenanceData;
                 if (scope === 'platform') {
                     maintenanceData = {
@@ -4230,7 +4176,7 @@ class DarklockPlatform {
                         endTime: config.platform.endTime || config.bot.endTime
                     };
                 }
-                
+
                 res.json({
                     success: true,
                     maintenance: maintenanceData
@@ -4245,7 +4191,7 @@ class DarklockPlatform {
                 });
             }
         });
-        
+
         // Public maintenance status API (for maintenance page) - legacy endpoint
         existingApp.get('/platform/api/public/maintenance-status', async (req, res) => {
             try {
@@ -4269,7 +4215,7 @@ class DarklockPlatform {
                 });
             }
         });
-        
+
         // Auth routes
         registerDiscordAuthAliases(existingApp);
         existingApp.use('/platform/auth', authRoutes);
@@ -4279,65 +4225,32 @@ class DarklockPlatform {
             return res.type('html').sendFile(path.join(__dirname, 'views/polls.html'));
         });
         existingApp.use('/platform/polls/api', pollsRouter);
-        
+
         // Admin auth routes (/signin, /signout, /admin)
         console.log('[Darklock Platform] Registering admin auth routes at /');
         existingApp.use('/', adminAuthRoutes);
-        
+
         // Public API routes (maintenance status, health, RFID - no auth required)
         // MUST be mounted BEFORE protected admin routes
         console.log('[Darklock Platform] Registering public API routes at /api');
         existingApp.use('/api', publicApiRoutes);
         existingApp.use('/platform/api', publicApiRoutes);
 
+        // Public report intake must be registered before the authenticated admin router.
+        registerPublicBugReportRoutes(existingApp);
+
         // Public stats endpoint for /site/ landing page (live bot metrics)
         existingApp.get('/api/stats', (req, res) => {
-            try {
-                const fs = require('fs');
-                const client = this.discordBot?.client;
-                const guilds = client?.guilds?.cache;
-                let servers = guilds ? guilds.size : 0;
-                let users = 0;
-                if (guilds) {
-                    guilds.forEach(g => { users += g.memberCount || 0; });
-                }
-
-                // Fallback to persisted bot status when live client cache is unavailable.
-                if ((servers === 0 || users === 0) && !guilds) {
-                    try {
-                        const statusPath = path.join(process.env.DATA_PATH || path.join(__dirname, '..', 'data'), 'bot_status.json');
-                        if (fs.existsSync(statusPath)) {
-                            const status = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
-                            if (typeof status.guild_count === 'number') servers = status.guild_count;
-                            if (typeof status.user_count === 'number') users = status.user_count;
-                        }
-                    } catch (fallbackErr) {
-                        console.warn('[API] Stats fallback read failed:', fallbackErr.message);
-                    }
-                }
-
-                const uptimeSeconds = client?.uptime ? Math.floor(client.uptime / 1000) : 0;
-                const uptimePercent = uptimeSeconds > 0 ? '99.9%' : 'N/A';
-                res.json({
-                    servers,
-                    users,
-                    uptime: uptimePercent,
-                    botUptime: uptimeSeconds,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                console.error('[API] Stats error:', err.message);
-                res.json({ servers: 0, users: 0, uptime: 'N/A' });
-            }
+            return sendPublicBotStats(res, this.discordBot);
         });
-        
+
         // Team Management API routes
         console.log('[Darklock Platform] Registering team management routes at /api/admin/team');
         existingApp.use('/api/admin/team', teamManagementRoutes);
 
         // Hardware RFID admin API (USB Pico bridge status/challenges/cards)
-        existingApp.use('/api/admin/hardware', requireAdminAuth, hardwareApiRoutes);
-        
+        existingApp.use('/api/admin/hardware', hardwareAdminAccess, hardwareApiRoutes);
+
 // Admin v4 API routes (Enterprise RBAC dashboard)
         // Never cache — prevents 304 loops where browser/Cloudflare serves stale redirects
         existingApp.use('/api/v4/admin', (req, res, next) => {
@@ -4346,21 +4259,6 @@ class DarklockPlatform {
             next();
         });
         existingApp.use('/api/v4/admin', adminV4Routes);
-
-        // Admin v4 public bug report submission (must be before requireAdminAuth middleware)
-        existingApp.post('/api/v4/admin/bug-reports/submit', async (req, res) => {
-            try {
-                const queries = require('./admin-v4/db/queries');
-                const middleware = require('./admin-v4/middleware');
-                await middleware.validateBugReport(req, res, async () => {
-                    const result = await queries.createBugReport(req.body);
-                    res.json({ success: true, id: result.id });
-                });
-            } catch (err) {
-                console.error('[Admin v4] Bug report submit error:', err);
-                res.status(500).json({ error: 'Failed to submit bug report' });
-            }
-        });
 
         // Backward-compat redirect: old V3 theme CSS path → V4
         existingApp.get('/api/v3/theme/css', (req, res) => res.redirect(301, '/api/v4/admin/theme/css'));
@@ -4373,12 +4271,12 @@ class DarklockPlatform {
         existingApp.get('/admin/v3', requireAdminAuth, (req, res) => res.redirect('/admin'));
         existingApp.get('/admin/dashboard', requireAdminAuth, (req, res) => res.redirect('/admin'));
         existingApp.get('/admin/*', requireAdminAuth, (req, res) => res.redirect('/admin'));
-        
+
         // Dashboard routes disabled - SecurityDashboard manages its own routes
-        
+
         // Profile API routes
         existingApp.use('/platform/profile', profileRoutes);
-        
+
         // Updates routes (public + admin)
         console.log('[Darklock Platform] Loading updates routes...');
         const updatesRoutes = require('./routes/platform/updates');
@@ -4387,7 +4285,7 @@ class DarklockPlatform {
         existingApp.use('/platform/update', updatesRoutes);
         existingApp.use('/api', adminUpdatesRoutes);
         console.log('[Darklock Platform] Updates routes mounted successfully');
-        
+
         // Platform dashboard auth helper
         const dashAuth = async (req, res, next) => {
             const session = await resolveDashboardSession(req);
@@ -4827,7 +4725,7 @@ class DarklockPlatform {
 
         // Platform portal routes (Connected Mode)
         existingApp.use('/platform', platformRoutes);
-        
+
         console.log('[Darklock Platform] Routes mounted successfully');
         console.log('[Darklock Platform] Homepage: /platform');
         console.log('[Darklock Platform] Admin Login: /signin');
@@ -4841,28 +4739,31 @@ class DarklockPlatform {
         console.log('[Darklock Platform] Security: /platform/security');
         console.log('[Darklock Platform] Auth: /platform/auth/login, /platform/auth/signup');
         console.log('[Darklock Platform] Dashboard: /platform/dashboard');
-        
+
         return this;
     }
-    
+
     /**
      * Start standalone server
      */
     async start() {
-        return new Promise(async (resolve, reject) => {
+        return new Promise((resolve, reject) => {
+            void (async () => {
             try {
+                validateAllSecrets();
+
                 // Initialize database before starting server
                 console.log('[Darklock Platform] Initializing database...');
                 await db.initialize();
-                
+
                 // Initialize admin authentication tables
                 console.log('[Darklock Platform] Initializing admin auth...');
                 await initializeAdminTables();
-                
+
                 // Initialize admin dashboard schema
                 console.log('[Darklock Platform] Initializing admin dashboard schema...');
                 await initializeAdminSchema();
-                
+
                 // Initialize team management schema
                 console.log('[Darklock Platform] Initializing team management schema...');
                 await initializeTeamSchema();
@@ -4870,7 +4771,7 @@ class DarklockPlatform {
                 // Initialize polls schema
                 console.log('[Darklock Platform] Initializing polls schema...');
                 await initializePollsTable();
-                
+
                 // Initialize RBAC schema (roles, permissions, etc.)
                 console.log('[Darklock Platform] Initializing RBAC schema...');
                 // Fix legacy role_permissions table schema conflict
@@ -4880,11 +4781,11 @@ class DarklockPlatform {
                     await db.run(`DROP TABLE IF EXISTS role_permissions`);
                 }
                 await rbacSchema.initializeRBACSchema();
-                
+
                 // Initialize default admin accounts (only if no admins exist)
                 console.log('[Darklock Platform] Checking for default admin accounts...');
                 await initializeDefaultAdmins();
-                
+
                 // Initialize Admin v4 schema
                 console.log('[Darklock Platform] Initializing Admin v4 schema...');
                 await initializeV4Schema();
@@ -4892,7 +4793,7 @@ class DarklockPlatform {
                 // Initialize Room Control schema (hidden panel)
                 console.log('[Darklock Platform] Initializing Room Control schema...');
                 await roomControlStore.init();
-                
+
                 // Run session cleanup on startup
                 await db.cleanupExpiredSessions();
 
@@ -4903,7 +4804,7 @@ class DarklockPlatform {
                 } catch (hubErr) {
                     console.warn('[Darklock Platform] ⚠ Hardware security hub unavailable:', hubErr.message || hubErr);
                 }
-                
+
                 // Schedule periodic cleanup (every hour)
                 setInterval(async () => {
                     try {
@@ -4912,18 +4813,18 @@ class DarklockPlatform {
                         console.error('[Darklock Platform] Session cleanup error:', err);
                     }
                 }, 60 * 60 * 1000);
-                
+
                 // Check for SSL certificates and use HTTPS if available
                 const sslKeyPath = path.join(__dirname, 'ssl', 'key.pem');
                 const sslCertPath = path.join(__dirname, 'ssl', 'cert.pem');
-                
+
                 if (fs.existsSync(sslKeyPath) && fs.existsSync(sslCertPath)) {
                     // HTTPS mode
                     const httpsOptions = {
                         key: fs.readFileSync(sslKeyPath),
                         cert: fs.readFileSync(sslCertPath)
                     };
-                    
+
                     this.server = https.createServer(httpsOptions, this.app).listen(this.port, '0.0.0.0', () => {
                         console.log(`[Darklock Platform] ✅ HTTPS server running on port ${this.port}`);
                         console.log(`[Darklock Platform] Homepage: https://0.0.0.0:${this.port}/platform`);
@@ -4943,9 +4844,10 @@ class DarklockPlatform {
                 console.error('[Darklock Platform] Failed to start server:', err);
                 reject(err);
             }
+            })();
         });
     }
-    
+
     /**
      * Web Verification Routes
      */
@@ -5067,9 +4969,7 @@ class DarklockPlatform {
                 // If method needs a visible code, generate a fresh one and update the session
                 let captchaCode = null;
                 if (session.method === 'captcha') {
-                    const crypto = require('crypto');
-                    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-                    captchaCode = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+                    captchaCode = generateAlphanumericCode(6);
                     const codeHash = crypto.createHash('sha256').update(captchaCode.toLowerCase()).digest('hex');
                     const newExpiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
                     await this.discordBot.database.run(
@@ -5097,7 +4997,7 @@ class DarklockPlatform {
             if (guildId && userId) {
                 console.log('[WebVerifyTrace] init legacy lookup starting on platform server', trace);
                 const session = await this.discordBot.database.get(
-                    `SELECT * FROM verification_sessions 
+                    `SELECT * FROM verification_sessions
                      WHERE guild_id = ? AND user_id = ? AND status = 'pending'
                      ORDER BY created_at DESC LIMIT 1`,
                     [guildId, userId]
@@ -5150,7 +5050,7 @@ class DarklockPlatform {
                 userAgent: req.get('user-agent') || null
             };
             console.log('[WebVerifyTrace] submit request reached platform server', trace);
-            
+
             if (!this.discordBot?.database) {
                 console.warn('[WebVerifyTrace] submit failed: bot database unavailable', trace);
                 const proxied = await this.proxyWebVerifyToBot(req, res, trace);
@@ -5220,19 +5120,19 @@ class DarklockPlatform {
             if (code) {
                 const crypto = require('crypto');
                 const codeHash = crypto.createHash('sha256').update(code.toLowerCase()).digest('hex');
-                
+
                 if (codeHash !== session.code_hash) {
                     // Increment attempts
                     await this.discordBot.database.run(
                         `UPDATE verification_sessions SET attempts = attempts + 1 WHERE id = ?`,
                         [session.id]
                     );
-                    
+
                     const updated = await this.discordBot.database.get(
-                        `SELECT attempts FROM verification_sessions WHERE id = ?`, 
+                        `SELECT attempts FROM verification_sessions WHERE id = ?`,
                         [session.id]
                     );
-                    
+
                     if (updated?.attempts >= 5) {
                         await this.discordBot.database.run(
                             `UPDATE verification_sessions SET status = 'failed' WHERE id = ?`,
@@ -5240,8 +5140,8 @@ class DarklockPlatform {
                         );
                         return res.status(403).json({ error: 'Too many failed attempts. Please contact staff.' });
                     }
-                    
-                    return res.status(400).json({ 
+
+                    return res.status(400).json({
                         error: 'Incorrect code',
                         remaining: 5 - (updated?.attempts || 0)
                     });
@@ -5298,12 +5198,7 @@ class DarklockPlatform {
             }
 
             // Generate new code
-            const crypto = require('crypto');
-            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            let code = '';
-            for (let i = 0; i < 6; i++) {
-                code += chars.charAt(Math.floor(Math.random() * chars.length));
-            }
+            const code = generateAlphanumericCode(6);
             const codeHash = crypto.createHash('sha256').update(code.toLowerCase()).digest('hex');
 
             // Update session
@@ -5330,8 +5225,8 @@ class DarklockPlatform {
                 // DM failed - code still available via API response
             }
 
-            return res.json({ 
-                success: true, 
+            return res.json({
+                success: true,
                 message: 'New code sent to your DMs',
                 expiresAt: newExpiry,
                 captchaCode: code
@@ -5417,7 +5312,7 @@ class DarklockPlatform {
         // Delete any old sessions for this user
         console.log('[WebVerifyTrace] complete deleting old sessions on platform server', trace);
         await this.discordBot.database.run(
-            `DELETE FROM verification_sessions 
+            `DELETE FROM verification_sessions
              WHERE guild_id = ? AND user_id = ? AND id != ?`,
             [session.guild_id, session.user_id, session.id]
         );
@@ -5425,7 +5320,7 @@ class DarklockPlatform {
         // Update session status
         console.log('[WebVerifyTrace] complete updating session status on platform server', trace);
         await this.discordBot.database.run(
-            `UPDATE verification_sessions 
+            `UPDATE verification_sessions
              SET status = 'completed', completed_at = CURRENT_TIMESTAMP, completed_by = ?
              WHERE id = ?`,
             ['web', session.id]

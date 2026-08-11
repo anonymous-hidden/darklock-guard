@@ -108,7 +108,7 @@ class ConfigSubscriber {
      */
     _registerCoreSubscriptions() {
         // ─── Anti-Spam: push threshold changes immediately ───
-        this.on(/^(anti_spam_enabled|antispam_enabled|spam_message_limit|spam_time_window|spam_action)$/, async (event) => {
+        this.on(/^(anti_spam|antispam|spam_|mention_spam|emoji_spam)/, async (event) => {
             const antiSpam = this.bot.antiSpam;
             if (!antiSpam) return;
 
@@ -120,7 +120,7 @@ class ConfigSubscriber {
         });
 
         // ─── Anti-Raid: invalidate + toggle lockdown awareness ───
-        this.on(/^(anti_raid_enabled|antiraid_enabled|raid_join_limit|raid_time_window|raid_action)$/, async (event) => {
+        this.on(/^(anti_raid|antiraid|raid_)/, async (event) => {
             const antiRaid = this.bot.antiRaid;
             if (!antiRaid) return;
 
@@ -147,11 +147,13 @@ class ConfigSubscriber {
 
             if (typeof antiNuke.invalidateCache === 'function') {
                 antiNuke.invalidateCache(event.guildId);
+            } else if (typeof antiNuke.onSettingsChanged === 'function') {
+                await antiNuke.onSettingsChanged(event.guildId, { [event.key]: event.newValue });
             }
         });
 
         // ─── Anti-Phishing: toggle state ───
-        this.on(/^anti_phishing_enabled$/, async (event) => {
+        this.on(/^(anti_phishing|antiphishing|phishing_)/, async (event) => {
             const antiPhishing = this.bot.antiPhishing;
             if (!antiPhishing) return;
 
@@ -178,11 +180,13 @@ class ConfigSubscriber {
             // WordFilter already has a cache with invalidate — use it
             if (typeof wordFilter.invalidateCache === 'function') {
                 wordFilter.invalidateCache(event.guildId);
+            } else if (typeof wordFilter.clearCache === 'function') {
+                wordFilter.clearCache(event.guildId);
             }
         });
 
         // ─── AutoMod: general toggle ───
-        this.on(/^(auto_mod_enabled|automod_enabled)$/, async (event) => {
+        this.on(/^(auto_mod|automod|caps_|mention_limit|emoji_limit)/, async (event) => {
             const autoMod = this.bot.autoMod;
             if (!autoMod) return;
 
@@ -193,7 +197,7 @@ class ConfigSubscriber {
 
         // ─── Verification: push config changes ───
         this.on(/^(verification_enabled|verification_method|verification_profile|verification_channel_id|verified_role_id|unverified_role_id|verification_timeout|verification_min_account_age)/, async (event) => {
-            const verification = this.bot.userVerification || this.bot.verificationSystem;
+            const verification = this.bot.verificationService || this.bot.userVerification || this.bot.verificationSystem;
             if (!verification) return;
 
             if (typeof verification.invalidateCache === 'function') {
@@ -202,15 +206,34 @@ class ConfigSubscriber {
         });
 
         // ─── Logging: update log channel references ───
-        this.on(/^(mod_log_channel|logging_enabled|log_channel)/, async (event) => {
+        this.on(/^(mod_log_channel|logging_|log_|.*_log_channel)/, async (event) => {
+            if (typeof this.bot.discordLogger?.invalidateCache === 'function') {
+                this.bot.discordLogger.invalidateCache(event.guildId);
+            }
             // No specific module — logging reads fresh from config each time.
             // This subscription exists as a hook point for future log-channel caching.
         });
 
         // ─── Welcome/Goodbye: push message changes ───
-        this.on(/^(welcome_enabled|welcome_channel|welcome_message|goodbye_enabled|goodbye_channel|goodbye_message)$/, async (event) => {
+        this.on(/^(auto_role|autorole|reaction_role)/, async (event) => {
+            const module = this.bot.autoRole || this.bot.autorole || this.bot.reactionRoles;
+            if (typeof module?.invalidateCache === 'function') {
+                module.invalidateCache(event.guildId);
+            }
+        });
+
+        this.on(/^(welcome_|goodbye_)/, async (event) => {
             // Welcome system reads fresh from DB — no cache to invalidate.
             // Hook point for future caching.
+        });
+
+        this.on(/^ticket_/, async (event) => {
+            const ticketSystem = this.bot.ticketSystem;
+            if (typeof ticketSystem?.clearConfigCache === 'function') {
+                ticketSystem.clearConfigCache(event.guildId);
+            } else if (ticketSystem?.configCache instanceof Map) {
+                ticketSystem.configCache.delete(event.guildId);
+            }
         });
 
         // ─── Escalation thresholds ───

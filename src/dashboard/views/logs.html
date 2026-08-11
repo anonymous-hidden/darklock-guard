@@ -301,6 +301,7 @@
             opacity: 0.5;
         }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body>
     <!-- Include shared server selector component -->
@@ -343,12 +344,8 @@
                     </select>
                 </div>
                 <div class="filter-group">
-                    <label>Guild ID</label>
-                    <input type="text" id="filterGuild" placeholder="Enter guild ID">
-                </div>
-                <div class="filter-group">
-                    <label>User ID</label>
-                    <input type="text" id="filterUser" placeholder="Enter user ID">
+                    <label for="filterUser">Member</label>
+                    <input type="text" id="filterUser" data-darklock-selector="member" data-placeholder="Search server members" data-min-query="2" data-limit="20" aria-label="Filter logs by server member">
                 </div>
                 <div class="filter-group">
                     <label>Start Date</label>
@@ -380,6 +377,7 @@
     </div>
 
     <script src="/js/secure-auth.js"></script>
+    <script src="/js/server-selectors.js"></script>
 <script>
         let currentTab = 'bot';
         let currentPage = 0;
@@ -417,8 +415,8 @@
 
         // Helper function to get current guild ID from UI
         function getCurrentGuildId() {
-            const guildSelect = document.getElementById('filterGuild');
-            return guildSelect ? guildSelect.value : null;
+            const query = new URLSearchParams(window.location.search);
+            return query.get('guildId') || localStorage.getItem('selectedGuildId') || localStorage.getItem('currentGuildId');
         }
 
         async function loadLogs() {
@@ -428,7 +426,7 @@
             });
 
             const type = document.getElementById('filterType')?.value;
-            const guild = document.getElementById('filterGuild')?.value;
+            const guild = getCurrentGuildId();
             const user = document.getElementById('filterUser')?.value;
             const startDate = document.getElementById('filterStartDate')?.value;
             const endDate = document.getElementById('filterEndDate')?.value;
@@ -593,7 +591,6 @@
 
         function clearFilters() {
             document.getElementById('filterType').value = '';
-            document.getElementById('filterGuild').value = '';
             document.getElementById('filterUser').value = '';
             document.getElementById('filterStartDate').value = '';
             document.getElementById('filterEndDate').value = '';

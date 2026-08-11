@@ -19,6 +19,7 @@ class AppealSystem {
 
     async ensureTables() {
         return new Promise((resolve, reject) => {
+            let schemaError = null;
             this.db.serialize(() => {
                 // Appeal system config
                 this.db.run(`
@@ -29,10 +30,31 @@ class AppealSystem {
                         cooldown_hours INTEGER DEFAULT 168,
                         auto_dm_banned INTEGER DEFAULT 1,
                         appeal_url TEXT,
+                        message_template TEXT,
+                        require_reason INTEGER DEFAULT 1,
+                        min_length INTEGER DEFAULT 50,
                         required_questions TEXT DEFAULT '[]',
-                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                     )
                 `);
+
+                // CREATE TABLE IF NOT EXISTS does not update older installations.
+                // Keep the runtime schema additive so dashboard saves remain safe
+                // even when an earlier migration was already marked as complete.
+                const appealConfigColumns = [
+                    ['message_template', 'TEXT'],
+                    ['require_reason', 'INTEGER DEFAULT 1'],
+                    ['min_length', 'INTEGER DEFAULT 50'],
+                    ['updated_at', 'DATETIME']
+                ];
+                for (const [column, definition] of appealConfigColumns) {
+                    this.db.run(`ALTER TABLE appeal_config ADD COLUMN ${column} ${definition}`, (err) => {
+                        if (err && !/duplicate column name/i.test(err.message || '')) {
+                            schemaError ||= err;
+                        }
+                    });
+                }
 
                 // Appeals
                 this.db.run(`
@@ -65,6 +87,7 @@ class AppealSystem {
                     )
                 `, (err) => {
                     if (err) reject(err);
+                    else if (schemaError) reject(schemaError);
                     else resolve();
                 });
 
@@ -94,18 +117,29 @@ class AppealSystem {
     async setup(guildId, settings) {
         return new Promise((resolve, reject) => {
             this.db.run(
-                `INSERT INTO appeal_config (guild_id, enabled, review_channel_id, cooldown_hours, auto_dm_banned, appeal_url)
-                 VALUES (?, 1, ?, ?, ?, ?)
+                `INSERT INTO appeal_config (
+                    guild_id, enabled, review_channel_id, cooldown_hours, auto_dm_banned,
+                    appeal_url, message_template, require_reason, min_length, updated_at
+                 )
+                 VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                  ON CONFLICT(guild_id) DO UPDATE SET
                     enabled = 1,
                     review_channel_id = ?,
                     cooldown_hours = ?,
                     auto_dm_banned = ?,
-                    appeal_url = ?`,
-                [guildId, settings.reviewChannelId, settings.cooldownHours || 168, 
+                    appeal_url = ?,
+                    message_template = ?,
+                    require_reason = ?,
+                    min_length = ?,
+                    updated_at = CURRENT_TIMESTAMP`,
+                [guildId, settings.reviewChannelId, settings.cooldownHours || 168,
                  settings.autoDmBanned ? 1 : 0, settings.appealUrl,
+                 settings.messageTemplate || null, settings.requireReason === false ? 0 : 1,
+                 settings.minLength || 50,
                  settings.reviewChannelId, settings.cooldownHours || 168,
-                 settings.autoDmBanned ? 1 : 0, settings.appealUrl],
+                 settings.autoDmBanned ? 1 : 0, settings.appealUrl,
+                 settings.messageTemplate || null, settings.requireReason === false ? 0 : 1,
+                 settings.minLength || 50],
                 function(err) {
                     if (err) reject(err);
                     else resolve(true);
@@ -143,11 +177,14 @@ class AppealSystem {
                 )
                 .setTimestamp();
 
-            if (config.appeal_url) {
-                embed.setDescription(`If you believe this ban was in error, you can appeal using the link below:\n\n**Appeal URL:** ${config.appeal_url}`);
-            } else {
-                embed.setDescription('You may be able to appeal this ban. Contact the server staff for more information.');
-            }
+            const template = config.message_template || 'You have been banned from {server}.\n\nReason: {reason}\n\nIf you believe this was a mistake, you can submit an appeal.';
+            const description = template
+                .replaceAll('{server}', guildBan.guild.name)
+                .replaceAll('{reason}', guildBan.reason || 'No reason provided')
+                .slice(0, 3800);
+            embed.setDescription(config.appeal_url
+                ? `${description}\n\nAppeal form: ${config.appeal_url}`.slice(0, 4096)
+                : description);
 
             const buttons = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
@@ -167,6 +204,7 @@ class AppealSystem {
     async canSubmitAppeal(guildId, odod) {
         const config = await this.getConfig(guildId);
         if (!config) return { allowed: false, reason: 'Appeals not configured' };
+        if (!config.enabled) return { allowed: false, reason: 'Appeals are disabled for this server.' };
 
         // Check for existing pending appeal
         const pending = await this.getPendingAppeal(guildId, odod);
@@ -228,12 +266,22 @@ class AppealSystem {
             return { success: false, error: reason };
         }
 
+        const config = await this.getConfig(guildId);
+        const appealReason = String(data?.appealReason || '').trim();
+        const minLength = Math.min(Math.max(Number(config?.min_length) || 50, 10), 500);
+        if (config?.require_reason !== 0 && appealReason.length < minLength) {
+            return { success: false, error: `Appeal reason must be at least ${minLength} characters.` };
+        }
+        if (appealReason.length > 4000) {
+            return { success: false, error: 'Appeal reason cannot exceed 4,000 characters.' };
+        }
+
         try {
             const appealId = await new Promise((resolve, reject) => {
                 this.db.run(
                     `INSERT INTO appeals (guild_id, user_id, ban_reason, appeal_reason, additional_info, answers)
                      VALUES (?, ?, ?, ?, ?, ?)`,
-                    [guildId, odod, data.banReason, data.appealReason, data.additionalInfo, JSON.stringify(data.answers || {})],
+                    [guildId, odod, data.banReason, appealReason, data.additionalInfo, JSON.stringify(data.answers || {})],
                     function(err) {
                         if (err) reject(err);
                         else resolve(this.lastID);
@@ -243,6 +291,16 @@ class AppealSystem {
 
             // Send to review channel
             await this.sendToReviewChannel(guildId, appealId, odod, data);
+
+            const guild = await this.bot.client.guilds.fetch(guildId).catch(() => null);
+            if (guild && this.bot.discordLogger) {
+                await this.bot.discordLogger.logModeration(guild, {
+                    action: 'appeal_created',
+                    targetId: odod,
+                    caseId: appealId,
+                    details: 'Ban appeal submitted and queued for staff review'
+                });
+            }
 
             return { success: true, appealId };
         } catch (error) {
@@ -344,6 +402,16 @@ class AppealSystem {
             // Notify user
             await this.notifyUser(appeal.user_id, appeal.guild_id, 'approved', notes);
 
+            if (guild && this.bot.discordLogger) {
+                await this.bot.discordLogger.logModeration(guild, {
+                    action: 'appeal_approved',
+                    targetId: appeal.user_id,
+                    moderatorId: reviewerId,
+                    caseId: appealId,
+                    details: 'Ban removed and appeal marked approved'
+                });
+            }
+
             return { success: true };
         } catch (error) {
             this.bot.logger.error('Failed to approve appeal:', error);
@@ -372,6 +440,17 @@ class AppealSystem {
 
             // Notify user
             await this.notifyUser(appeal.user_id, appeal.guild_id, 'denied', notes);
+
+            const guild = await this.bot.client.guilds.fetch(appeal.guild_id).catch(() => null);
+            if (guild && this.bot.discordLogger) {
+                await this.bot.discordLogger.logModeration(guild, {
+                    action: 'appeal_denied',
+                    targetId: appeal.user_id,
+                    moderatorId: reviewerId,
+                    caseId: appealId,
+                    details: 'Appeal marked denied'
+                });
+            }
 
             return { success: true };
         } catch (error) {

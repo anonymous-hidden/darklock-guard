@@ -1,8 +1,19 @@
-const { 
-    ActionRowBuilder, 
+const {
+    ActionRowBuilder,
     StringSelectMenuBuilder,
     EmbedBuilder
 } = require('discord.js');
+const { getEntitlementService } = require('../services/entitlements');
+
+async function hasCurrentEnterprise(bot, guildId) {
+    try {
+        const entitlement = await getEntitlementService(bot).guildHasTier(guildId, 'enterprise');
+        return entitlement.state === 'current' && entitlement.allowed === true;
+    } catch (error) {
+        bot?.logger?.warn?.('[ChannelAccess] Entitlement check unavailable; paid action skipped.');
+        return false;
+    }
+}
 
 module.exports = {
     name: 'interactionCreate',
@@ -24,6 +35,13 @@ module.exports = {
 
 async function handleChannelAccessButton(interaction, bot) {
     try {
+        if (!await hasCurrentEnterprise(bot, interaction.guild?.id)) {
+            return await interaction.reply({
+                content: 'Channel access is currently unavailable for this server.',
+                ephemeral: true
+            });
+        }
+
         const panelId = interaction.customId.replace('channel_access_', '');
 
         // Get the panel
@@ -149,6 +167,14 @@ async function handleChannelAccessButton(interaction, bot) {
 async function handleChannelAccessSelect(interaction, bot) {
     try {
         await interaction.deferUpdate();
+
+        if (!await hasCurrentEnterprise(bot, interaction.guild?.id)) {
+            return await interaction.editReply({
+                content: 'Channel access is currently unavailable for this server.',
+                embeds: [],
+                components: []
+            });
+        }
 
         const panelId = interaction.customId.replace('channel_access_select_', '');
         const selectedRoleId = interaction.values[0];

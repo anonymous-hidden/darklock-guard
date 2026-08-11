@@ -1,8 +1,32 @@
+const { getEntitlementService } = require('../services/entitlements');
+
+async function hasCurrentPro(bot, guildId) {
+    try {
+        const entitlement = await getEntitlementService(bot).guildHasTier(guildId, 'pro');
+        return entitlement.state === 'current' && entitlement.allowed === true;
+    } catch (error) {
+        bot?.logger?.warn?.('[ReactionRoles] Entitlement check unavailable; paid action skipped.');
+        return false;
+    }
+}
+
 module.exports = async function handleReactionRoleButton(interaction) {
     if (!interaction.isButton() || !interaction.customId.startsWith('rr_')) return;
 
     try {
         await interaction.deferReply({ ephemeral: true });
+
+        const bot = interaction.client.bot;
+        if (!await hasCurrentPro(bot, interaction.guild?.id)) {
+            return await interaction.editReply({ content: 'Reaction roles are currently unavailable for this server.' });
+        }
+
+        const reactionConfig = bot?.configService
+            ? await bot.configService.resolveEffective(interaction.guild.id)
+            : await interaction.client.database.getGuildConfig(interaction.guild.id);
+        if (!(reactionConfig?.reaction_roles_enabled || reactionConfig?.reactionroles_enabled)) {
+            return await interaction.editReply({ content: 'Reaction roles are currently disabled for this server.' });
+        }
 
         // customId format: rr_<panelId>_<roleId>
         // roleId is always a numeric Discord snowflake, so split it off from the end.

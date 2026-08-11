@@ -67,7 +67,8 @@ class Database {
                 console.log(`✅ Versioned migrations: ${result.applied} applied, ${result.skipped} skipped`);
             }
         } catch (err) {
-            console.error('⚠️  Versioned migration error (non-fatal):', err.message);
+            console.error('Versioned migration failed; database startup is blocked:', err.message);
+            throw err;
         }
     }
 
@@ -323,6 +324,7 @@ class Database {
                     CREATE TABLE IF NOT EXISTS dashboard_access (
                         guild_id TEXT NOT NULL,
                         user_id TEXT NOT NULL,
+                        permission_level TEXT NOT NULL DEFAULT 'viewer',
                         granted_by TEXT,
                         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                         PRIMARY KEY (guild_id, user_id)
@@ -338,6 +340,7 @@ class Database {
                     CREATE TABLE IF NOT EXISTS dashboard_role_access (
                         guild_id TEXT NOT NULL,
                         role_id TEXT NOT NULL,
+                        permission_level TEXT NOT NULL DEFAULT 'viewer',
                         granted_by TEXT,
                         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                         PRIMARY KEY (guild_id, role_id)
@@ -353,6 +356,7 @@ class Database {
                     CREATE TABLE IF NOT EXISTS dashboard_access_codes (
                         code TEXT PRIMARY KEY,
                         guild_id TEXT NOT NULL,
+                        permission_level TEXT NOT NULL DEFAULT 'viewer',
                         expires_at DATETIME NOT NULL,
                         created_by TEXT,
                         redeemed_by TEXT,
@@ -363,6 +367,14 @@ class Database {
                 console.log('✅ Created dashboard_access_codes table');
             } catch (e) {
                 // Table already exists
+            }
+
+            for (const table of ['dashboard_access', 'dashboard_role_access', 'dashboard_access_codes']) {
+                try {
+                    await this.run(`ALTER TABLE ${table} ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'viewer'`);
+                } catch (e) {
+                    // Existing installations may already have the versioned migration.
+                }
             }
 
             // Migration 15: Add ticket_id column to tickets and ticket_transcripts for consistency
@@ -499,7 +511,7 @@ class Database {
             
             // Migration XX: Ensure verification-related guild config columns exist
             try {
-                await this.run(`ALTER TABLE guild_configs ADD COLUMN verification_timeout_minutes INTEGER DEFAULT 10`);
+                await this.run(`ALTER TABLE guild_configs ADD COLUMN verification_timeout_minutes INTEGER DEFAULT 0`);
                 console.log('✅ Added verification_timeout_minutes to guild_configs');
             } catch (e) {
                 // Column may already exist
@@ -527,7 +539,7 @@ class Database {
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN enable_staff_dm INTEGER DEFAULT 1`); console.log('✅ Added enable_staff_dm'); } catch (e) {}
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN verification_language TEXT DEFAULT 'en'`); console.log('✅ Added verification_language'); } catch (e) {}
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN auto_kick_on_timeout INTEGER DEFAULT 0`); console.log('✅ Added auto_kick_on_timeout'); } catch (e) {}
-            try { await this.run(`ALTER TABLE guild_configs ADD COLUMN verification_min_account_age_days INTEGER DEFAULT 7`); console.log('✅ Added verification_min_account_age_days'); } catch (e) {}
+            try { await this.run(`ALTER TABLE guild_configs ADD COLUMN verification_min_account_age_days INTEGER DEFAULT 0`); console.log('✅ Added verification_min_account_age_days'); } catch (e) {}
             
             // Advanced Verification Settings (Dashboard Settings Tab)
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN verification_dm_message TEXT`); console.log('✅ Added verification_dm_message'); } catch (e) {}
@@ -701,6 +713,7 @@ class Database {
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN phishing_block_ip_links INTEGER DEFAULT 0`); console.log('✅ Added phishing_block_ip_links'); } catch (e) {}
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN phishing_blacklist_domains TEXT DEFAULT '[]'`); console.log('✅ Added phishing_blacklist_domains'); } catch (e) {}
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN phishing_whitelist_domains TEXT DEFAULT '[]'`); console.log('✅ Added phishing_whitelist_domains'); } catch (e) {}
+            try { await this.run(`ALTER TABLE guild_configs ADD COLUMN phishing_ignored_channels TEXT DEFAULT '[]'`); console.log('✅ Added phishing_ignored_channels'); } catch (e) {}
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN antilinks_phishing_domains TEXT DEFAULT '[]'`); console.log('✅ Added antilinks_phishing_domains'); } catch (e) {}
             try { await this.run(`ALTER TABLE guild_configs ADD COLUMN antilinks_iplogger_domains TEXT DEFAULT '[]'`); console.log('✅ Added antilinks_iplogger_domains'); } catch (e) {}
 
@@ -849,7 +862,7 @@ class Database {
                 anti_spam_enabled BOOLEAN DEFAULT 1,
                 anti_links_enabled BOOLEAN DEFAULT 1,
                 anti_phishing_enabled BOOLEAN DEFAULT 1,
-                verification_enabled BOOLEAN DEFAULT 1,
+                verification_enabled BOOLEAN DEFAULT 0,
                 welcome_enabled BOOLEAN DEFAULT 0,
                 verification_channel_id TEXT,
                 logs_channel_id TEXT,
@@ -909,6 +922,7 @@ class Database {
                 admin_perm_security BOOLEAN DEFAULT 1,
                 admin_perm_overview BOOLEAN DEFAULT 1,
                 admin_perm_customize BOOLEAN DEFAULT 1,
+                optional_stats_disabled BOOLEAN DEFAULT 0,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )`,
@@ -920,12 +934,34 @@ class Database {
                 status TEXT NOT NULL DEFAULT 'inactive',
                 current_period_end INTEGER,
                 stripe_customer_id TEXT,
-                stripe_subscription_id TEXT
+                stripe_subscription_id TEXT,
+                source_type TEXT NOT NULL DEFAULT 'stripe',
+                source_id TEXT,
+                source_user_id TEXT
+            )`,
+
+            // Canonical provider subscription ledger. Guild subscriptions are a
+            // rebuildable Pro projection; Enterprise coverage is derived from
+            // the owning user's current management relationship.
+            `CREATE TABLE IF NOT EXISTS stripe_subscriptions (
+                subscription_id TEXT PRIMARY KEY,
+                customer_id TEXT NOT NULL,
+                customer_email TEXT,
+                guild_id TEXT,
+                user_id TEXT,
+                status TEXT NOT NULL DEFAULT 'inactive',
+                plan_type TEXT,
+                current_period_start INTEGER,
+                current_period_end INTEGER,
+                cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+                last_event_created INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
             )`,
 
             // Manual (admin-granted) plan entitlements keyed by Discord identity.
             // scope='user' -> target_id is a Discord user id (covers all their servers, Enterprise-style)
-            // scope='guild' -> target_id is a Discord guild id (per-server; also mirrored to guild_subscriptions)
+            // scope='guild' -> target_id is a Discord guild id (per-server)
             `CREATE TABLE IF NOT EXISTS manual_plan_grants (
                 scope TEXT NOT NULL,
                 target_id TEXT NOT NULL,
@@ -933,7 +969,63 @@ class Database {
                 granted_by TEXT,
                 created_at INTEGER,
                 updated_at INTEGER,
+                reason TEXT,
+                expires_at INTEGER,
                 PRIMARY KEY (scope, target_id)
+            )`,
+
+            // Audit trail for entitlement mutations (manual grant / revoke / expire)
+            `CREATE TABLE IF NOT EXISTS entitlement_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                scope TEXT,
+                target_id TEXT,
+                plan TEXT,
+                reason TEXT,
+                expires_at INTEGER,
+                actor TEXT,
+                details TEXT,
+                created_at INTEGER NOT NULL
+            )`,
+
+            // Stripe webhook inbox. Failed and abandoned processing leases are
+            // retryable; succeeded events are terminal and idempotent.
+            `CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+                event_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                event_created INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'processing',
+                attempt_count INTEGER NOT NULL DEFAULT 1,
+                received_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                lease_expires_at INTEGER,
+                processed_at INTEGER NOT NULL DEFAULT 0,
+                last_error_code TEXT
+            )`,
+
+            // Tiered feature rollout windows (Enterprise -> Pro -> Free)
+            `CREATE TABLE IF NOT EXISTS feature_rollouts (
+                feature_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT,
+                required_tier TEXT NOT NULL DEFAULT 'enterprise',
+                rollout_status TEXT NOT NULL DEFAULT 'beta',
+                area TEXT NOT NULL DEFAULT 'bot',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                enterprise_available_at INTEGER,
+                pro_available_at INTEGER,
+                free_available_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )`,
+
+            // Pro plan server-selection change tracking (cooldown enforcement)
+            `CREATE TABLE IF NOT EXISTS pro_server_changes (
+                subscription_id TEXT PRIMARY KEY,
+                user_id TEXT,
+                previous_guild_id TEXT,
+                new_guild_id TEXT,
+                changed_at INTEGER NOT NULL
             )`,
 
             // Security incidents
@@ -1473,6 +1565,32 @@ class Database {
                 role_id TEXT NOT NULL,
                 emoji TEXT NOT NULL,
                 FOREIGN KEY (reaction_role_id) REFERENCES reaction_roles(id)
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS reaction_role_panels (
+                panel_id TEXT PRIMARY KEY,
+                guild_id TEXT NOT NULL,
+                type TEXT NOT NULL DEFAULT 'reaction',
+                title TEXT NOT NULL,
+                description TEXT,
+                mode TEXT NOT NULL DEFAULT 'multiple',
+                channel_id TEXT NOT NULL,
+                message_id TEXT,
+                created_by TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                deployed_at DATETIME
+            )`,
+
+            `CREATE TABLE IF NOT EXISTS reaction_role_mappings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                panel_id TEXT NOT NULL,
+                role_id TEXT NOT NULL,
+                emoji TEXT NOT NULL,
+                description TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(panel_id, role_id),
+                UNIQUE(panel_id, emoji),
+                FOREIGN KEY (panel_id) REFERENCES reaction_role_panels(panel_id) ON DELETE CASCADE
             )`,
 
             `CREATE TABLE IF NOT EXISTS polls (
@@ -2460,7 +2578,7 @@ class Database {
         console.log('📋 Database tables created/verified');
     }
 
-    async run(sql, params = []) {
+    async run(sql, params = [], options = {}) {
         // Detect writes to guild_configs / guild_settings and emit granular events
         const lower = String(sql || '').toLowerCase();
         const touchesConfigs = lower.includes('guild_configs');
@@ -2498,7 +2616,7 @@ class Database {
                     // Fire-and-forget: compute diffs and emit events
                     (async () => {
                         try {
-                            if ((touchesConfigs || touchesSettings) && guildId && result.changes >= 0 && self && self.bot) {
+                            if (!options.suppressConfigEvents && (touchesConfigs || touchesSettings) && guildId && result.changes >= 0 && self && self.bot) {
                                 let afterRow = null;
                                 try {
                                     if (touchesConfigs) afterRow = await self.get('SELECT * FROM guild_configs WHERE guild_id = ?', [guildId]).catch(() => null);
@@ -2613,32 +2731,50 @@ class Database {
         // Security toggles
         'anti_raid_enabled', 'anti_spam_enabled', 'anti_links_enabled',
         'anti_phishing_enabled', 'verification_enabled', 'antinuke_enabled',
+        'antiraid_enabled', 'antispam_enabled', 'antiphishing_enabled',
         'auto_mod_enabled', 'ai_enabled',
         // Channel/role IDs
         'verification_channel_id', 'logs_channel_id', 'log_channel_id',
         'unverified_role_id', 'verified_role_id', 'mod_role_id', 'admin_role_id', 'mute_role_id',
         'alert_channel', 'mod_log_channel', 'welcome_channel', 'goodbye_channel',
+        'notification_settings',
         'verified_welcome_channel_id', 'verified_welcome_message',
         // Thresholds
-        'raid_threshold', 'spam_threshold', 'account_age_hours', 'account_age_enabled', 'min_account_age', 'verification_level',
+        'raid_threshold', 'raid_join_threshold', 'raid_time_window', 'raid_lockdown_duration_ms', 'raid_action',
+        'spam_threshold', 'account_age_hours', 'account_age_enabled', 'min_account_age', 'verification_level',
         'antinuke_role_limit', 'antinuke_channel_limit', 'antinuke_ban_limit',
+        'antinuke_limit', 'antinuke_window', 'antinuke_punishment',
+        'antinuke_protections', 'antinuke_whitelist',
+        'spam_action', 'spam_punishment_threshold', 'spam_mute_duration',
+        'antispam_bypass_channels', 'antispam_flood_messages', 'antispam_flood_seconds',
+        'antispam_flood_mid', 'antispam_flood_high',
+        'antispam_duplicate_mid', 'antispam_duplicate_high',
+        'antispam_mention_threshold', 'antispam_emoji_mid', 'antispam_emoji_high',
+        'antispam_link_threshold', 'antispam_caps_ratio', 'antispam_caps_min_letters',
         // Welcome/Goodbye
-        'welcome_enabled', 'welcome_message', 'goodbye_enabled', 'goodbye_message',
+        'welcome_enabled', 'welcome_message', 'welcome_embed_enabled', 'welcome_ping_user', 'welcome_delete_after',
+        'goodbye_enabled', 'goodbye_message',
         // Tickets
         'tickets_enabled', 'ticket_category', 'ticket_panel_channel',
         'ticket_transcript_channel', 'ticket_support_roles', 'ticket_categories',
-        'ticket_welcome_message', 'ticket_autoclose', 'ticket_autoclose_hours',
+        'ticket_welcome_message', 'ticket_autoclose', 'ticket_autoclose_hours', 'ticket_max_open',
         'ticket_category_id', 'ticket_channel_id', 'ticket_manage_role', 'ticket_log_channel',
         'ticket_staff_role',
         // Moderation
         'dm_on_warn', 'dm_on_kick', 'dm_on_ban', 'max_warnings', 'warning_action',
+        'protected_roles', 'escalation_warn_to_timeout', 'escalation_timeout_to_kick',
+        'escalation_kick_to_ban', 'offense_decay_days',
         // Verification advanced
         'verification_method', 'verification_profile', 'verification_timeout_minutes',
         'verification_min_account_age_days', 'captcha_mode', 'verification_dm_message',
         'verification_expiration', 'verification_max_attempts', 'verification_cooldown',
         'verification_fail_action', 'verification_require_captcha', 'verification_log_attempts',
         'verification_role', 'manual_approval_enabled', 'auto_kick_unverified',
-        'custom_verification_message',
+        'custom_verification_message', 'verification_staff_role_id', 'verification_staff_channel_id',
+        'verification_timeout_action', 'verification_deny_action', 'verification_bot_action',
+        'verification_bypass_roles', 'verification_bypass_users', 'verification_dm_instructions',
+        'verification_dm_result', 'verification_delete_response_after_success', 'verification_embed_title', 'verification_embed_description',
+        'verification_button_label', 'verification_rules_text',
         // XP system
         'xp_enabled', 'xp_message', 'xp_voice', 'xp_cooldown',
         'xp_levelup_channel', 'xp_levelup_message',
@@ -2651,17 +2787,24 @@ class Database {
         'mod_perm_overview', 'mod_perm_customize',
         'admin_perm_tickets', 'admin_perm_analytics', 'admin_perm_security',
         'admin_perm_overview', 'admin_perm_customize',
+        // Privacy
+        'optional_stats_disabled',
         // AutoRole / ReactionRoles
-        'autorole_enabled', 'reactionroles_enabled',
+        'autorole_enabled', 'autorole_delay_seconds', 'autorole_bypass_bots',
+        'reactionroles_enabled', 'reaction_roles_enabled',
         // Anti-Phishing advanced
         'phishing_action', 'phishing_log_all', 'phishing_dm_user', 'phishing_sensitivity',
         'phishing_block_shorteners', 'phishing_block_ip_links',
-        'phishing_blacklist_domains', 'phishing_whitelist_domains',
+        'phishing_blacklist_domains', 'phishing_whitelist_domains', 'phishing_ignored_channels',
         // Anti-links / emoji spam
         'antilinks_allowed_domains', 'antilinks_blocked_domains', 'antilinks_phishing_domains',
         'antilinks_iplogger_domains', 'safe_browsing_enabled',
         'emoji_spam_enabled', 'emoji_spam_max', 'emoji_spam_action', 'sticker_spam_max',
     ]);
+
+    isValidConfigColumn(key) {
+        return Database.VALID_CONFIG_COLUMNS.has(String(key));
+    }
 
     async updateGuildConfig(guildId, updates) {
         // Filter to only valid columns — reject anything not in the allowlist
@@ -2677,11 +2820,37 @@ class Database {
 
         if (rejectedKeys.length > 0) {
             console.warn(`[Database] updateGuildConfig rejected invalid columns: ${rejectedKeys.join(', ')}`);
+            return {
+                changes: 0,
+                appliedKeys: [],
+                rejectedKeys,
+                config: null
+            };
         }
 
         if (Object.keys(safeUpdates).length === 0) {
             console.warn('[Database] updateGuildConfig called with no valid columns');
-            return { changes: 0 };
+            return { changes: 0, appliedKeys: [], rejectedKeys: [], config: null };
+        }
+
+        // Keep legacy and canonical security flags in sync for compatibility.
+        if (Object.prototype.hasOwnProperty.call(safeUpdates, 'anti_spam_enabled') && !Object.prototype.hasOwnProperty.call(safeUpdates, 'antispam_enabled')) {
+            safeUpdates.antispam_enabled = safeUpdates.anti_spam_enabled;
+        }
+        if (Object.prototype.hasOwnProperty.call(safeUpdates, 'antispam_enabled') && !Object.prototype.hasOwnProperty.call(safeUpdates, 'anti_spam_enabled')) {
+            safeUpdates.anti_spam_enabled = safeUpdates.antispam_enabled;
+        }
+        if (Object.prototype.hasOwnProperty.call(safeUpdates, 'anti_raid_enabled') && !Object.prototype.hasOwnProperty.call(safeUpdates, 'antiraid_enabled')) {
+            safeUpdates.antiraid_enabled = safeUpdates.anti_raid_enabled;
+        }
+        if (Object.prototype.hasOwnProperty.call(safeUpdates, 'antiraid_enabled') && !Object.prototype.hasOwnProperty.call(safeUpdates, 'anti_raid_enabled')) {
+            safeUpdates.anti_raid_enabled = safeUpdates.antiraid_enabled;
+        }
+        if (Object.prototype.hasOwnProperty.call(safeUpdates, 'anti_phishing_enabled') && !Object.prototype.hasOwnProperty.call(safeUpdates, 'antiphishing_enabled')) {
+            safeUpdates.antiphishing_enabled = safeUpdates.anti_phishing_enabled;
+        }
+        if (Object.prototype.hasOwnProperty.call(safeUpdates, 'antiphishing_enabled') && !Object.prototype.hasOwnProperty.call(safeUpdates, 'anti_phishing_enabled')) {
+            safeUpdates.anti_phishing_enabled = safeUpdates.antiphishing_enabled;
         }
 
         const setClause = Object.keys(safeUpdates).map(key => `${key} = ?`).join(', ');
@@ -2691,7 +2860,7 @@ class Database {
             UPDATE guild_configs 
             SET ${setClause}, updated_at = CURRENT_TIMESTAMP 
             WHERE guild_id = ?
-        `, values);
+        `, values, { suppressConfigEvents: true });
 
         // Invalidate BOTH cache layers
         this.invalidateConfigCache(guildId);
@@ -2700,7 +2869,13 @@ class Database {
             this.bot.configService.invalidate(guildId);
         }
         
-        return result;
+        const config = result.changes > 0 ? await this.getGuildConfig(guildId) : null;
+        return {
+            ...result,
+            appliedKeys: Object.keys(safeUpdates),
+            rejectedKeys: [],
+            config
+        };
     }
 
     async insertAuditLog(data) {
@@ -2902,11 +3077,11 @@ class Database {
 
     async setGuildSubscription(guildId, data = {}) {
         const allowedPlans = new Set(['free', 'pro', 'enterprise']);
-        const allowedStatuses = new Set(['active', 'trialing', 'inactive', 'past_due', 'canceled']);
+        const allowedStatuses = new Set(['active', 'trialing', 'inactive', 'past_due', 'canceled', 'unpaid']);
 
-        const existing = await this.getGuildSubscription(guildId).catch(() => null);
+        const existing = await this.getGuildSubscription(guildId);
 
-        let plan = data.plan || existing?.plan || 'free';
+        let plan = String(data.plan || existing?.plan || 'free').toLowerCase();
         if (!allowedPlans.has(plan)) plan = 'free';
 
         let status = data.status || existing?.status || 'inactive';
@@ -2921,27 +3096,197 @@ class Database {
 
         const stripeCustomerId = data.stripe_customer_id || existing?.stripe_customer_id || null;
         const stripeSubscriptionId = data.stripe_subscription_id || existing?.stripe_subscription_id || null;
+        const sourceType = String(data.source_type || existing?.source_type || 'stripe').slice(0, 64);
+        const sourceId = data.source_id ?? existing?.source_id ?? stripeSubscriptionId;
+        const sourceUserId = data.source_user_id ?? existing?.source_user_id ?? null;
 
         await this.run(`
             INSERT INTO guild_subscriptions (
-                guild_id, plan, status, current_period_end, stripe_customer_id, stripe_subscription_id
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                guild_id, plan, status, current_period_end, stripe_customer_id,
+                stripe_subscription_id, source_type, source_id, source_user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
                 plan = excluded.plan,
                 status = excluded.status,
                 current_period_end = excluded.current_period_end,
                 stripe_customer_id = COALESCE(excluded.stripe_customer_id, guild_subscriptions.stripe_customer_id),
-                stripe_subscription_id = COALESCE(excluded.stripe_subscription_id, guild_subscriptions.stripe_subscription_id)
+                stripe_subscription_id = COALESCE(excluded.stripe_subscription_id, guild_subscriptions.stripe_subscription_id),
+                source_type = excluded.source_type,
+                source_id = excluded.source_id,
+                source_user_id = excluded.source_user_id
         `, [
             guildId,
             plan,
             status,
             currentPeriodEnd,
             stripeCustomerId,
-            stripeSubscriptionId
+            stripeSubscriptionId,
+            sourceType,
+            sourceId,
+            sourceUserId
         ]);
 
         return this.getGuildSubscription(guildId);
+    }
+
+    async upsertStripeSubscription(data = {}) {
+        const subscriptionId = String(data.subscriptionId || data.subscription_id || '').trim();
+        const customerId = String(data.customerId || data.customer_id || '').trim();
+        if (!/^sub_[A-Za-z0-9_-]+$/.test(subscriptionId)) throw new Error('Invalid Stripe subscription id');
+        if (!customerId) throw new Error('Stripe customer id is required');
+
+        const plan = String(data.plan || data.planType || data.plan_type || '').toLowerCase();
+        if (!['pro', 'enterprise'].includes(plan)) throw new Error('Invalid subscription plan');
+
+        const allowedStatuses = new Set([
+            'active', 'trialing', 'past_due', 'canceled', 'unpaid',
+            'incomplete', 'incomplete_expired', 'paused', 'inactive'
+        ]);
+        const status = String(data.status || 'inactive').toLowerCase();
+        if (!allowedStatuses.has(status)) throw new Error('Invalid subscription status');
+
+        const eventCreated = Math.max(0, Math.floor(Number(data.eventCreated || data.event_created) || 0));
+        const periodStart = data.currentPeriodStart ?? data.current_period_start ?? null;
+        const periodEnd = data.currentPeriodEnd ?? data.current_period_end ?? null;
+        const cancelAtPeriodEnd = (data.cancelAtPeriodEnd ?? data.cancel_at_period_end) ? 1 : 0;
+        const guildId = data.guildId || data.guild_id || null;
+        const userId = data.userId || data.user_id || null;
+        const customerEmail = data.customerEmail || data.customer_email || null;
+        const eventId = data.eventId || data.event_id || null;
+
+        return this.withEntitlementTransaction(async () => {
+            const previousRecord = await this.get(
+                'SELECT * FROM stripe_subscriptions WHERE subscription_id = ?',
+                [subscriptionId]
+            );
+            const result = await this.run(`
+                INSERT INTO stripe_subscriptions (
+                    subscription_id, customer_id, customer_email, guild_id, user_id,
+                    status, plan_type, current_period_start, current_period_end,
+                    cancel_at_period_end, last_event_created, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(subscription_id) DO UPDATE SET
+                    customer_id = excluded.customer_id,
+                    customer_email = COALESCE(excluded.customer_email, stripe_subscriptions.customer_email),
+                    guild_id = excluded.guild_id,
+                    user_id = COALESCE(excluded.user_id, stripe_subscriptions.user_id),
+                    status = excluded.status,
+                    plan_type = excluded.plan_type,
+                    current_period_start = excluded.current_period_start,
+                    current_period_end = excluded.current_period_end,
+                    cancel_at_period_end = excluded.cancel_at_period_end,
+                    last_event_created = excluded.last_event_created,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE excluded.last_event_created >= COALESCE(stripe_subscriptions.last_event_created, 0)
+            `, [
+                subscriptionId,
+                customerId,
+                customerEmail,
+                guildId,
+                userId,
+                status,
+                plan,
+                periodStart,
+                periodEnd,
+                cancelAtPeriodEnd,
+                eventCreated
+            ]);
+
+            const applied = (result?.changes || 0) > 0;
+            if (applied) {
+                await this.logEntitlementAudit('provider_subscription_updated', {
+                    scope: plan === 'pro' ? 'guild' : 'user',
+                    targetId: plan === 'pro' ? guildId : userId,
+                    plan,
+                    expiresAt: periodEnd,
+                    actor: 'stripe_webhook',
+                    details: {
+                        subscriptionId,
+                        status,
+                        eventId,
+                        eventCreated,
+                        cancelAtPeriodEnd: Boolean(cancelAtPeriodEnd)
+                    }
+                });
+            }
+
+            const record = await this.get(
+                'SELECT * FROM stripe_subscriptions WHERE subscription_id = ?',
+                [subscriptionId]
+            );
+            return { applied, record, previousRecord };
+        });
+    }
+
+    async clearGuildSubscriptionProjection(guildId, subscriptionId) {
+        if (!guildId || !subscriptionId) return false;
+        const result = await this.run(`
+            UPDATE guild_subscriptions
+            SET plan = 'free', status = 'inactive', current_period_end = NULL,
+                source_type = 'stripe', source_id = NULL, source_user_id = NULL
+            WHERE guild_id = ?
+              AND (source_id = ? OR stripe_subscription_id = ?)
+        `, [String(guildId), String(subscriptionId), String(subscriptionId)]);
+        return (result?.changes || 0) > 0;
+    }
+
+    async moveProSubscriptionBinding({
+        subscriptionId,
+        userId,
+        previousGuildId = null,
+        newGuildId,
+        status,
+        currentPeriodEnd = null,
+        customerId = null,
+        changedAt,
+        actor
+    }) {
+        if (!/^sub_[A-Za-z0-9_-]+$/.test(String(subscriptionId || ''))) {
+            throw new Error('Invalid Stripe subscription id');
+        }
+        if (!/^\d{5,25}$/.test(String(newGuildId || ''))) throw new Error('Invalid target guild id');
+        const timestamp = Math.floor(Number(changedAt) || Date.now() / 1000);
+
+        return this.withEntitlementTransaction(async () => {
+            const update = await this.run(`
+                UPDATE stripe_subscriptions
+                SET guild_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE subscription_id = ? AND user_id = ? AND plan_type = 'pro'
+            `, [newGuildId, subscriptionId, userId]);
+            if ((update?.changes || 0) !== 1) throw new Error('Pro subscription binding changed concurrently');
+
+            if (previousGuildId) {
+                await this.clearGuildSubscriptionProjection(previousGuildId, subscriptionId);
+            }
+            await this.setGuildSubscription(newGuildId, {
+                plan: 'pro',
+                status,
+                current_period_end: currentPeriodEnd,
+                stripe_customer_id: customerId,
+                stripe_subscription_id: subscriptionId,
+                source_type: 'stripe',
+                source_id: subscriptionId,
+                source_user_id: userId
+            });
+            await this.run(`
+                INSERT INTO pro_server_changes (
+                    subscription_id, user_id, previous_guild_id, new_guild_id, changed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(subscription_id) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    previous_guild_id = excluded.previous_guild_id,
+                    new_guild_id = excluded.new_guild_id,
+                    changed_at = excluded.changed_at
+            `, [subscriptionId, userId, previousGuildId, newGuildId, timestamp]);
+            await this.logEntitlementAudit('pro_server_changed', {
+                scope: 'guild',
+                targetId: newGuildId,
+                plan: 'pro',
+                actor,
+                details: { from: previousGuildId, subscriptionId }
+            });
+            return this.getGuildSubscription(newGuildId);
+        });
     }
 
     async setPlanFree(guildId) {
@@ -2974,17 +3319,58 @@ class Database {
 
     // ── Manual (admin-granted) plan entitlements ──────────────────────────────
     // These let an admin comp a plan without Stripe. User-scope grants cover a
-    // Discord user across all their servers (Enterprise-style); guild-scope grants
-    // are mirrored into guild_subscriptions so bot command gating picks them up.
+    // Discord user across all their managed servers (Enterprise-style); guild
+    // grants remain a separate source and never overwrite provider state.
+    // Every mutation is written to entitlement_audit_log.
+
+    /** Write an entitlement audit entry. Required lifecycle writes fail closed. */
+    async logEntitlementAudit(action, { scope = null, targetId = null, plan = null, reason = null, expiresAt = null, actor = null, details = null } = {}) {
+        const event = String(action || '').trim().slice(0, 100);
+        if (!event) throw new Error('Entitlement audit action is required');
+        await this.run(`
+            INSERT INTO entitlement_audit_log (action, scope, target_id, plan, reason, expires_at, actor, details, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [
+            event,
+            scope, targetId, plan, reason,
+            expiresAt || null,
+            actor,
+            details ? (typeof details === 'string' ? details : JSON.stringify(details)) : null,
+            Math.floor(Date.now() / 1000)
+        ]);
+    }
+
+    async withEntitlementTransaction(work) {
+        const previous = this._entitlementTransactionTail || Promise.resolve();
+        let release;
+        this._entitlementTransactionTail = new Promise(resolve => { release = resolve; });
+        await previous;
+
+        let began = false;
+        try {
+            await this.run('BEGIN IMMEDIATE TRANSACTION');
+            began = true;
+            const result = await work();
+            await this.run('COMMIT');
+            began = false;
+            return result;
+        } catch (error) {
+            if (began) await this.run('ROLLBACK').catch(() => {});
+            throw error;
+        } finally {
+            release();
+        }
+    }
 
     /**
-     * Create or update a manual plan grant.
+     * Create or update a manual plan grant (audited).
      * @param {'user'|'guild'} scope
      * @param {string} targetId Discord user id or guild id
-     * @param {'free'|'pro'|'enterprise'} plan
-     * @param {string|null} grantedBy audit label
+     * @param {'free'|'pro'|'enterprise'} plan  ('free' clears the grant)
+     * @param {string|null} grantedBy audit label (admin identity)
+     * @param {{reason?: string|null, expiresAt?: number|null}} options expiresAt = unix seconds, null = lifetime
      */
-    async setManualPlanGrant(scope, targetId, plan, grantedBy = null) {
+    async setManualPlanGrant(scope, targetId, plan, grantedBy = null, options = {}) {
         const s = String(scope || '').toLowerCase();
         if (!['user', 'guild'].includes(s)) throw new Error('Invalid grant scope');
         const p = String(plan || '').toLowerCase();
@@ -2993,66 +3379,382 @@ class Database {
         if (!/^\d{5,25}$/.test(id)) throw new Error('Invalid Discord ID');
         const now = Math.floor(Date.now() / 1000);
 
-        if (p === 'free') {
-            // "free" clears the grant entirely.
-            await this.run(`DELETE FROM manual_plan_grants WHERE scope = ? AND target_id = ?`, [s, id]);
-        } else {
+        const reason = options.reason ? String(options.reason).slice(0, 500) : null;
+        let expiresAt = null;
+        if (options.expiresAt !== undefined && options.expiresAt !== null) {
+            expiresAt = Math.floor(Number(options.expiresAt));
+            if (!Number.isFinite(expiresAt) || expiresAt <= now) throw new Error('Expiration must be a future unix timestamp');
+        }
+
+        await this.withEntitlementTransaction(async () => {
+            const previousGrant = await this.get(
+                'SELECT plan FROM manual_plan_grants WHERE scope = ? AND target_id = ?',
+                [s, id]
+            );
+            if (p === 'free') {
+                await this.run('DELETE FROM manual_plan_grants WHERE scope = ? AND target_id = ?', [s, id]);
+                await this.logEntitlementAudit('manual_grant_revoked', {
+                    scope: s,
+                    targetId: id,
+                    plan: previousGrant?.plan || 'free',
+                    reason,
+                    actor: grantedBy
+                });
+            } else {
+                await this.run(`
+                    INSERT INTO manual_plan_grants (scope, target_id, plan, granted_by, created_at, updated_at, reason, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope, target_id) DO UPDATE SET
+                        plan = excluded.plan,
+                        granted_by = excluded.granted_by,
+                        updated_at = excluded.updated_at,
+                        reason = excluded.reason,
+                        expires_at = excluded.expires_at
+                `, [s, id, p, grantedBy, now, now, reason, expiresAt]);
+                await this.logEntitlementAudit(previousGrant ? 'manual_grant_updated' : 'manual_grant_created', {
+                    scope: s,
+                    targetId: id,
+                    plan: p,
+                    reason,
+                    expiresAt,
+                    actor: grantedBy,
+                    details: previousGrant ? { previousPlan: previousGrant.plan } : null
+                });
+            }
+        });
+
+        return { scope: s, target_id: id, plan: p, reason, expires_at: expiresAt };
+    }
+
+    /**
+     * Redeem an approved legacy/Pro activation code into an expiring guild grant.
+     * Validation, claiming, redemption tracking, grant creation, and audit are
+     * committed atomically so a code cannot be double-spent under concurrency.
+     */
+    async redeemPlanCode(code, userId, guildId) {
+        const normalizedCode = String(code || '').trim().toUpperCase();
+        const uid = String(userId || '').trim();
+        const gid = String(guildId || '').trim();
+        if (!/^[A-Z0-9-]{6,64}$/.test(normalizedCode)) throw new Error('Invalid activation code');
+        if (!/^\d{5,25}$/.test(uid)) throw new Error('Invalid user identity');
+        if (!/^\d{5,25}$/.test(gid)) throw new Error('Invalid guild identity');
+
+        return this.withEntitlementTransaction(async () => {
+            const now = Math.floor(Date.now() / 1000);
+            let durationDays = 30;
+            let codeType = 'legacy';
+
+            const legacy = await this.get(
+                'SELECT * FROM activation_codes WHERE code = ?',
+                [normalizedCode]
+            );
+
+            if (legacy) {
+                if (legacy.used) throw new Error('Code already used');
+                const claimed = await this.run(
+                    `UPDATE activation_codes
+                     SET used = 1, used_at = CURRENT_TIMESTAMP
+                     WHERE id = ? AND used = 0`,
+                    [legacy.id]
+                );
+                if ((claimed?.changes || 0) !== 1) throw new Error('Code already used');
+            } else {
+                codeType = 'pro';
+                const record = await this.get('SELECT * FROM pro_codes WHERE code = ?', [normalizedCode]);
+                if (!record) throw new Error('Code not found');
+                if (record.status && record.status !== 'active') throw new Error('Code is not active');
+                const redemptionDeadline = record.expires_at ? new Date(record.expires_at).getTime() : null;
+                if (redemptionDeadline !== null && (!Number.isFinite(redemptionDeadline) || redemptionDeadline <= Date.now())) {
+                    throw new Error('Code has expired');
+                }
+                if (Number(record.current_uses || 0) >= Number(record.max_uses || 1)) {
+                    throw new Error('Code has reached maximum uses');
+                }
+                const existingRedemption = await this.get(
+                    'SELECT 1 AS redeemed FROM pro_redemptions WHERE code = ? AND user_id = ?',
+                    [normalizedCode, uid]
+                );
+                if (existingRedemption) throw new Error('You have already redeemed this code');
+
+                const claimed = await this.run(
+                    `UPDATE pro_codes
+                     SET current_uses = current_uses + 1, last_used_at = CURRENT_TIMESTAMP
+                     WHERE code = ? AND status = 'active' AND current_uses < max_uses`,
+                    [normalizedCode]
+                );
+                if ((claimed?.changes || 0) !== 1) throw new Error('Code has reached maximum uses');
+
+                await this.run(
+                    `INSERT INTO pro_redemptions (code, user_id, guild_id, redeemed_at)
+                     VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+                    [normalizedCode, uid, gid]
+                );
+                durationDays = Math.min(Math.max(Number(record.duration_days) || 30, 1), 3650);
+            }
+
+            const requestedExpiry = now + (durationDays * 86400);
+            const existingGrant = await this.get(
+                'SELECT plan, expires_at FROM manual_plan_grants WHERE scope = ? AND target_id = ?',
+                ['guild', gid]
+            );
+            const existingIsCurrent = existingGrant && (
+                existingGrant.expires_at === null || Number(existingGrant.expires_at) > now
+            );
+
+            let effectivePlan = 'pro';
+            let effectiveExpiry = requestedExpiry;
+            if (existingIsCurrent && existingGrant.plan === 'enterprise') {
+                effectivePlan = 'enterprise';
+                effectiveExpiry = existingGrant.expires_at;
+            } else if (existingIsCurrent && existingGrant.plan === 'pro') {
+                effectiveExpiry = existingGrant.expires_at === null
+                    ? null
+                    : Math.max(Number(existingGrant.expires_at), requestedExpiry);
+            }
+
             await this.run(`
-                INSERT INTO manual_plan_grants (scope, target_id, plan, granted_by, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO manual_plan_grants (
+                    scope, target_id, plan, granted_by, created_at, updated_at, reason, expires_at
+                ) VALUES ('guild', ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(scope, target_id) DO UPDATE SET
                     plan = excluded.plan,
                     granted_by = excluded.granted_by,
-                    updated_at = excluded.updated_at
-            `, [s, id, p, grantedBy, now, now]);
-        }
+                    updated_at = excluded.updated_at,
+                    reason = excluded.reason,
+                    expires_at = excluded.expires_at
+            `, [
+                gid,
+                effectivePlan,
+                `activation:${uid}`,
+                now,
+                now,
+                'Approved temporary activation code',
+                effectiveExpiry
+            ]);
 
-        // Mirror guild-scope grants into guild_subscriptions so the bot's
-        // per-guild gating (getGuildPlan / hasEnterpriseFeatures) reflects it.
-        if (s === 'guild') {
-            if (p === 'free') {
-                await this.setPlanFree(id);
-            } else {
-                await this.setGuildSubscription(id, {
-                    plan: p,
-                    status: 'active',
-                    current_period_end: null
+            const fingerprint = require('crypto')
+                .createHash('sha256')
+                .update(normalizedCode)
+                .digest('hex')
+                .slice(0, 16);
+            await this.logEntitlementAudit('plan_code_redeemed', {
+                scope: 'guild',
+                targetId: gid,
+                plan: effectivePlan,
+                expiresAt: effectiveExpiry,
+                actor: uid,
+                details: { codeType, codeFingerprint: fingerprint, requestedDurationDays: durationDays }
+            });
+
+            return {
+                guildId: gid,
+                plan: effectivePlan,
+                expiresAt: effectiveExpiry,
+                durationDays
+            };
+        });
+    }
+
+    /**
+     * Fetch a manual grant row if it is still valid. Expired grants are
+     * lazily removed (with an audit entry and guild mirror cleanup).
+     */
+    async getActiveManualGrant(scope, targetId) {
+        const s = String(scope || '').toLowerCase();
+        const id = String(targetId || '').trim();
+        if (!id) return null;
+        const row = await this.get(
+            `SELECT * FROM manual_plan_grants WHERE scope = ? AND target_id = ?`,
+            [s, id]
+        );
+        if (!row) return null;
+
+        const now = Math.floor(Date.now() / 1000);
+        if (row.expires_at && row.expires_at <= now) {
+            await this.withEntitlementTransaction(async () => {
+                await this.run('DELETE FROM manual_plan_grants WHERE scope = ? AND target_id = ?', [s, id]);
+                await this.logEntitlementAudit('manual_grant_expired', {
+                    scope: s,
+                    targetId: id,
+                    plan: row.plan,
+                    reason: row.reason,
+                    expiresAt: row.expires_at,
+                    actor: 'system'
                 });
-            }
+            });
+            return null;
         }
-
-        return { scope: s, target_id: id, plan: p };
+        return row;
     }
 
     /** Highest active manual grant plan for a Discord user id, or null. */
     async getManualUserPlan(userId) {
-        const id = String(userId || '').trim();
-        if (!id) return null;
-        const row = await this.get(
-            `SELECT plan FROM manual_plan_grants WHERE scope = 'user' AND target_id = ?`,
-            [id]
-        ).catch(() => null);
+        const row = await this.getActiveManualGrant('user', userId);
         return row?.plan || null;
     }
 
     /** Manual grant plan for a Discord guild id, or null. */
     async getManualGuildPlan(guildId) {
-        const id = String(guildId || '').trim();
-        if (!id) return null;
-        const row = await this.get(
-            `SELECT plan FROM manual_plan_grants WHERE scope = 'guild' AND target_id = ?`,
-            [id]
-        ).catch(() => null);
+        const row = await this.getActiveManualGrant('guild', guildId);
         return row?.plan || null;
     }
 
-    /** Remove a manual grant (guild-scope also reverts guild_subscriptions to free). */
-    async removeManualPlanGrant(scope, targetId) {
-        return this.setManualPlanGrant(scope, targetId, 'free', null);
+    /** List all manual grants (admin view). Includes expired-but-not-yet-purged rows flagged. */
+    async listManualPlanGrants() {
+        const rows = await this.all('SELECT * FROM manual_plan_grants ORDER BY updated_at DESC');
+        const now = Math.floor(Date.now() / 1000);
+        return rows.map(r => ({ ...r, expired: Boolean(r.expires_at && r.expires_at <= now) }));
+    }
+
+    /** Remove a manual grant without modifying provider subscription state. */
+    async removeManualPlanGrant(scope, targetId, actor = null, reason = null) {
+        return this.setManualPlanGrant(scope, targetId, 'free', actor, { reason });
+    }
+
+    // ── Stripe webhook idempotency ────────────────────────────────────────────
+
+    /**
+     * Atomically claim a Stripe event for processing. Failed deliveries and
+     * expired processing leases may be retried; succeeded events are terminal.
+     */
+    async claimStripeEvent(eventId, eventType, eventCreated = 0, leaseSeconds = 300) {
+        const id = String(eventId || '').trim();
+        if (!/^evt_[A-Za-z0-9_-]+$/.test(id)) throw new Error('Invalid Stripe event id');
+
+        const now = Math.floor(Date.now() / 1000);
+        const lease = now + Math.min(Math.max(Number(leaseSeconds) || 300, 30), 900);
+        const created = Math.max(0, Math.floor(Number(eventCreated) || 0));
+        const type = String(eventType || 'unknown').slice(0, 100);
+        const result = await this.run(`
+            INSERT INTO stripe_webhook_events (
+                event_id, event_type, event_created, status, attempt_count,
+                received_at, updated_at, lease_expires_at, processed_at, last_error_code
+            ) VALUES (?, ?, ?, 'processing', 1, ?, ?, ?, 0, NULL)
+            ON CONFLICT(event_id) DO UPDATE SET
+                event_type = excluded.event_type,
+                event_created = CASE
+                    WHEN excluded.event_created > stripe_webhook_events.event_created
+                    THEN excluded.event_created ELSE stripe_webhook_events.event_created END,
+                status = 'processing',
+                attempt_count = stripe_webhook_events.attempt_count + 1,
+                updated_at = excluded.updated_at,
+                lease_expires_at = excluded.lease_expires_at,
+                last_error_code = NULL
+            WHERE stripe_webhook_events.status = 'failed'
+               OR (stripe_webhook_events.status = 'processing'
+                   AND COALESCE(stripe_webhook_events.lease_expires_at, 0) <= excluded.updated_at)
+        `, [id, type, created, now, now, lease]);
+        return (result?.changes || 0) > 0;
+    }
+
+    async completeStripeEvent(eventId) {
+        const now = Math.floor(Date.now() / 1000);
+        const result = await this.run(`
+            UPDATE stripe_webhook_events
+            SET status = 'succeeded', processed_at = ?, updated_at = ?,
+                lease_expires_at = NULL, last_error_code = NULL
+            WHERE event_id = ? AND status = 'processing'
+        `, [now, now, String(eventId)]);
+        if ((result?.changes || 0) !== 1) throw new Error('Stripe event completion lease was not held');
+    }
+
+    async failStripeEvent(eventId, errorCode = 'processing_failed') {
+        const now = Math.floor(Date.now() / 1000);
+        const safeCode = String(errorCode || 'processing_failed')
+            .replace(/[^A-Za-z0-9_.:-]/g, '_')
+            .slice(0, 100);
+        const result = await this.run(`
+            UPDATE stripe_webhook_events
+            SET status = 'failed', updated_at = ?, lease_expires_at = NULL,
+                last_error_code = ?
+            WHERE event_id = ? AND status = 'processing'
+        `, [now, safeCode, String(eventId)]);
+        if ((result?.changes || 0) !== 1) throw new Error('Stripe event failure lease was not held');
+    }
+
+    /** Prune webhook event records older than 30 days. */
+    async pruneStripeEvents() {
+        const cutoff = Math.floor(Date.now() / 1000) - (30 * 24 * 60 * 60);
+        await this.run(
+            `DELETE FROM stripe_webhook_events WHERE status = 'succeeded' AND processed_at > 0 AND processed_at < ?`,
+            [cutoff]
+        );
+    }
+
+    // ── Feature rollouts (Enterprise -> Pro -> Free) ──────────────────────────
+
+    async getFeatureRollout(featureKey) {
+        return this.get('SELECT * FROM feature_rollouts WHERE feature_key = ?', [String(featureKey)]);
+    }
+
+    async listFeatureRollouts() {
+        return this.all('SELECT * FROM feature_rollouts ORDER BY created_at DESC');
+    }
+
+    async upsertFeatureRollout(data, actor = null) {
+        const key = String(data.feature_key || data.featureKey || '').trim().toLowerCase();
+        if (!/^[a-z0-9_.-]{2,64}$/.test(key)) throw new Error('Invalid feature key');
+        const rawTier = String(data.required_tier ?? data.requiredTier ?? '').toLowerCase();
+        const requiredTier = ['free', 'pro', 'enterprise'].includes(rawTier) ? rawTier : 'enterprise';
+        const rawArea = String(data.area || '').toLowerCase();
+        const area = ['bot', 'dashboard', 'ridgeline', 'website', 'security', 'moderation'].includes(rawArea)
+            ? rawArea : 'bot';
+        const rawStatus = String(data.rollout_status ?? data.rolloutStatus ?? '').toLowerCase();
+        const rolloutStatus = ['planned', 'beta', 'rolling_out', 'ga'].includes(rawStatus) ? rawStatus : 'beta';
+        const now = Math.floor(Date.now() / 1000);
+
+        const toTs = (v) => {
+            if (v === null || v === undefined || v === '') return null;
+            const n = Math.floor(Number(v));
+            return Number.isFinite(n) && n > 0 ? n : null;
+        };
+
+        await this.run(`
+            INSERT INTO feature_rollouts (
+                feature_key, name, description, required_tier, rollout_status, area, enabled,
+                enterprise_available_at, pro_available_at, free_available_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(feature_key) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                required_tier = excluded.required_tier,
+                rollout_status = excluded.rollout_status,
+                area = excluded.area,
+                enabled = excluded.enabled,
+                enterprise_available_at = excluded.enterprise_available_at,
+                pro_available_at = excluded.pro_available_at,
+                free_available_at = excluded.free_available_at,
+                updated_at = excluded.updated_at
+        `, [
+            key,
+            String(data.name || key).slice(0, 120),
+            data.description ? String(data.description).slice(0, 1000) : null,
+            requiredTier,
+            rolloutStatus,
+            area,
+            data.enabled === false || data.enabled === 0 ? 0 : 1,
+            toTs(data.enterprise_available_at ?? data.enterpriseAvailableAt),
+            toTs(data.pro_available_at ?? data.proAvailableAt),
+            toTs(data.free_available_at ?? data.freeAvailableAt),
+            now,
+            now
+        ]);
+
+        await this.logEntitlementAudit('feature_rollout_upsert', {
+            targetId: key, plan: requiredTier, actor,
+            details: { area, rolloutStatus, enabled: data.enabled !== false }
+        });
+        return this.getFeatureRollout(key);
+    }
+
+    async deleteFeatureRollout(featureKey, actor = null) {
+        const key = String(featureKey || '').trim().toLowerCase();
+        await this.run(`DELETE FROM feature_rollouts WHERE feature_key = ?`, [key]);
+        await this.logEntitlementAudit('feature_rollout_deleted', { targetId: key, actor });
     }
 
     async logSecurityIncident(guildId, type, severity, data = {}) {
-        return this.run(`
+        const result = await this.run(`
             INSERT INTO security_incidents 
             (guild_id, incident_type, severity, user_id, channel_id, description, data)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -3065,6 +3767,24 @@ class Database {
             data.description || null,
             JSON.stringify(data)
         ]);
+
+        const guild = this.bot?.client?.guilds?.cache?.get(String(guildId));
+        if (guild && this.bot.discordLogger) {
+            await this.bot.discordLogger.logSecurity(guild, {
+                event: type,
+                severity,
+                userId: data.userId,
+                channel: data.channelId,
+                action: data.action || data.actionTaken || data.response || 'Logged for staff review',
+                reason: data.description || data.reason,
+                affected: data.affected || data.target,
+                module: data.module || String(type || 'DarkLock Security').replace(/[_-]+/g, ' '),
+                incidentId: result?.id,
+                details: data
+            }).catch(() => {});
+        }
+
+        return result;
     }
 
     async getUserRecord(guildId, userId) {

@@ -1,7 +1,7 @@
 /**
  * Server Backup/Restore System
  * Full backup of server settings, roles, channels, and configurations
- * 
+ *
  * Enhanced Features:
  * - Complete role capture with hierarchy, colors, permissions
  * - Full channel capture with types, categories, positions, permissions
@@ -16,13 +16,36 @@ const { EmbedBuilder, ChannelType, PermissionFlagsBits } = require('discord.js')
 const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
+const { getEntitlementService } = require('../services/entitlements');
 
 class ServerBackupSystem {
     constructor(bot) {
         this.bot = bot;
         this.db = bot.database.db;
+        this.entitlements = getEntitlementService(bot);
         this.backupDir = path.join(process.cwd(), 'data', 'backups');
         this.restoreInProgress = new Set(); // Track guilds with active restores
+    }
+
+    async resolveAutomaticBackupAccess(guildId) {
+        const id = String(guildId || '').trim();
+
+        try {
+            // Automatic work must always use a fresh authoritative decision.
+            this.entitlements.clearCache(id);
+            const entitlement = await this.entitlements.guildHasTier(id, 'pro');
+            return {
+                ...entitlement,
+                allowed: entitlement?.state === 'current' && entitlement?.allowed === true
+            };
+        } catch (error) {
+            return {
+                allowed: false,
+                state: 'unavailable',
+                tier: 'free',
+                reason: error.message || 'Entitlement service unavailable'
+            };
+        }
     }
 
     async initialize() {
@@ -73,6 +96,12 @@ class ServerBackupSystem {
                         includeBans:     config.backup_bans     === 1,
                     });
 
+                    if (!result.success && result.paused) {
+                        this.bot.logger.info(
+                            `[ServerBackup] Auto backup paused for ${guild.name} (${config.guild_id}): ${result.reason}`
+                        );
+                    }
+
                     if (result.success) {
                         this.bot.logger.info(
                             `[ServerBackup] Auto backup created for ${guild.name} (${config.guild_id}) — ${(result.size / 1024).toFixed(1)} KB`
@@ -100,7 +129,7 @@ class ServerBackupSystem {
     async ensureTables() {
         // First, check and migrate table schema if needed
         await this.migrateServerBackupsTable();
-        
+
         return new Promise((resolve, reject) => {
             this.db.serialize(() => {
                 // Backup metadata with version tracking
@@ -154,24 +183,24 @@ class ServerBackupSystem {
                     resolve();
                     return;
                 }
-                
+
                 // Get full schema info
                 this.db.all(`PRAGMA table_info(server_backups)`, [], (err, columns) => {
                     if (err || !columns || columns.length === 0) {
                         resolve();
                         return;
                     }
-                    
+
                     // Find the id column
                     const idColumn = columns.find(col => col.name === 'id');
-                    
+
                     // Check if id is INTEGER type (wrong) - should be TEXT
                     if (idColumn && idColumn.type.toUpperCase() === 'INTEGER') {
                         this.bot.logger.warn('[ServerBackup] Detected INTEGER id column - migrating to TEXT');
-                        
+
                         this.db.serialize(() => {
                             this.db.run('BEGIN TRANSACTION');
-                            
+
                             // Create new table with correct schema
                             this.db.run(`
                                 CREATE TABLE IF NOT EXISTS server_backups_new (
@@ -187,28 +216,28 @@ class ServerBackupSystem {
                                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
                                 )
                             `);
-                            
+
                             // Copy existing data, casting id to TEXT
                             this.db.run(`
-                                INSERT OR IGNORE INTO server_backups_new 
+                                INSERT OR IGNORE INTO server_backups_new
                                     (id, guild_id, backup_type, created_by, description, size_bytes, includes, version, checksum, created_at)
-                                SELECT 
-                                    CAST(id AS TEXT), 
-                                    guild_id, 
-                                    COALESCE(backup_type, 'manual'), 
-                                    created_by, 
-                                    description, 
-                                    size_bytes, 
-                                    includes, 
-                                    COALESCE(version, 2), 
-                                    checksum, 
+                                SELECT
+                                    CAST(id AS TEXT),
+                                    guild_id,
+                                    COALESCE(backup_type, 'manual'),
+                                    created_by,
+                                    description,
+                                    size_bytes,
+                                    includes,
+                                    COALESCE(version, 2),
+                                    checksum,
                                     created_at
                                 FROM server_backups
                             `);
-                            
+
                             // Drop old table
                             this.db.run('DROP TABLE IF EXISTS server_backups');
-                            
+
                             // Rename new table
                             this.db.run('ALTER TABLE server_backups_new RENAME TO server_backups', (err) => {
                                 if (err) {
@@ -271,6 +300,18 @@ class ServerBackupSystem {
 
     // Create a full backup
     async createBackup(guildId, options = {}) {
+        if (options.type === 'auto' && options.safetyRecovery !== true) {
+            const entitlement = await this.resolveAutomaticBackupAccess(guildId);
+            if (!entitlement.allowed) {
+                return {
+                    success: false,
+                    paused: true,
+                    entitlementState: entitlement.state,
+                    reason: entitlement.reason || 'A current Pro or Enterprise plan is required'
+                };
+            }
+        }
+
         const guild = await this.bot.client.guilds.fetch(guildId).catch(() => null);
         if (!guild) return { success: false, error: 'Guild not found' };
 
@@ -312,13 +353,13 @@ class ServerBackupSystem {
         }
 
         // Save to file
-        const filePath = path.join(this.backupDir, `${backupId}.json`);
+        const filePath = this.resolveBackupFilePath(backupId);
         const dataString = JSON.stringify(backupData, null, 2);
-        
+
         // Generate SHA-256 integrity hash
         const checksum = this.generateChecksum(dataString);
         backupData.checksum = checksum;
-        
+
         // Re-stringify with checksum included
         const finalDataString = JSON.stringify(backupData, null, 2);
         await fs.writeFile(filePath, finalDataString);
@@ -336,7 +377,7 @@ class ServerBackupSystem {
                 this.db.run(
                     `INSERT INTO server_backups (id, guild_id, backup_type, created_by, description, size_bytes, includes, checksum)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                    [String(backupId), String(guildId), options.type || 'manual', options.createdBy || null, 
+                    [String(backupId), String(guildId), options.type || 'manual', options.createdBy || null,
                      options.description || null, finalDataString.length, includes.join(','), checksum],
                     function(err) {
                         if (err) {
@@ -377,9 +418,9 @@ class ServerBackupSystem {
         // Cleanup old backups
         await this.cleanupOldBackups(guildId);
 
-        return { 
-            success: true, 
-            backupId, 
+        return {
+            success: true,
+            backupId,
             includes,
             size: finalDataString.length,
             checksum
@@ -390,11 +431,11 @@ class ServerBackupSystem {
     async backupRoles(guild) {
         const roles = [];
         const botRole = guild.members.me?.roles.highest;
-        
+
         for (const [id, role] of guild.roles.cache) {
             // Skip @everyone and bot-managed roles
             if (role.managed || role.id === guild.id) continue;
-            
+
             roles.push({
                 id: role.id,  // Store ID for reference
                 name: role.name,
@@ -440,7 +481,7 @@ class ServerBackupSystem {
         // Then collect other channels
         for (const [, channel] of guild.channels.cache) {
             if (channel.type === ChannelType.GuildCategory) continue;
-            
+
             const channelData = {
                 id: channel.id,
                 name: channel.name,
@@ -488,7 +529,7 @@ class ServerBackupSystem {
     // Serialize permission overwrites with role name resolution
     serializePermissionOverwrites(channel, guild) {
         const overwrites = [];
-        
+
         for (const [, overwrite] of channel.permissionOverwrites.cache) {
             const role = overwrite.type === 0 ? guild.roles.cache.get(overwrite.id) : null;
             overwrites.push({
@@ -557,6 +598,62 @@ class ServerBackupSystem {
     }
 
     /**
+     * Backup IDs become filenames, so only accept the intentionally small
+     * character set used by generated and legacy numeric IDs.
+     */
+    normalizeBackupId(backupId) {
+        const normalized = String(backupId ?? '').trim();
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(normalized)) {
+            const error = new Error('Invalid backup ID');
+            error.code = 'INVALID_BACKUP_ID';
+            throw error;
+        }
+        return normalized;
+    }
+
+    resolveBackupFilePath(backupId) {
+        const normalizedId = this.normalizeBackupId(backupId);
+        const backupRoot = path.resolve(this.backupDir);
+        const filePath = path.resolve(backupRoot, `${normalizedId}.json`);
+        const relativePath = path.relative(backupRoot, filePath);
+
+        if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+            const error = new Error('Backup path escapes the configured backup directory');
+            error.code = 'INVALID_BACKUP_PATH';
+            throw error;
+        }
+
+        return filePath;
+    }
+
+    async getBackupMetadata(backupId, guildId = null) {
+        let normalizedId;
+        try {
+            normalizedId = this.normalizeBackupId(backupId);
+        } catch {
+            return null;
+        }
+
+        const isGuildScoped = guildId !== null && guildId !== undefined;
+        const normalizedGuildId = isGuildScoped ? String(guildId).trim() : null;
+        if (isGuildScoped && !normalizedGuildId) return null;
+
+        return new Promise((resolve, reject) => {
+            const sql = isGuildScoped
+                ? 'SELECT * FROM server_backups WHERE id = ? AND guild_id = ?'
+                : 'SELECT * FROM server_backups WHERE id = ?';
+            const params = isGuildScoped
+                ? [normalizedId, normalizedGuildId]
+                : [normalizedId];
+
+            this.db.get(sql, params, (err, row) => {
+                if (err) reject(err);
+                else resolve(row || null);
+            });
+        });
+    }
+
+    /**
      * Verify backup integrity by comparing checksums
      * @param {object} backupData - Parsed backup data from file
      * @param {string} storedChecksum - Checksum from database
@@ -564,28 +661,38 @@ class ServerBackupSystem {
      */
     verifyBackupIntegrity(backupData, storedChecksum) {
         if (!storedChecksum) {
-            return { 
-                valid: true, 
-                reason: 'No checksum stored (legacy backup)', 
-                legacy: true 
+            return {
+                valid: false,
+                reason: 'No checksum stored (legacy backup)',
+                legacy: true
             };
         }
 
         // Remove checksum from data for recalculation
         const dataWithoutChecksum = { ...backupData };
         delete dataWithoutChecksum.checksum;
-        
+
         const dataString = JSON.stringify(dataWithoutChecksum, null, 2);
         const computedHash = this.generateChecksum(dataString);
-        
-        const valid = computedHash === storedChecksum;
-        
+
+        const storedHashIsValid = /^[a-f0-9]{64}$/i.test(String(storedChecksum));
+        const embeddedHash = typeof backupData.checksum === 'string' ? backupData.checksum : '';
+        const computedMatches = storedHashIsValid && computedHash === storedChecksum;
+        const embeddedMatches = storedHashIsValid && embeddedHash === storedChecksum;
+        const valid = computedMatches && embeddedMatches;
+        let reason = 'Integrity verified';
+        if (!storedHashIsValid) reason = 'Stored checksum is malformed';
+        else if (!computedMatches) reason = 'Checksum mismatch - possible corruption or tampering';
+        else if (!embeddedMatches) reason = 'Embedded checksum does not match the database record';
+
         return {
             valid,
-            reason: valid ? 'Integrity verified' : 'Checksum mismatch - possible corruption or tampering',
+            reason,
             computedHash,
+            computedChecksum: computedHash,
             storedHash: storedChecksum,
-            embeddedHash: backupData.checksum
+            storedChecksum,
+            embeddedHash
         };
     }
 
@@ -595,48 +702,54 @@ class ServerBackupSystem {
      * @param {boolean} verify - Whether to verify integrity (default: true)
      * @returns {object|null} Backup data with verification result, or null if not found
      */
-    async getBackupDataWithVerification(backupId, verify = true) {
-        const filePath = path.join(this.backupDir, `${backupId}.json`);
-        
+    async getBackupDataWithVerification(backupId, verify = true, guildId = null) {
         try {
+            if (!guildId) return null;
+
+            const normalizedId = this.normalizeBackupId(backupId);
+            const filePath = this.resolveBackupFilePath(normalizedId);
+
+            // Ownership metadata is always resolved before touching the file.
+            const metadata = await this.getBackupMetadata(normalizedId, guildId);
+            if (!metadata) return null;
+
             const data = await fs.readFile(filePath, 'utf8');
             const backupData = JSON.parse(data);
-            
+
+            if (!backupData || typeof backupData !== 'object' || Array.isArray(backupData)) {
+                return {
+                    data: null,
+                    integrity: { valid: false, reason: 'Backup file is malformed' }
+                };
+            }
+
+            if (!backupData.guildId || String(backupData.guildId) !== String(metadata.guild_id)) {
+                return {
+                    data: null,
+                    integrity: {
+                        valid: false,
+                        reason: 'Backup file ownership does not match its database record'
+                    }
+                };
+            }
+
             if (!verify) {
                 return { data: backupData, integrity: { valid: true, reason: 'Verification skipped' } };
             }
-            
-            // Get stored checksum from database
-            const metadata = await new Promise((resolve, reject) => {
-                this.db.get(
-                    'SELECT checksum FROM server_backups WHERE id = ?',
-                    [backupId],
-                    (err, row) => {
-                        if (err) reject(err);
-                        else resolve(row);
-                    }
-                );
-            });
-            
+
             const integrity = this.verifyBackupIntegrity(backupData, metadata?.checksum);
-            
+
             return { data: backupData, integrity };
         } catch (error) {
-            this.bot.logger.error(`Failed to load backup ${backupId}:`, error);
+            this.bot.logger?.error?.('Failed to load backup data:', error);
             return null;
         }
     }
 
-    // Get backup data from file (legacy method - no verification)
-    async getBackupData(backupId) {
-        const filePath = path.join(this.backupDir, `${backupId}.json`);
-        
-        try {
-            const data = await fs.readFile(filePath, 'utf8');
-            return JSON.parse(data);
-        } catch (error) {
-            return null;
-        }
+    // Compatibility wrapper. Ownership and integrity are both checked.
+    async getBackupData(backupId, guildId = null) {
+        const result = await this.getBackupDataWithVerification(backupId, true, guildId);
+        return result?.integrity?.valid ? result.data : null;
     }
 
     // List backups for a guild
@@ -655,24 +768,44 @@ class ServerBackupSystem {
 
     // Delete a backup
     async deleteBackup(backupId, guildId) {
-        const filePath = path.join(this.backupDir, `${backupId}.json`);
-        
+        let normalizedId;
+        let filePath;
         try {
-            await fs.unlink(filePath);
-        } catch (error) {
-            // File might not exist
+            normalizedId = this.normalizeBackupId(backupId);
+            filePath = this.resolveBackupFilePath(normalizedId);
+        } catch {
+            return false;
         }
 
-        return new Promise((resolve, reject) => {
+        // Prove guild ownership before either deleting metadata or unlinking.
+        const metadata = await this.getBackupInfo(normalizedId, guildId);
+        if (!metadata) return false;
+
+        const metadataDeleted = await new Promise((resolve, reject) => {
             this.db.run(
                 'DELETE FROM server_backups WHERE id = ? AND guild_id = ?',
-                [backupId, guildId],
+                [normalizedId, String(guildId)],
                 function(err) {
                     if (err) reject(err);
                     else resolve(this.changes > 0);
                 }
             );
         });
+
+        if (!metadataDeleted) return false;
+
+        try {
+            await fs.unlink(filePath);
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                this.bot.logger?.warn?.('[ServerBackup] Metadata deleted but backup file cleanup failed', {
+                    backupId: normalizedId,
+                    error: error.message
+                });
+            }
+        }
+
+        return true;
     }
 
     // Cleanup old backups
@@ -681,7 +814,7 @@ class ServerBackupSystem {
         const maxBackups = config?.max_backups || 5;
 
         const backups = await this.listBackups(guildId);
-        
+
         if (backups.length > maxBackups) {
             const toDelete = backups.slice(maxBackups);
             for (const backup of toDelete) {
@@ -692,11 +825,73 @@ class ServerBackupSystem {
 
     // Restore from backup
     async restoreBackup(guildId, backupId, options = {}) {
-        const backup = await this.getBackupData(backupId);
-        if (!backup) return { success: false, error: 'Backup not found' };
+        try {
+            backupId = this.normalizeBackupId(backupId);
+        } catch {
+            return { success: false, error: 'Invalid backup ID.' };
+        }
+
+        // 1. Guild-scoped metadata lookup FIRST. This prevents restoring another
+        //    server's backup and gives a clear error when the ID is unknown here.
+        const meta = await this.getBackupInfo(backupId, guildId).catch(() => null);
+        if (!meta) {
+            return { success: false, error: `Backup "${backupId}" was not found for this server. Use /serverbackup list to see valid backup IDs.` };
+        }
+
+        // 2. Re-check ownership while loading and fail closed unless the stored
+        //    checksum proves that the backup is intact.
+        const verifiedBackup = await this.getBackupDataWithVerification(backupId, true, guildId);
+        if (!verifiedBackup) {
+            return { success: false, error: `Backup "${backupId}" exists in the database but its data file is missing or unreadable (expected data/backups/${backupId}.json). It may have been deleted or created on another instance.` };
+        }
+        if (!verifiedBackup.integrity?.valid || verifiedBackup.integrity?.legacy) {
+            return {
+                success: false,
+                error: `Backup integrity verification failed: ${verifiedBackup.integrity?.reason || 'integrity could not be verified'}`
+            };
+        }
+        const backup = verifiedBackup.data;
+        if (!backup.data || typeof backup.data !== 'object') {
+            return { success: false, error: `Backup "${backupId}" file is malformed (missing data payload).` };
+        }
+        // Defense in depth: reject if the file's own guildId disagrees.
+        if (backup.guildId && String(backup.guildId) !== String(guildId)) {
+            return { success: false, error: 'Backup does not belong to this server.' };
+        }
 
         const guild = await this.bot.client.guilds.fetch(guildId).catch(() => null);
         if (!guild) return { success: false, error: 'Guild not found' };
+
+        // Normalize option flags (roles/channels default ON, settings default OFF).
+        options = {
+            restoreRoles: options.restoreRoles !== false,
+            restoreChannels: options.restoreChannels !== false,
+            restoreSettings: !!options.restoreSettings,
+            updateExisting: !!options.updateExisting,
+            dryRun: !!options.dryRun
+        };
+
+        // 3. Dry-run: report exactly what WOULD be restored, changing nothing.
+        if (options.dryRun) {
+            const roles = backup.data.roles || [];
+            const cats = backup.data.channels?.categories || [];
+            const chans = backup.data.channels?.channels || [];
+            const existingRoleNames = new Set(guild.roles.cache.map(r => r.name));
+            const rolesToCreate = roles.filter(r => !r.aboveBot && !existingRoleNames.has(r.name)).length;
+            return {
+                success: true,
+                dryRun: true,
+                preview: {
+                    backupId,
+                    createdAt: backup.createdAt || meta.created_at,
+                    roles: { total: roles.length, wouldCreate: rolesToCreate, wouldSkip: roles.length - rolesToCreate },
+                    categories: { total: cats.length },
+                    channels: { total: chans.length },
+                    settings: { included: !!backup.data.settings, wouldApply: options.restoreSettings },
+                    bans: { total: (backup.data.bans || []).length }
+                }
+            };
+        }
 
         const results = {
             roles: { created: 0, updated: 0, skipped: 0, failed: 0, errors: [] },
@@ -719,16 +914,16 @@ class ServerBackupSystem {
                 PermissionFlagsBits.ManageChannels,
                 PermissionFlagsBits.ManageGuild
             ];
-            
+
             const missingPerms = requiredPerms.filter(p => !botMember.permissions.has(p));
             if (missingPerms.length > 0) {
                 this.restoreInProgress.delete(guildId);
-                return { 
-                    success: false, 
+                return {
+                    success: false,
                     error: `Missing permissions: ${missingPerms.map(p => {
                         const name = Object.keys(PermissionFlagsBits).find(k => PermissionFlagsBits[k] === p);
                         return name || p;
-                    }).join(', ')}` 
+                    }).join(', ')}`
                 };
             }
 
@@ -739,7 +934,7 @@ class ServerBackupSystem {
             if (options.restoreRoles && backup.data.roles) {
                 const roleMap = new Map(); // Map old role names to new roles
                 results.logs.push(`Restoring ${backup.data.roles.length} roles...`);
-                
+
                 // Process roles from lowest position to highest (reverse order)
                 for (const roleData of [...backup.data.roles].reverse()) {
                     try {
@@ -755,7 +950,7 @@ class ServerBackupSystem {
                         if (existing) {
                             roleMap.set(roleData.name, existing);
                             roleMap.set(roleData.id, existing); // Map by old ID too
-                            
+
                             // Optionally update existing role if different
                             if (options.updateExisting) {
                                 await existing.edit({
@@ -796,21 +991,21 @@ class ServerBackupSystem {
             if (options.restoreChannels && backup.data.channels) {
                 const categoryMap = new Map();
                 const roleMap = new Map();
-                
+
                 // Build role map for permission overwrites
                 for (const role of guild.roles.cache.values()) {
                     roleMap.set(role.name, role);
                 }
-                
+
                 results.logs.push(`Restoring ${backup.data.channels.categories?.length || 0} categories...`);
-                
+
                 // Create categories first (sorted by position)
                 // STEP 1: Create categories FIRST (sorted by position)
                 // Wait a bit between each creation to ensure proper ordering
                 for (const catData of (backup.data.channels.categories || []).sort((a, b) => a.position - b.position)) {
                     try {
                         // Check for existing category by name (case-insensitive)
-                        const existing = guild.channels.cache.find(c => 
+                        const existing = guild.channels.cache.find(c =>
                             c.type === ChannelType.GuildCategory && c.name.toLowerCase() === catData.name.toLowerCase()
                         );
                         if (existing) {
@@ -835,7 +1030,7 @@ class ServerBackupSystem {
                         categoryMap.set(catData.id, category);
                         results.channels.created++;
                         results.logs.push(`✅ Created category "${catData.name}" at position ${catData.position}`);
-                        
+
                         // Small delay to ensure proper ordering
                         await new Promise(r => setTimeout(r, 200));
                     } catch (error) {
@@ -847,7 +1042,7 @@ class ServerBackupSystem {
 
                 results.logs.push(`Restoring ${backup.data.channels.channels?.length || 0} channels...`);
                 results.logs.push(`Category map has ${categoryMap.size} entries`);
-                
+
                 // Add a delay before creating channels to ensure categories are fully registered
                 await new Promise(r => setTimeout(r, 500));
 
@@ -866,22 +1061,22 @@ class ServerBackupSystem {
                         let parentCategory = null;
                         if (channelData.parent || channelData.parentId) {
                             // First try the category map (by name, then by old ID)
-                            parentCategory = categoryMap.get(channelData.parent) || 
+                            parentCategory = categoryMap.get(channelData.parent) ||
                                            categoryMap.get(channelData.parentId);
-                            
+
                             // If not found in map, try to find by name in current guild
                             if (!parentCategory && channelData.parent) {
-                                parentCategory = guild.channels.cache.find(c => 
-                                    c.type === ChannelType.GuildCategory && 
+                                parentCategory = guild.channels.cache.find(c =>
+                                    c.type === ChannelType.GuildCategory &&
                                     c.name.toLowerCase() === channelData.parent.toLowerCase()
                                 );
                             }
-                            
+
                             if (!parentCategory) {
                                 results.logs.push(`⚠️ Parent category "${channelData.parent}" not found for channel "${channelData.name}"`);
                             }
                         }
-                        
+
                         // Check for existing channel by name AND type AND parent category
                         const existing = guild.channels.cache.find(c => {
                             const nameMatch = c.name.toLowerCase() === channelData.name.toLowerCase();
@@ -918,7 +1113,7 @@ class ServerBackupSystem {
                         await guild.channels.create(channelOptions);
                         results.channels.created++;
                         results.logs.push(`✅ Created channel "${channelData.name}"${parentCategory ? ` in "${parentCategory.name}"` : ''}`);
-                        
+
                         // Small delay to prevent rate limiting
                         await new Promise(r => setTimeout(r, 150));
                     } catch (error) {
@@ -961,21 +1156,21 @@ class ServerBackupSystem {
     // Build permission overwrites for channel creation using role names
     buildPermissionOverwrites(overwrites, roleMap, guild) {
         if (!overwrites || !Array.isArray(overwrites)) return [];
-        
+
         return overwrites.map(ow => {
             let id = ow.id;
-            
+
             // Try to find role by name if type is role (0)
             if (ow.type === 0 && ow.roleName) {
                 const role = roleMap.get(ow.roleName);
                 if (role) id = role.id;
             }
-            
+
             // For @everyone, use guild ID
             if (ow.roleName === '@everyone' || ow.id === guild.id) {
                 id = guild.id;
             }
-            
+
             return {
                 id,
                 type: ow.type,
@@ -995,34 +1190,25 @@ class ServerBackupSystem {
     async checkDuplicateBackup(guildId, options = {}) {
         const recentBackups = await this.listBackups(guildId);
         if (recentBackups.length === 0) return { isDuplicate: false };
-        
+
         const lastBackup = recentBackups[0];
         const timeSinceLastBackup = Date.now() - new Date(lastBackup.created_at).getTime();
-        
+
         // Consider duplicate if backup created within last 5 minutes
         if (timeSinceLastBackup < 5 * 60 * 1000) {
-            return { 
-                isDuplicate: true, 
+            return {
+                isDuplicate: true,
                 lastBackup: lastBackup.id,
                 message: `A backup was created ${Math.floor(timeSinceLastBackup / 1000)} seconds ago`
             };
         }
-        
+
         return { isDuplicate: false };
     }
 
     // Get backup info
     async getBackupInfo(backupId, guildId) {
-        return new Promise((resolve, reject) => {
-            this.db.get(
-                'SELECT * FROM server_backups WHERE id = ? AND guild_id = ?',
-                [backupId, guildId],
-                (err, row) => {
-                    if (err) reject(err);
-                    else resolve(row || null);
-                }
-            );
-        });
+        return this.getBackupMetadata(backupId, guildId);
     }
 }
 

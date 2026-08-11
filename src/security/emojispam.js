@@ -171,6 +171,13 @@ class EmojiSpamDetector {
 
         // Take action
         let actionTaken = 'none';
+        if (['delete', 'delete_warn', 'timeout'].includes(config.action_type)) {
+            this.bot.discordLogger?.markMessageRemoval(message, {
+                event: 'emoji_spam_message_deleted',
+                title: 'Emoji Spam Message Removed',
+                module: 'Emoji Spam'
+            });
+        }
 
         try {
             switch (config.action_type) {
@@ -315,6 +322,19 @@ class EmojiSpamDetector {
 
     // Send log notification
     async sendLogNotification(guild, config, message, emojiStats, stickerCount, actionTaken, reason) {
+        if (this.bot.discordLogger) {
+            return this.bot.discordLogger.logSecurity(guild, {
+                event: 'emoji_spam_triggered',
+                title: 'Emoji or Sticker Spam Detected',
+                user: message.author,
+                channel: message.channel,
+                severity: 'Medium',
+                action: actionTaken,
+                reason,
+                module: 'Emoji Spam',
+                details: { emojiCount: emojiStats.total, stickerCount, emojiPercentage: emojiStats.percentage }
+            });
+        }
         if (!config.log_channel_id) return;
 
         const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);

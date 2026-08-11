@@ -17,6 +17,11 @@ async function handleButtonInteraction(interaction, bot) {
     try {
         // Early catch for verification buttons if event handler did not consume
         if (customId.startsWith('verify_user_')) {
+            return interaction.reply({
+                content: 'This legacy verification button has expired. Use the current verification panel.',
+                ephemeral: true
+            });
+            /* Legacy implementation retained below for migration reference only. */
             // Fallback parsing: verify_user_<guildId>_<userId>
             const parts = customId.split('_');
             if (parts.length >= 4) {

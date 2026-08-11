@@ -54,6 +54,7 @@
     </style>
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <nav class="nav" id="mainNav">
         <div class="nav-inner">
             <a href="/platform" class="nav-brand">
@@ -94,17 +95,17 @@
             </nav>
         </aside>
 
-        <main class="docs-content">
+        <main class="docs-content" id="main">
             <div class="docs-hero reveal">
-                <h1>Documentation</h1>
-                <p>Everything you need to get started with Darklock. From initial setup to advanced configuration, this guide covers the full platform.</p>
+                <h1 data-i18n="publicContent.docs.title">Documentation</h1>
+                <p data-i18n="publicContent.docs.lead">Everything you need to get started with Darklock. From initial setup to advanced configuration, this guide covers the full platform.</p>
             </div>
 
             <section class="docs-section reveal" id="overview">
                 <h2>Overview</h2>
                 <p>Darklock is a security platform built around a Discord bot, a desktop monitoring application, an encrypted messaging client, and a private note-taking tool. Each component works independently or together to provide layered protection for your community and personal infrastructure.</p>
                 <div class="docs-card">
-                    <h4>What Darklock includes</h4>
+                    <h3>What Darklock includes</h3>
                     <ul>
                         <li><strong>Discord Bot</strong> &mdash; Anti-raid, anti-spam, anti-phishing, verification, moderation, and audit logging for your server.</li>
                     </ul>
@@ -139,9 +140,9 @@
                 <h2>Verification System</h2>
                 <p>Darklock can require new members to verify before gaining server access. The system adapts its difficulty based on each account's risk score.</p>
                 <h3>Verification Profiles</h3>
-                <div class="docs-card"><h4>Standard</h4><p>Automatic verification for accounts older than 7 days. Low friction, suitable for most communities.</p></div>
-                <div class="docs-card"><h4>High Security</h4><p>Requires a captcha challenge. Minimum account age of 30 days. Good for servers that experience frequent raids.</p></div>
-                <div class="docs-card"><h4>Ultra Security</h4><p>Manual staff approval. Captcha plus a written note required. 90-day minimum account age. Best for private or high-value communities.</p></div>
+                <div class="docs-card"><h3>Standard</h3><p>Automatic verification for accounts older than 7 days. Low friction, suitable for most communities.</p></div>
+                <div class="docs-card"><h3>High Security</h3><p>Requires a captcha challenge. Minimum account age of 30 days. Good for servers that experience frequent raids.</p></div>
+                <div class="docs-card"><h3>Ultra Security</h3><p>Manual staff approval. Captcha plus a written note required. 90-day minimum account age. Best for private or high-value communities.</p></div>
                 <h3>Risk Scoring</h3>
                 <p>Each new member receives a risk score from 0 to 100 based on account age, avatar presence, mutual servers, join velocity, and username patterns. Higher scores trigger stricter verification automatically.</p>
             </section>
@@ -175,24 +176,24 @@
 
             <section class="docs-section" id="faq">
                 <h2>FAQ</h2>
-                <div class="docs-card"><h4>Is Darklock free?</h4><p>The core bot features are free. A Pro plan is available for extended logging, custom rules, and priority support.</p></div>
-                <div class="docs-card"><h4>Does Darklock store my messages?</h4><p>The Discord bot processes messages in real time for spam and phishing detection but does not store message content. Secure Channel uses a zero-knowledge relay that never sees plaintext.</p></div>
-                <div class="docs-card"><h4>Can I self-host any of it?</h4><p>Guard and Secure Channel run entirely on your own hardware. The Discord bot and dashboard are hosted services.</p></div>
-                <div class="docs-card"><h4>What happens if the bot goes offline?</h4><p>Your server stays intact. Moderation actions already taken (bans, role changes) persist. When the bot comes back, it resumes monitoring automatically.</p></div>
+                <div class="docs-card"><h3>Is Darklock free?</h3><p>The core bot features are free. A Pro plan is available for extended logging, custom rules, and priority support.</p></div>
+                <div class="docs-card"><h3>Does Darklock store my messages?</h3><p>The Discord bot processes messages in real time for spam and phishing detection but does not store message content. Secure Channel uses a zero-knowledge relay that never sees plaintext.</p></div>
+                <div class="docs-card"><h3>Can I self-host any of it?</h3><p>Guard and Secure Channel run entirely on your own hardware. The Discord bot and dashboard are hosted services.</p></div>
+                <div class="docs-card"><h3>What happens if the bot goes offline?</h3><p>Your server stays intact. Moderation actions already taken (bans, role changes) persist. When the bot comes back, it resumes monitoring automatically.</p></div>
             </section>
 
             <section class="docs-section" id="contact">
                 <h2>Contact</h2>
                 <p>Need help or want to report an issue:</p>
                 <ul>
-                    <li>Join the <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener">support server on Discord</a></li>
+                    <li>Join the <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener noreferrer">support server on Discord</a></li>
                     <li>Email <a href="mailto:guardianbotsystem@gmail.com">guardianbotsystem@gmail.com</a></li>
                 </ul>
             </section>
         </main>
     </div>
 
-    <footer class="docs-footer">&copy; 2026 Darklock. All rights reserved.</footer>
+    <footer class="docs-footer" data-i18n="publicContent.footer.copyright">&copy; 2026 Darklock. All rights reserved.</footer>
 
     <script src="/platform/static/js/site-fx.js"></script>
     <script>

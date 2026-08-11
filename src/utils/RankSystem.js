@@ -11,6 +11,7 @@ class RankSystem {
         this.bot = bot;
         this.dataPath = path.join(__dirname, '../../data/ranks.json');
         this.data = this.loadData();
+        this.saveQueue = Promise.resolve();
         
         // XP Configuration
         this.config = {
@@ -76,16 +77,18 @@ class RankSystem {
      * Save rank data to JSON file
      */
     saveData() {
-        try {
-            const dir = path.dirname(this.dataPath);
-            if (!fs.existsSync(dir)) {
-                fs.mkdirSync(dir, { recursive: true });
-            }
-            fs.writeFileSync(this.dataPath, JSON.stringify(this.data, null, 2));
-            console.log('[RankSystem] Data saved successfully');
-        } catch (error) {
-            console.error('[RankSystem] Error saving rank data:', error);
-        }
+        const payload = JSON.stringify(this.data, null, 2);
+        const dir = path.dirname(this.dataPath);
+        this.saveQueue = this.saveQueue
+            .then(async () => {
+                await fs.promises.mkdir(dir, { recursive: true });
+                await fs.promises.writeFile(this.dataPath, payload, 'utf8');
+                console.log('[RankSystem] Data saved successfully');
+            })
+            .catch(error => {
+                console.error('[RankSystem] Error saving rank data:', error);
+            });
+        return this.saveQueue;
     }
 
     /**

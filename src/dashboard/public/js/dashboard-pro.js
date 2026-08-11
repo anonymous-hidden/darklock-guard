@@ -1261,14 +1261,12 @@
   }
 
   async function loadSubscriptionStatus() {
-    // User-level subscription; independent of guild selection
-    const userId = state.userId || window.CURRENT_USER_ID || localStorage.getItem('currentUserId');
-    if (!userId) {
-      console.warn('[SUBSCRIPTION] Missing userId; cannot load subscription');
+    if (!state.guildId) {
+      console.warn('[SUBSCRIPTION] No server selected; cannot load subscription');
       return;
     }
     try {
-      const data = await apiFetch(`/api/subscription?userId=${encodeURIComponent(userId)}`);
+      const data = await apiFetch(`/api/subscription?guildId=${encodeURIComponent(state.guildId)}`);
       if (data && data.subscription) {
         state.subscription = data.subscription;
         applySubscriptionUI();
@@ -2191,15 +2189,14 @@
       // Set bot configuration dropdowns (server-specific)
       const dropdowns = [
         ['log-channel', 'log_channel_id'],
-        ['alert-channel', 'log_channel_id'], 
+        ['alert-channel', 'alert_channel'],
         ['mod-role', 'mod_role_id'],
         ['admin-role', 'admin_role_id'],
-        ['welcome-channel', 'welcome_channel_id'],
+        ['welcome-channel', 'welcome_channel'],
         ['verification-channel', 'verification_channel_id'],
         ['verification-role', 'verified_role_id'],
-        ['ticket-category', 'ticket_category'],
-        ['mute-role', 'mute_role_id'],
-        ['autorole', 'autorole_id']
+        ['ticket-category', 'ticket_category_id'],
+        ['mute-role', 'mute_role_id']
       ];
       
       dropdowns.forEach(([elementId, configKey]) => {
@@ -2215,47 +2212,13 @@
       // Load text fields
       const textFields = [
         ['welcome-message', 'welcome_message'],
-        ['antilinks-whitelist', 'antilinks_whitelist'],
-        ['verification-dm-message', 'verification_dm_message']
+        ['antilinks-whitelist', 'antilinks_whitelist']
       ];
       
       textFields.forEach(([elementId, configKey]) => {
         const element = document.getElementById(elementId);
         if (element && config[configKey]) {
           element.value = config[configKey];
-        }
-      });
-      
-      // Load verification number inputs
-      const verificationNumbers = [
-        ['verification-expiration', 'verification_expiration', 10],
-        ['verification-max-attempts', 'verification_max_attempts', 3],
-        ['verification-cooldown', 'verification_cooldown', 30]
-      ];
-      
-      verificationNumbers.forEach(([elementId, configKey, defaultVal]) => {
-        const element = document.getElementById(elementId);
-        if (element) {
-          element.value = config[configKey] !== undefined ? config[configKey] : defaultVal;
-        }
-      });
-      
-      // Load verification select
-      const verificationFailAction = document.getElementById('verification-fail-action');
-      if (verificationFailAction) {
-        verificationFailAction.value = config.verification_fail_action || 'nothing';
-      }
-      
-      // Load verification toggles
-      const verificationToggles = [
-        ['verification-require-captcha', 'verification_require_captcha'],
-        ['verification-log-attempts', 'verification_log_attempts']
-      ];
-      
-      verificationToggles.forEach(([elementId, configKey]) => {
-        const element = document.getElementById(elementId);
-        if (element) {
-          element.checked = Boolean(config[configKey]);
         }
       });
       
@@ -2490,15 +2453,7 @@
         welcome_message: $('#welcome-message')?.value || '',
         verification_channel_id: $('#verification-channel')?.value || '',
         verification_role_id: $('#verification-role')?.value || '',
-        ticket_category: $('#ticket-category')?.value || '',
-        // Advanced Verification Settings
-        verification_dm_message: $('#verification-dm-message')?.value || '',
-        verification_expiration: parseInt($('#verification-expiration')?.value) || 10,
-        verification_max_attempts: parseInt($('#verification-max-attempts')?.value) || 3,
-        verification_cooldown: parseInt($('#verification-cooldown')?.value) || 30,
-        verification_fail_action: $('#verification-fail-action')?.value || 'nothing',
-        verification_require_captcha: $('#verification-require-captcha')?.checked || false,
-        verification_log_attempts: $('#verification-log-attempts')?.checked || false
+        ticket_category: $('#ticket-category')?.value || ''
       };
 
       console.log('[SETTINGS] Saving bot config:', settings);
@@ -2750,7 +2705,12 @@
           btn.disabled = true; btn.textContent = 'Verifying...';
           if (resultEl) { resultEl.style.color = '#8fb9ff'; resultEl.textContent = 'Checking code...'; }
 
-          const payload = { code, userId: uid, email: state.userEmail || null };
+          if (!state.guildId) {
+            showNotification('Select a server before activating a code.', 'error');
+            btn.disabled = false; btn.textContent = 'Unlock Pro';
+            return;
+          }
+          const payload = { code, guildId: state.guildId };
           const r = await apiFetch('/api/activate-code', { method: 'POST', body: JSON.stringify(payload) });
           if (r && r.success) {
             if (resultEl) { resultEl.style.color = '#10b981'; resultEl.textContent = '✅ Pro unlocked!'; }
@@ -3280,7 +3240,7 @@
               }
             };
             // Persist per-guild customization
-            const body = { guildId: state.guildId, userId: state.userId || window.CURRENT_USER_ID, payload };
+            const body = { guildId: state.guildId, payload };
             const resp = await apiFetch('/api/customization/save', { method: 'POST', body: JSON.stringify(body) });
             if (resp && resp.success) {
               if (status) { status.style.color = '#10b981'; status.textContent = '✅ Customization saved'; }
@@ -3365,9 +3325,8 @@
       });
 
       // Prefill from backend (expanded)
-      const userId = state.userId || window.CURRENT_USER_ID || localStorage.getItem('currentUserId');
-      if (state.guildId && userId) {
-        apiFetch(`/api/customization/load?guildId=${encodeURIComponent(state.guildId)}&userId=${encodeURIComponent(userId)}`).then(data => {
+      if (state.guildId) {
+        apiFetch(`/api/customization/load?guildId=${encodeURIComponent(state.guildId)}`).then(data => {
           const cs = data?.customization || {};
           // Tickets
           try { $('#custom-tickets-categories').checked = !!cs.tickets_categories; } catch(_){}
@@ -5776,11 +5735,13 @@
           { key: 'raid_threshold', label: 'User Join Threshold', type: 'number', min: 3, max: 20, value: 5, description: 'Number of users joining within timeframe to trigger protection' },
           { key: 'raid_timeout_minutes', label: 'Detection Window (minutes)', type: 'number', min: 1, max: 60, value: 10, description: 'Time window for detecting rapid joins' },
           { key: 'raid_action', label: 'Default Action', type: 'select', options: [
+            { value: 'alert_only', text: 'Alert Staff Only' },
+            { value: 'verify', text: 'Require Verification' },
+            { value: 'quarantine', text: 'Quarantine for Review' },
             { value: 'kick', text: 'Kick Users' },
             { value: 'ban', text: 'Ban Users' },
-            { value: 'timeout', text: 'Timeout Users' }
-          ], value: 'kick', description: 'Action to take against suspected raid members' },
-          { key: 'raid_dm_notify', label: 'DM Notifications', type: 'checkbox', value: true, description: 'Send DM to affected users explaining the action' }
+            { value: 'lockdown', text: 'Lock Down the Server' }
+          ], value: 'quarantine', description: 'Action to take against suspected raid members' }
         ]
       },
       spam: {
@@ -5789,17 +5750,26 @@
         settings: [
           { key: 'spam_threshold', label: 'Message Threshold', type: 'number', min: 2, max: 10, value: 3, description: 'Number of similar messages to trigger spam detection' },
           { key: 'spam_timeout_seconds', label: 'Detection Window (seconds)', type: 'number', min: 10, max: 120, value: 30, description: 'Time window for spam detection' },
-          { key: 'spam_delete_messages', label: 'Delete Spam Messages', type: 'checkbox', value: true, description: 'Automatically delete detected spam messages' },
           { key: 'spam_mute_duration', label: 'Mute Duration (seconds)', type: 'number', min: 60, max: 3600, value: 300, description: 'How long to mute detected spammers' }
         ]
       },
       phishing: {
         title: 'Anti-Phishing Protection',
-        icon: 'fas fa-fishing-net', 
+        icon: 'fas fa-fishing-net',
         settings: [
-          { key: 'phishing_check_links', label: 'Check All Links', type: 'checkbox', value: true, description: 'Scan all posted links for phishing attempts' },
-          { key: 'phishing_delete_messages', label: 'Delete Phishing Messages', type: 'checkbox', value: true, description: 'Automatically delete messages containing phishing links' },
-          { key: 'phishing_ban_user', label: 'Ban Phishing Posters', type: 'checkbox', value: false, description: 'Automatically ban users posting phishing links' }
+          { key: 'phishing_action', label: 'Detected Link Action', type: 'select', options: [
+            { value: 'delete', text: 'Delete Message' },
+            { value: 'timeout', text: 'Delete and Timeout' },
+            { value: 'kick', text: 'Delete and Kick' },
+            { value: 'ban', text: 'Delete and Ban' }
+          ], value: 'delete', description: 'Choose the response for a confirmed phishing link' },
+          { key: 'phishing_sensitivity', label: 'Detection Sensitivity', type: 'select', options: [
+            { value: 'low', text: 'Low' },
+            { value: 'medium', text: 'Medium' },
+            { value: 'high', text: 'High' }
+          ], value: 'medium', description: 'Higher sensitivity catches more suspicious links' },
+          { key: 'phishing_block_shorteners', label: 'Block Link Shorteners', type: 'checkbox', value: true, description: 'Treat shortened links as suspicious' },
+          { key: 'phishing_block_ip_links', label: 'Block IP Links', type: 'checkbox', value: true, description: 'Block links that use a raw IP address' }
         ]
       },
       antinuke: {
@@ -5808,9 +5778,7 @@
         settings: [
           { key: 'antinuke_role_limit', label: 'Role Action Limit', type: 'number', min: 1, max: 10, value: 3, description: 'Max roles created/deleted within 10 seconds before triggering protection' },
           { key: 'antinuke_channel_limit', label: 'Channel Action Limit', type: 'number', min: 1, max: 10, value: 3, description: 'Max channels created/deleted within 10 seconds before triggering protection' },
-          { key: 'antinuke_ban_limit', label: 'Ban/Kick Limit', type: 'number', min: 1, max: 10, value: 3, description: 'Max bans/kicks within 10 seconds before triggering protection' },
-          { key: 'antinuke_auto_ban', label: 'Auto-Ban Violators', type: 'checkbox', value: true, description: 'Automatically ban users who trigger anti-nuke protection' },
-          { key: 'antinuke_reverse_actions', label: 'Reverse Malicious Actions', type: 'checkbox', value: true, description: 'Attempt to undo malicious changes (delete created roles/channels, unban victims)' }
+          { key: 'antinuke_ban_limit', label: 'Ban/Kick Limit', type: 'number', min: 1, max: 10, value: 3, description: 'Max bans/kicks within 10 seconds before triggering protection' }
         ]
       },
       verification: {
@@ -5824,17 +5792,7 @@
           ], value: 'standard', description: 'Security level for new member verification' },
           { key: 'verification_timeout_minutes', label: 'Verification Timeout (minutes)', type: 'number', min: 5, max: 1440, value: 30, description: 'Time before pending verification expires' },
           { key: 'auto_kick_unverified', label: 'Auto-Kick on Timeout', type: 'checkbox', value: false, description: 'Automatically kick users who fail to verify in time' },
-          { key: 'verification_min_account_age_days', label: 'Min Account Age (days)', type: 'number', min: 0, max: 365, value: 7, description: 'Minimum Discord account age (0 = disabled)' },
-          { key: 'enable_ai_scan', label: 'Enable AI Risk Scan', type: 'checkbox', value: true, description: 'Scan new users for suspicious patterns' },
-          { key: 'enable_dashboard_buttons', label: 'Dashboard Actions', type: 'checkbox', value: true, description: 'Allow verification actions from dashboard' },
-          { key: 'enable_staff_dm', label: 'Staff DM Alerts', type: 'checkbox', value: true, description: 'Send DM to staff when verification pending (Ultra mode)' },
-          { key: 'verification_language', label: 'Verification Language', type: 'select', options: [
-            { value: 'en', text: 'English' },
-            { value: 'es', text: 'Spanish' },
-            { value: 'de', text: 'German' },
-            { value: 'fr', text: 'French' },
-            { value: 'pt', text: 'Portuguese' }
-          ], value: 'en', description: 'Language for verification messages' }
+          { key: 'verification_min_account_age_days', label: 'Min Account Age (days)', type: 'number', min: 0, max: 365, value: 7, description: 'Minimum Discord account age (0 = disabled)' }
         ]
       },
       welcome: {
@@ -5850,17 +5808,13 @@
         title: 'Ticket System',
         icon: 'fas fa-ticket-alt',
         settings: [
-          { key: 'ticket_max_open', label: 'Max Open Tickets per User', type: 'number', min: 1, max: 10, value: 3, description: 'Maximum tickets a user can have open' },
-          { key: 'ticket_auto_close_hours', label: 'Auto-close After (hours)', type: 'number', min: 1, max: 168, value: 72, description: 'Auto-close inactive tickets after this time' },
-          { key: 'ticket_transcript_enabled', label: 'Save Transcripts', type: 'checkbox', value: true, description: 'Save ticket conversation transcripts' },
-          { key: 'ticket_rating_enabled', label: 'Enable Ratings', type: 'checkbox', value: true, description: 'Allow users to rate support experience' }
+          { key: 'ticket_auto_close_hours', label: 'Auto-close After (hours)', type: 'number', min: 1, max: 168, value: 72, description: 'Auto-close inactive tickets after this time' }
         ]
       },
       automod: {
         title: 'Auto-Moderation',
         icon: 'fas fa-robot',
         settings: [
-          { key: 'automod_toxicity_threshold', label: 'Toxicity Threshold', type: 'range', min: 0.1, max: 1.0, step: 0.1, value: 0.8, description: 'AI toxicity detection sensitivity (higher = stricter)' },
           { key: 'automod_caps_percentage', label: 'Max Caps Percentage', type: 'number', min: 10, max: 100, value: 70, description: 'Maximum percentage of caps in a message' },
           { key: 'automod_emoji_limit', label: 'Max Emojis per Message', type: 'number', min: 1, max: 50, value: 10, description: 'Maximum emojis allowed in a single message' },
           { key: 'automod_mention_limit', label: 'Max Mentions per Message', type: 'number', min: 1, max: 20, value: 5, description: 'Maximum mentions allowed in a single message' }
@@ -5871,7 +5825,6 @@
         icon: 'fas fa-user-tag',
         settings: [
           { key: 'autorole_delay_seconds', label: 'Assignment Delay (seconds)', type: 'number', min: 0, max: 300, value: 5, description: 'Delay before assigning roles to new members' },
-          { key: 'autorole_remove_on_leave', label: 'Remove on Leave', type: 'checkbox', value: true, description: 'Remove auto-assigned roles when user leaves' },
           { key: 'autorole_bypass_bots', label: 'Bypass for Bots', type: 'checkbox', value: true, description: 'Skip auto-role assignment for bot accounts' }
         ]
       },
@@ -5880,10 +5833,7 @@
         icon: 'fas fa-star',
         settings: [
           { key: 'xp_message', label: 'XP per Message', type: 'number', min: 1, max: 100, value: 20, description: 'Amount of XP earned per message sent' },
-          { key: 'xp_voice', label: 'XP per Voice Minute', type: 'number', min: 1, max: 50, value: 10, description: 'Amount of XP earned per minute in voice chat' },
-          { key: 'xp_cooldown', label: 'XP Cooldown (seconds)', type: 'number', min: 10, max: 300, value: 60, description: 'Minimum time between earning message XP' },
-          { key: 'xp_levelup_show_xp', label: 'Show XP in Level Up', type: 'checkbox', value: true, description: 'Display XP progress in level up messages' },
-          { key: 'xp_levelup_show_messages', label: 'Show Level Up Messages', type: 'checkbox', value: true, description: 'Send messages when users level up' }
+          { key: 'xp_cooldown', label: 'XP Cooldown (seconds)', type: 'number', min: 10, max: 300, value: 60, description: 'Minimum time between earning message XP' }
         ]
       }
     };
@@ -5938,24 +5888,15 @@
     return config.settings.map(setting => {
       switch(setting.type) {
         case 'number':
-          {
-            const min = Number(setting.min ?? 0);
-            const max = Number(setting.max ?? 10);
-            const step = Number(setting.step ?? 1);
-            const current = Number(setting.value ?? min);
-            const opts = [];
-            for (let v = min; v <= max; v += step) {
-              const selected = v === current ? 'selected' : '';
-              opts.push(`<option value=\"${v}\" ${selected}>${v}</option>`);
-            }
-            return `
-              <div class=\"form-group\">
-                <label for=\"${setting.key}\">${setting.label}</label>
-                <select id=\"${setting.key}\" name=\"${setting.key}\" class=\"form-select\">${opts.join('')}</select>
-                <small>${setting.description}</small>
-              </div>
-            `;
-          }
+          return `
+            <div class=\"form-group\">
+              <label for=\"${setting.key}\">${setting.label}</label>
+              <input type=\"number\" id=\"${setting.key}\" name=\"${setting.key}\"
+                     min=\"${setting.min ?? ''}\" max=\"${setting.max ?? ''}\"
+                     step=\"${setting.step ?? 1}\" value=\"${setting.value ?? ''}\">
+              <small>${setting.description}</small>
+            </div>
+          `;
         case 'checkbox':
           return `
             <div class=\"form-group\">
@@ -6014,10 +5955,23 @@
   
   function loadAdvancedValues(feature, config) {
     // Load current values from state.currentConfig if available
+    const source = state.currentConfig || {};
+    const aliases = {
+      raid_threshold: source.raid_join_threshold ?? source.raid_threshold,
+      raid_timeout_minutes: source.raid_time_window ? Number(source.raid_time_window) / 60 : undefined,
+      spam_threshold: source.antispam_flood_messages ?? source.spam_threshold,
+      spam_timeout_seconds: source.antispam_flood_seconds,
+      auto_kick_unverified: source.verification_timeout_action === 'kick',
+      ticket_auto_close_hours: source.ticket_autoclose_hours,
+      automod_caps_percentage: source.antispam_caps_ratio,
+      automod_emoji_limit: source.antispam_emoji_mid,
+      automod_mention_limit: source.antispam_mention_threshold,
+      welcome_delete_after: source.welcome_delete_after ? Number(source.welcome_delete_after) / 60 : 0
+    };
     config.settings.forEach(setting => {
       const element = $(`#${setting.key}`);
       if (element && state.currentConfig) {
-        const value = state.currentConfig[setting.key];
+        const value = source[setting.key] ?? aliases[setting.key];
         if (value !== undefined) {
           if (setting.type === 'checkbox') {
             element.checked = Boolean(value);

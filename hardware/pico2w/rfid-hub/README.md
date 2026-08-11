@@ -28,10 +28,15 @@ This firmware runs on a Raspberry Pi Pico 2 W (MicroPython) and communicates wit
 
 - RFID scan:
 ```json
-{"type":"rfid_scan","deviceId":"pico2w-rfid-01","uid":"DEADBEEF","timestampMs":12345,"nonce":"a1b2c3d4"}
+{"type":"rfid_scan","deviceId":"pico2w-rfid-01","uid":"DEADBEEF","timestampMs":12345,"challengeId":"challenge-id","nonce":"one-time-challenge-nonce"}
 ```
 
 ### Server -> Pico JSON lines
+- Arm one short-lived challenge before accepting a scan:
+```json
+{"type":"challenge","challengeId":"challenge-id","nonce":"one-time-challenge-nonce","ttlMs":120000}
+```
+
 - Accepted LED:
 ```json
 {"type":"led","state":"accepted"}

@@ -205,10 +205,10 @@
                     <p>Here's an overview of your Darklock platform</p>
                 </div>
                 <div class="stats">
-                    <div class="stat-card"><div class="stat-icon purple"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div><div><span class="stat-value" id="statApps">0</span><span class="stat-label">Active Apps</span></div></div>
-                    <div class="stat-card"><div class="stat-icon cyan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div><span class="stat-value" id="statSecurity">Good</span><span class="stat-label">Security Status</span></div></div>
-                    <div class="stat-card"><div class="stat-icon green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></div><div><span class="stat-value" id="statUptime">99.9%</span><span class="stat-label">Uptime</span></div></div>
-                    <div class="stat-card"><div class="stat-icon amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div><div><span class="stat-value" id="statSessions">0</span><span class="stat-label">Active Sessions</span></div></div>
+                    <div class="stat-card"><div class="stat-icon purple"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div><div><span class="stat-value" id="statApps">--</span><span class="stat-label">Applications</span></div></div>
+                    <div class="stat-card"><div class="stat-icon cyan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div><span class="stat-value" id="statSecurity">Checking</span><span class="stat-label">Service Status</span></div></div>
+                    <div class="stat-card"><div class="stat-icon green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></div><div><span class="stat-value" id="statUptime">--</span><span class="stat-label">Uptime History</span></div></div>
+                    <div class="stat-card"><div class="stat-icon amber"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div><div><span class="stat-value" id="statSessions">--</span><span class="stat-label">Session Metrics</span></div></div>
                 </div>
                 <div class="panels">
                     <div class="panel">
@@ -307,6 +307,26 @@
     document.getElementById('hamburger').addEventListener('click', () => document.getElementById('sidebar').classList.toggle('open'));
     document.querySelectorAll('.toggle').forEach(t => t.addEventListener('click', () => t.classList.toggle('on')));
 
+    async function loadServiceStatus() {
+        const target = document.getElementById('statSecurity');
+        try {
+            const response = await fetch('/platform/api/public/status', {
+                credentials: 'same-origin',
+                headers: { Accept: 'application/json' }
+            });
+            if (!response.ok) throw new Error('Status unavailable');
+            const payload = await response.json();
+            const states = (Array.isArray(payload.services) ? payload.services : [])
+                .map(service => String(service.status || '').toLowerCase());
+            if (!states.length) target.textContent = 'Unavailable';
+            else if (states.some(state => ['offline', 'down', 'degraded', 'outage'].includes(state))) target.textContent = 'Review';
+            else if (payload.partial || states.some(state => !['online', 'operational', 'healthy'].includes(state))) target.textContent = 'Partial';
+            else target.textContent = 'Online';
+        } catch {
+            target.textContent = 'Unavailable';
+        }
+    }
+
     async function loadUser() {
         try {
             const res = await fetch('/platform/auth/me', { credentials: 'same-origin' });
@@ -324,6 +344,7 @@
             document.getElementById('profileUsername').textContent = name;
             document.getElementById('profileEmailField').textContent = u.email || '—';
             document.getElementById('profileRole').textContent = u.role || 'User';
+            if (Array.isArray(u.applications)) document.getElementById('statApps').textContent = u.applications.length;
             if (u.createdAt) document.getElementById('profileJoined').textContent = new Date(u.createdAt).toLocaleDateString();
         } catch {}
     }
@@ -334,6 +355,7 @@
     });
 
     loadUser();
+    loadServiceStatus();
 </script>
 </body>
 </html>

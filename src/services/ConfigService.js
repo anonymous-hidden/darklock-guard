@@ -5,7 +5,7 @@
 
 const EventEmitter = require('events');
 const crypto = require('crypto');
-const { resolveGuildTier, applyTierMask, enforceTierLimits } = require('./tier-enforcement');
+const { resolveGuildEntitlement, applyEntitlementMask, enforceTierLimits } = require('./tier-enforcement');
 
 class ConfigService extends EventEmitter {
     constructor(bot) {
@@ -20,14 +20,34 @@ class ConfigService extends EventEmitter {
             // Security settings
             anti_spam_enabled: { type: 'boolean', default: false },
             anti_raid_enabled: { type: 'boolean', default: false },
+            raid_join_threshold: { type: 'number', min: 2, max: 100, default: 10 },
+            raid_time_window: { type: 'number', min: 1, max: 300, default: 10 },
             raid_action: { type: 'string', enum: ['alert_only', 'verify', 'quarantine', 'kick', 'ban', 'lockdown'], default: 'quarantine' },
             antinuke_enabled: { type: 'boolean', default: false },
+            antinuke_role_limit: { type: 'number', min: 1, max: 50, default: 3 },
+            antinuke_channel_limit: { type: 'number', min: 1, max: 50, default: 3 },
+            antinuke_ban_limit: { type: 'number', min: 1, max: 50, default: 3 },
+            antinuke_window: { type: 'number', min: 5, max: 120, default: 10 },
+            antinuke_punishment: { type: 'string', enum: ['kick', 'ban', 'remove_roles', 'timeout'], default: 'kick' },
+            antinuke_protections: { type: 'json_object', default: {} },
+            antinuke_whitelist: { type: 'json_array', default: [] },
             anti_phishing_enabled: { type: 'boolean', default: false },
             anti_links_enabled: { type: 'boolean', default: false },
             auto_mod_enabled: { type: 'boolean', default: false },
+            antispam_flood_messages: { type: 'number', min: 2, max: 100, default: 5 },
+            antispam_flood_seconds: { type: 'number', min: 1, max: 300, default: 10 },
             antilinks_allowed_domains: { type: 'json_array', default: [] },
             antilinks_blocked_domains: { type: 'json_array', default: [] },
             safe_browsing_enabled: { type: 'boolean', default: false },
+            phishing_action: { type: 'string', enum: ['delete', 'warn', 'timeout', 'kick', 'ban'], default: 'delete' },
+            phishing_log_all: { type: 'boolean', default: true },
+            phishing_dm_user: { type: 'boolean', default: true },
+            phishing_sensitivity: { type: 'string', enum: ['low', 'medium', 'high'], default: 'medium' },
+            phishing_block_shorteners: { type: 'boolean', default: false },
+            phishing_block_ip_links: { type: 'boolean', default: false },
+            phishing_blacklist_domains: { type: 'json_array', default: [] },
+            phishing_whitelist_domains: { type: 'json_array', default: [] },
+            phishing_ignored_channels: { type: 'json_array', default: [] },
             emoji_spam_enabled: { type: 'boolean', default: false },
             emoji_spam_max: { type: 'number', min: 3, max: 100, default: 10 },
             sticker_spam_max: { type: 'number', min: 1, max: 10, default: 5 },
@@ -35,26 +55,56 @@ class ConfigService extends EventEmitter {
             
             // Verification settings
             verification_enabled: { type: 'boolean', default: false },
-            verification_method: { type: 'string', enum: ['button', 'captcha', 'web', 'reaction', 'sequence', 'auto'], default: 'button' },
-            verification_profile: { type: 'string', enum: ['standard', 'high', 'ultra'], default: 'standard' },
+            verification_method: { type: 'string', enum: ['button', 'code', 'staff', 'rules', 'web'], default: 'button' },
             unverified_role_id: { type: 'snowflake', default: null },
             verified_role_id: { type: 'snowflake', default: null },
             verification_channel_id: { type: 'snowflake', default: null },
             verification_timeout_minutes: { type: 'number', min: 0, max: 10080, default: 0 },
-            verification_min_account_age_days: { type: 'number', min: 0, max: 365, default: 0 },
+            verification_min_account_age_days: { type: 'number', min: 0, max: 3650, default: 0 },
+            verification_staff_role_id: { type: 'snowflake', default: null },
+            verification_staff_channel_id: { type: 'snowflake', default: null },
+            verification_max_attempts: { type: 'number', min: 1, max: 10, default: 3 },
+            verification_cooldown: { type: 'number', min: 0, max: 3600, default: 30 },
+            verification_timeout_action: { type: 'string', enum: ['none', 'kick', 'timeout'], default: 'none' },
+            verification_deny_action: { type: 'string', enum: ['none', 'kick', 'timeout'], default: 'none' },
+            verification_bot_action: { type: 'string', enum: ['ignore', 'require'], default: 'ignore' },
+            verification_bypass_roles: { type: 'json_array', default: [] },
+            verification_bypass_users: { type: 'json_array', default: [] },
+            verification_dm_instructions: { type: 'boolean', default: true },
+            verification_dm_result: { type: 'boolean', default: true },
+            verification_delete_response_after_success: { type: 'boolean', default: false },
+            verification_embed_title: { type: 'string', maxLength: 256, default: 'Verify to enter' },
+            verification_embed_description: { type: 'string', maxLength: 4000, default: 'Confirm that you are ready to follow the server rules.' },
+            verification_button_label: { type: 'string', maxLength: 80, default: 'Verify' },
+            verification_rules_text: { type: 'string', maxLength: 1500, default: 'I have read and agree to follow the server rules.' },
+            verified_welcome_channel_id: { type: 'snowflake', default: null },
+            verified_welcome_message: { type: 'string', maxLength: 2000, default: "You're verified. Welcome in." },
             
             // Welcome settings
             welcome_enabled: { type: 'boolean', default: false },
             welcome_channel: { type: 'snowflake', default: null },
             welcome_message: { type: 'string', maxLength: 2000, default: 'Welcome {user} to {server}!' },
+            welcome_embed_enabled: { type: 'boolean', default: false },
+            welcome_ping_user: { type: 'boolean', default: false },
+            welcome_delete_after: { type: 'number', min: 0, max: 86400, default: 0 },
             goodbye_enabled: { type: 'boolean', default: false },
             goodbye_channel: { type: 'snowflake', default: null },
             goodbye_message: { type: 'string', maxLength: 2000, default: 'Goodbye {user}!' },
             
             // Moderation settings
+            log_channel_id: { type: 'snowflake', default: null },
             mod_log_channel: { type: 'snowflake', default: null },
+            alert_channel: { type: 'snowflake', default: null },
+            mod_role_id: { type: 'snowflake', default: null },
+            admin_role_id: { type: 'snowflake', default: null },
+            notification_settings: { type: 'json_object', default: {} },
             mute_role_id: { type: 'snowflake', default: null },
             protected_roles: { type: 'json_array', default: [] },
+            dm_on_warn: { type: 'boolean', default: true },
+            dm_on_kick: { type: 'boolean', default: true },
+            dm_on_ban: { type: 'boolean', default: true },
+            max_warnings: { type: 'number', min: 1, max: 20, default: 3 },
+            warning_action: { type: 'string', enum: ['timeout', 'kick', 'ban', 'none'], default: 'timeout' },
             
             // Escalation settings
             escalation_warn_to_timeout: { type: 'number', min: 1, max: 20, default: 3 },
@@ -65,7 +115,25 @@ class ConfigService extends EventEmitter {
             // Tickets
             tickets_enabled: { type: 'boolean', default: false },
             ticket_category_id: { type: 'snowflake', default: null },
+            ticket_channel_id: { type: 'snowflake', default: null },
             ticket_staff_role: { type: 'snowflake', default: null },
+            ticket_manage_role: { type: 'snowflake', default: null },
+            ticket_log_channel: { type: 'snowflake', default: null },
+            ticket_welcome_message: { type: 'string', maxLength: 2000, default: 'Thank you for creating a ticket!' },
+            ticket_categories: { type: 'json_array', default: [] },
+            ticket_max_open: { type: 'number', min: 1, max: 10, default: 1 },
+            ticket_autoclose_hours: { type: 'number', min: 1, max: 720, default: 72 },
+
+            // Role automation
+            autorole_enabled: { type: 'boolean', default: false },
+            autorole_delay_seconds: { type: 'number', min: 0, max: 300, default: 0 },
+            autorole_bypass_bots: { type: 'boolean', default: true },
+            reactionroles_enabled: { type: 'boolean', default: false },
+            reaction_roles_enabled: { type: 'boolean', default: false },
+
+            // Optional per-guild activity statistics. Required moderation and
+            // security records are governed by their own retention policies.
+            optional_stats_disabled: { type: 'boolean', default: false },
             
             // AI features
             ai_enabled: { type: 'boolean', default: false }
@@ -75,9 +143,50 @@ class ConfigService extends EventEmitter {
     /**
      * Validate a single value against schema
      */
+    isWritableConfigKey(key) {
+        const normalizedKey = String(key || '');
+        const database = this.bot?.database;
+        if (typeof database?.isValidConfigColumn === 'function') {
+            return database.isValidConfigColumn(normalizedKey);
+        }
+
+        const allowlist = database?.constructor?.VALID_CONFIG_COLUMNS;
+        if (allowlist instanceof Set) return allowlist.has(normalizedKey);
+
+        // Schema-only validation is useful before the database is initialized,
+        // but update() still fails closed unless a database is available.
+        return Object.prototype.hasOwnProperty.call(this.schema, normalizedKey);
+    }
+
+    validateUnschematizedValue(key, value) {
+        if (value === undefined) return { valid: false, error: `${key} cannot be undefined` };
+        if (value === null || typeof value === 'boolean') return { valid: true, value };
+        if (typeof value === 'number') {
+            return Number.isFinite(value)
+                ? { valid: true, value }
+                : { valid: false, error: `${key} must be a finite number` };
+        }
+        if (typeof value === 'string') {
+            return value.length <= 65535
+                ? { valid: true, value }
+                : { valid: false, error: `${key} exceeds the maximum stored length` };
+        }
+        if (Array.isArray(value) || (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype)) {
+            const serialized = JSON.stringify(value);
+            return serialized.length <= 65535
+                ? { valid: true, value: serialized }
+                : { valid: false, error: `${key} exceeds the maximum stored length` };
+        }
+        return { valid: false, error: `${key} has an unsupported value type` };
+    }
+
     validateValue(key, value) {
+        if (!this.isWritableConfigKey(key)) {
+            return { valid: false, error: `${key} is not a supported configuration setting` };
+        }
+
         const rule = this.schema[key];
-        if (!rule) return { valid: true, value }; // Unknown keys pass through
+        if (!rule) return this.validateUnschematizedValue(key, value);
         
         // Handle null/undefined
         if (value === null || value === undefined) {
@@ -120,6 +229,20 @@ class ConfigService extends EventEmitter {
                 }
                 return { valid: false, error: `${key} must be a JSON array` };
 
+            case 'json_object':
+                if (value && typeof value === 'object' && !Array.isArray(value)) {
+                    return { valid: true, value: JSON.stringify(value) };
+                }
+                if (typeof value === 'string') {
+                    try {
+                        const parsed = JSON.parse(value);
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                            return { valid: true, value: JSON.stringify(parsed) };
+                        }
+                    } catch {}
+                }
+                return { valid: false, error: `${key} must be a JSON object` };
+
             default:
                 return { valid: true, value };
         }
@@ -152,6 +275,31 @@ class ConfigService extends EventEmitter {
         return crypto.createHash('sha256').update(str).digest('hex').slice(0, 8);
     }
 
+    normalizeComparableValue(key, value) {
+        if (value === null || value === undefined) return value;
+        const rule = this.schema[key];
+        if (!rule) return value;
+
+        if (rule.type === 'boolean') {
+            return value === true || value === 1 || value === '1' || value === 'true';
+        }
+        if (rule.type === 'number') return Number(value);
+        if (rule.type === 'snowflake' || rule.type === 'string') return String(value);
+        if (rule.type === 'json_array' || rule.type === 'json_object') {
+            try {
+                return typeof value === 'string' ? JSON.parse(value) : value;
+            } catch {
+                return value;
+            }
+        }
+        return value;
+    }
+
+    valuesEqual(key, left, right) {
+        return JSON.stringify(this.normalizeComparableValue(key, left)) ===
+            JSON.stringify(this.normalizeComparableValue(key, right));
+    }
+
     /**
      * Get guild config with caching
      */
@@ -182,6 +330,11 @@ class ConfigService extends EventEmitter {
      * Update guild config with validation and live sync
      */
     async update(guildId, updates, userId = 'System') {
+        const database = this.bot?.database;
+        if (!database || typeof database.updateGuildConfig !== 'function' || typeof database.getGuildConfig !== 'function') {
+            return { success: false, errors: ['Configuration database is unavailable'] };
+        }
+
         // Validate updates
         const validation = this.validateConfig(updates);
         if (!validation.valid) {
@@ -212,16 +365,46 @@ class ConfigService extends EventEmitter {
 
         try {
             // Atomic update in database
-            await this.bot.database?.updateGuildConfig(guildId, allowedUpdates);
-            
-            // Refresh cache
-            const newConfig = await this.get(guildId, true);
+            const writeResult = await database.updateGuildConfig(guildId, allowedUpdates);
+            if (writeResult?.rejectedKeys?.length) {
+                return {
+                    success: false,
+                    errors: [`Unsupported settings: ${writeResult.rejectedKeys.join(', ')}`],
+                    rejected: writeResult.rejectedKeys
+                };
+            }
+            if (!writeResult || Number(writeResult.changes) < 1) {
+                return { success: false, errors: ['Configuration was not persisted'] };
+            }
+
+            const newConfig = writeResult.config || await database.getGuildConfig(guildId);
+            if (!newConfig || typeof newConfig !== 'object') {
+                return { success: false, errors: ['Configuration could not be verified after saving'] };
+            }
+
+            const mismatchedKeys = Object.entries(allowedUpdates)
+                .filter(([key, expected]) => !this.valuesEqual(key, newConfig[key], expected))
+                .map(([key]) => key);
+            if (mismatchedKeys.length > 0) {
+                this.invalidate(guildId);
+                return {
+                    success: false,
+                    errors: [`Configuration verification failed for: ${mismatchedKeys.join(', ')}`]
+                };
+            }
+
             const newVersion = this.generateVersion(newConfig);
+            this.cache.set(guildId, { config: newConfig, version: newVersion, lastUpdated: Date.now() });
+            this.lastKnownGood.set(guildId, newConfig);
+            const mutationId = crypto.randomUUID();
+            const persistedChanges = {};
 
             // Emit change events for each modified key
-            for (const [key, newValue] of Object.entries(allowedUpdates)) {
+            for (const key of Object.keys(allowedUpdates)) {
                 const oldValue = current[key];
-                if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
+                const newValue = newConfig[key];
+                if (!this.valuesEqual(key, oldValue, newValue)) {
+                    persistedChanges[key] = newValue;
                     // Save to history
                     await this.saveHistory(guildId, userId, key, oldValue, newValue);
                     
@@ -233,20 +416,38 @@ class ConfigService extends EventEmitter {
                         oldValue,
                         newValue,
                         oldVersion,
-                        newVersion
+                        newVersion,
+                        mutationId,
+                        historyRecorded: true
                     });
                     
                     // Notify bot's setting change listeners
                     if (typeof this.bot.emitSettingChange === 'function') {
-                        this.bot.emitSettingChange(guildId, userId, key, newValue);
+                        await Promise.resolve(this.bot.emitSettingChange(
+                            guildId,
+                            userId,
+                            key,
+                            newValue,
+                            oldValue,
+                            'config_service',
+                            { mutationId, historyRecorded: true }
+                        ));
                     }
                 }
             }
 
             // Broadcast to dashboard
-            this.broadcastUpdate(guildId, allowedUpdates, newVersion);
+            if (Object.keys(persistedChanges).length > 0) {
+                this.broadcastUpdate(guildId, persistedChanges, newVersion);
+            }
 
-            const result = { success: true, version: newVersion, config: newConfig };
+            const result = {
+                success: true,
+                version: newVersion,
+                config: newConfig,
+                changedKeys: Object.keys(persistedChanges),
+                mutationId
+            };
             if (tierResult.blocked.length > 0) {
                 result.blocked = tierResult.blocked;
                 result.requiredTier = tierResult.requiredTier;
@@ -278,6 +479,9 @@ class ConfigService extends EventEmitter {
      */
     async saveHistory(guildId, userId, key, oldValue, newValue) {
         try {
+            if (/(token|secret|password|credential|api[_-]?key|authorization|cookie|notification_settings|webhook.*(?:url|token|secret))/i.test(String(key))) {
+                return;
+            }
             await this.bot.database?.run(
                 `INSERT INTO settings_history (guild_id, user_id, setting_key, old_value, new_value, timestamp)
                  VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
@@ -338,8 +542,8 @@ class ConfigService extends EventEmitter {
      */
     async resolveEffective(guildId, forceRefresh = false) {
         const raw = await this.get(guildId, forceRefresh);
-        const tier = await resolveGuildTier(this.bot, guildId);
-        return applyTierMask(raw, tier);
+        const entitlement = await resolveGuildEntitlement(this.bot, guildId);
+        return applyEntitlementMask(raw, entitlement);
     }
 
     /**

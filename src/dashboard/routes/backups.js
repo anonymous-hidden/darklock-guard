@@ -4,6 +4,15 @@
  */
 
 const express = require('express');
+const { requireTier } = require('../../services/tier-enforcement');
+
+function isGuildAccessAuthorized(result) {
+    return result === true || (
+        result !== null &&
+        typeof result === 'object' &&
+        result.authorized === true
+    );
+}
 
 /**
  * Create backup routes
@@ -13,17 +22,31 @@ function createBackupRoutes(dashboard) {
     const router = express.Router();
     const bot = dashboard.bot;
     const authenticateToken = dashboard.authenticateToken.bind(dashboard);
+    const validateCSRF = dashboard.validateCSRF.bind(dashboard);
+    const requireProTier = requireTier('pro');
 
     /**
-     * Check guild access helper
+     * Require manage access before resolving the guild's paid entitlement. This
+     * avoids exposing another guild's plan state to unauthorized callers.
      */
-    async function checkAccess(req, res, guildId) {
-        const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-        if (!hasAccess) {
-            res.status(403).json({ error: 'No access to this guild' });
-            return false;
+    async function requireBackupAccess(req, res, next) {
+        try {
+            const accessResult = await dashboard.checkGuildAccess(
+                req.user.userId,
+                req.params.guildId
+            );
+            if (!isGuildAccessAuthorized(accessResult)) {
+                return res.status(403).json({ error: 'No access to this guild' });
+            }
+
+            // The canonical tier guard supports modular routers through this
+            // scoped dashboard reference when app.locals.bot is unavailable.
+            req.dashboard = dashboard;
+            return next();
+        } catch (error) {
+            bot.logger?.error?.('[Backups] Guild access check failed:', error);
+            return res.status(500).json({ error: 'Failed to verify guild access' });
         }
-        return true;
     }
 
     /**
@@ -67,12 +90,15 @@ function createBackupRoutes(dashboard) {
     /**
      * List all backups for a guild
      */
-    router.get('/guilds/:guildId/backups', authenticateToken, async (req, res) => {
+    router.get(
+        '/guilds/:guildId/backups',
+        authenticateToken,
+        requireBackupAccess,
+        requireProTier,
+        async (req, res) => {
         try {
             const { guildId } = req.params;
-            
-            if (!await checkAccess(req, res, guildId)) return;
-            
+
             if (!bot.serverBackup) {
                 return res.status(503).json({ error: 'Backup system not available' });
             }
@@ -112,12 +138,15 @@ function createBackupRoutes(dashboard) {
     /**
      * Get detailed backup information
      */
-    router.get('/guilds/:guildId/backups/:backupId', authenticateToken, async (req, res) => {
+    router.get(
+        '/guilds/:guildId/backups/:backupId',
+        authenticateToken,
+        requireBackupAccess,
+        requireProTier,
+        async (req, res) => {
         try {
             const { guildId, backupId } = req.params;
-            
-            if (!await checkAccess(req, res, guildId)) return;
-            
+
             if (!bot.serverBackup) {
                 return res.status(503).json({ error: 'Backup system not available' });
             }
@@ -131,7 +160,7 @@ function createBackupRoutes(dashboard) {
             }
 
             // Get full backup data with verification
-            const backupResult = await bot.serverBackup.getBackupDataWithVerification(backupId);
+            const backupResult = await bot.serverBackup.getBackupDataWithVerification(backupId, true, guildId);
             
             let details = {
                 id: backupMeta.id,
@@ -180,13 +209,17 @@ function createBackupRoutes(dashboard) {
     /**
      * Create a new backup
      */
-    router.post('/guilds/:guildId/backups', authenticateToken, async (req, res) => {
+    router.post(
+        '/guilds/:guildId/backups',
+        authenticateToken,
+        validateCSRF,
+        requireBackupAccess,
+        requireProTier,
+        async (req, res) => {
         try {
             const { guildId } = req.params;
             const { description, includeRoles, includeChannels, includeSettings, includeBans } = req.body;
-            
-            if (!await checkAccess(req, res, guildId)) return;
-            
+
             if (!bot.serverBackup) {
                 return res.status(503).json({ error: 'Backup system not available' });
             }
@@ -236,12 +269,16 @@ function createBackupRoutes(dashboard) {
     /**
      * Delete a backup
      */
-    router.delete('/guilds/:guildId/backups/:backupId', authenticateToken, async (req, res) => {
+    router.delete(
+        '/guilds/:guildId/backups/:backupId',
+        authenticateToken,
+        validateCSRF,
+        requireBackupAccess,
+        requireProTier,
+        async (req, res) => {
         try {
             const { guildId, backupId } = req.params;
-            
-            if (!await checkAccess(req, res, guildId)) return;
-            
+
             if (!bot.serverBackup) {
                 return res.status(503).json({ error: 'Backup system not available' });
             }
@@ -270,12 +307,15 @@ function createBackupRoutes(dashboard) {
     /**
      * Verify backup integrity
      */
-    router.get('/guilds/:guildId/backups/:backupId/verify', authenticateToken, async (req, res) => {
+    router.get(
+        '/guilds/:guildId/backups/:backupId/verify',
+        authenticateToken,
+        requireBackupAccess,
+        requireProTier,
+        async (req, res) => {
         try {
             const { guildId, backupId } = req.params;
-            
-            if (!await checkAccess(req, res, guildId)) return;
-            
+
             if (!bot.serverBackup) {
                 return res.status(503).json({ error: 'Backup system not available' });
             }
@@ -288,7 +328,7 @@ function createBackupRoutes(dashboard) {
                 return res.status(404).json({ error: 'Backup not found' });
             }
 
-            const result = await bot.serverBackup.getBackupDataWithVerification(backupId);
+            const result = await bot.serverBackup.getBackupDataWithVerification(backupId, true, guildId);
             
             if (!result) {
                 return res.status(404).json({ error: 'Backup data not found' });

@@ -1,4 +1,5 @@
 const { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+const { getDiscordLocaleChoices } = require('../../i18n/locale-registry');
 
 /**
  * Language Command
@@ -16,13 +17,7 @@ module.exports = {
                 .setName('language')
                 .setDescription('Language to use')
                 .setRequired(true)
-                .addChoices(
-                    { name: '🇬🇧 English', value: 'en' },
-                    { name: '🇪🇸 Español', value: 'es' },
-                    { name: '🇩🇪 Deutsch', value: 'de' },
-                    { name: '🇫🇷 Français', value: 'fr' },
-                    { name: '🇧🇷 Português', value: 'pt' }
-                )))
+                .addChoices(...getDiscordLocaleChoices())))
         .addSubcommand(sub => sub
             .setName('current')
             .setDescription('View current server language'))
@@ -38,7 +33,8 @@ module.exports = {
         const langSystem = bot?.languageSystem || interaction.client.languageSystem;
 
         if (!langSystem) {
-            return interaction.reply({ content: '❌ Language system is not initialized.', ephemeral: true });
+            const message = interaction.t?.('errors.systemNotInitialized') || 'The language system is not initialized.';
+            return interaction.reply({ content: message, ephemeral: true });
         }
 
         switch (sub) {
@@ -59,17 +55,31 @@ module.exports = {
         const result = await langSystem.setLanguage(guildId, language, interaction.user.id);
 
         if (!result.success) {
-            return interaction.reply({ content: `❌ ${result.error}`, ephemeral: true });
+            const t = await langSystem.createTranslator(guildId);
+            const message = result.error === 'Database error'
+                ? t('errors.operationFailed')
+                : t('language.invalid', {
+                    language,
+                    available: langSystem.supportedLanguages.join(', ')
+                });
+            return interaction.reply({
+                content: `❌ ${message}`,
+                ephemeral: true
+            });
         }
 
-        // Get language info using new method
+        const t = await langSystem.createTranslator(guildId);
         const info = langSystem.getLanguageInfo(language);
 
         const embed = new EmbedBuilder()
-            .setTitle('🌐 Language Updated')
+            .setTitle(`🌐 ${t('language.updated')}`)
             .setColor(0x00FF00)
-            .setDescription(`Server language set to ${info.flag} **${info.native}**\n\nAll bot messages will now be in ${info.name}.`)
-            .setFooter({ text: 'Changes take effect immediately' })
+            .setDescription(t('language.set', {
+                flag: info.flag,
+                native: info.native,
+                language: info.native
+            }))
+            .setFooter({ text: t('language.updatedFooter') })
             .setTimestamp();
 
         return interaction.reply({ embeds: [embed] });
@@ -79,11 +89,17 @@ module.exports = {
         const guildId = interaction.guildId;
         const language = await langSystem.getLanguage(guildId);
         const info = langSystem.getLanguageInfo(language);
+        const t = await langSystem.createTranslator(guildId);
 
         const embed = new EmbedBuilder()
-            .setTitle('🌐 Current Language')
+            .setTitle(`🌐 ${t('language.title')}`)
             .setColor(0x5865F2)
-            .setDescription(`This server is using ${info.flag} **${info.native}** (\`${language}\`)`)
+            .setDescription(t('language.current', {
+                flag: info.flag,
+                native: info.native,
+                language: info.native,
+                code: language
+            }))
             .setTimestamp();
 
         return interaction.reply({ embeds: [embed] });
@@ -93,15 +109,16 @@ module.exports = {
         const languages = langSystem.getSupportedLanguages();
         const guildId = interaction.guildId;
         const currentLang = await langSystem.getLanguage(guildId);
+        const t = await langSystem.createTranslator(guildId);
 
         const embed = new EmbedBuilder()
-            .setTitle('🌐 Supported Languages')
+            .setTitle(`🌐 ${t('language.list')}`)
             .setColor(0x5865F2)
             .setDescription(languages.map(l => {
-                const current = l.code === currentLang ? ' ✅' : '';
+                const current = l.code === currentLang ? ` ${t('language.currentMarker')}` : '';
                 return `${l.flag} **${l.native}** (${l.name}) - \`${l.code}\`${current}`;
             }).join('\n'))
-            .setFooter({ text: 'Use /language set to change the server language' })
+            .setFooter({ text: t('language.listFooter') })
             .setTimestamp();
 
         return interaction.reply({ embeds: [embed] });

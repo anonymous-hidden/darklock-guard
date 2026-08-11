@@ -1,4 +1,4 @@
-?<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 
@@ -246,6 +246,11 @@
             background: #1a1a1a;
             color: #fff;
         }
+
+        .assignment-selector { --darklock-selector-surface: #000; --darklock-selector-border: rgba(255,255,255,.2); --darklock-selector-text: #fff; --darklock-selector-focus: #00d4ff; --darklock-selector-hover: rgba(255,255,255,.08); --darklock-selector-active: #087f9a; }
+        .assignment-selector .darklock-selector { width: 100%; }
+        .assignment-selector .darklock-selector__input { min-height: 40px; }
+        .assignment-row .assign-button { align-self: flex-end; margin-top: 20px; }
         
         .dm-toggle {
             display: flex;
@@ -637,7 +642,14 @@
                 display: flex;
             }
         }
+
+        @media (max-width: 640px) {
+            .assignment-row { align-items: stretch; flex-direction: column; }
+            .assignment-row label { min-width: 0; width: 100%; }
+            .assignment-row .assign-button { width: 100%; margin-top: 0; }
+        }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body>
 
@@ -880,6 +892,7 @@
 
     <script src="/js/page-transitions.js"></script>
     <script src="/js/secure-auth.js"></script>
+    <script src="/js/server-selectors.js"></script>
 <script>
         // State
         let allTickets = [];
@@ -1393,12 +1406,12 @@
                                         </select>
                                     </label>
                                 </div>
-                                <div class="control-row">
-                                    <label>
+                                <div class="control-row assignment-row">
+                                    <label class="assignment-selector">
                                         <span style="color: var(--text-secondary); font-size: 13px;">Assign To</span>
-                                        <input type="text" id="assignInput" placeholder="Discord user ID" value="${escapeHtml(ticket.assignedTo || '')}">
+                                        <input type="text" id="assignInput" data-darklock-selector="member" data-placeholder="Search server members" data-min-query="2" data-limit="20" data-allow-clear="false" aria-label="Assign ticket to a server member">
                                     </label>
-                                    <button class="btn btn-primary" onclick="assignTicket('${ticketId}', document.getElementById('assignInput').value)" style="margin-top: 20px;">
+                                    <button class="btn btn-primary assign-button" onclick="assignTicket('${ticketId}', document.getElementById('assignInput').value)">
                                         <i class="fas fa-user-check"></i> Assign
                                     </button>
                                 </div>
@@ -1486,6 +1499,16 @@
                     </div>
                 </div>
             `;
+
+            const assignInput = document.getElementById('assignInput');
+            if (assignInput) {
+                assignInput.value = String(ticket.assignedTo || '');
+                assignInput.setAttribute('data-guild-id', localStorage.getItem('selectedGuildId') || '');
+                if (ticket.assignedTo) {
+                    assignInput.setAttribute('data-selected-label', String(ticket.assignedToName || 'Current assignee'));
+                }
+                window.DarklockSelectors?.enhance(assignInput);
+            }
 
             if (isAdmin) {
                 const collapseBtn = document.getElementById('chatCollapseBtn');
@@ -1744,8 +1767,9 @@
 
         // Assign ticket
         async function assignTicket(ticketId, assignTo) {
-            if (!assignTo || !assignTo.trim()) {
-                alert('Please enter a username or role to assign to');
+            const staffId = String(assignTo || '').trim();
+            if (!/^\d{17,20}$/.test(staffId)) {
+                alert('Choose a server member from the search results.');
                 return;
             }
 
@@ -1753,8 +1777,8 @@
                 await apiFetch(`/api/tickets/${ticketId}/assign`, {
                     method: 'POST',
                     body: JSON.stringify({
-                        staffId: assignTo.trim(),
-                        assignTo: assignTo.trim()
+                        staffId,
+                        assignTo: staffId
                     })
                 });
                 await loadTickets();

@@ -6,6 +6,7 @@
 const { Collection, PermissionFlagsBits, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, EmbedBuilder, MessageFlags } = require('discord.js');
 const path = require('path');
 const InteractionGuard = require('../../utils/InteractionGuard');
+const { generateAlphanumericCode } = require('../../security/verification-code');
 
 // Import the new help v2 handler
 const { handleHelpInteraction, PREFIX: HELP_PREFIX } = require('../interactions/helpV2Handler');
@@ -187,19 +188,15 @@ async function handleSlashCommand(interaction, bot) {
             return await interaction.reply({ content: '❌ This feature is disabled in this server.', ephemeral: true });
         }
 
-        // Plan-based gating
+        // Plan-based gating. Delegate to the bot's canonical authority so this
+        // compatibility dispatcher cannot bypass subcommand or Enterprise gates.
         if (interaction.guild) {
-            const requiredPlan = command.requiredPlan || bot.planRequirements?.[command.data?.name];
-            if (requiredPlan === 'pro') {
-                const hasPro = await bot.hasProFeatures(interaction.guild.id);
-                if (!hasPro) {
-                    return await interaction.reply('❌ This feature requires the **Pro plan**.');
-                }
-            } else if (requiredPlan === 'enterprise') {
-                const hasPro = await bot.hasProFeatures(interaction.guild.id);
-                if (!hasPro) {
-                    return await interaction.reply('❌ This feature requires the **Pro plan**.');
-                }
+            const access = await bot.checkCommandPlanAccess(interaction, command);
+            if (!access.allowed) {
+                return await interaction.reply({
+                    content: access.message,
+                    flags: MessageFlags.Ephemeral
+                });
             }
         }
 
@@ -420,7 +417,7 @@ async function handleButtonInteraction(interaction, bot) {
     // Universal rate limit check for all button interactions
     const customId = interaction.customId || '';
     let rateCategory = 'general';
-    if (customId.startsWith('verify_') || customId === 'verify_button') rateCategory = 'verify';
+    if (customId.startsWith('darklock_verify_') || customId.startsWith('verify_') || customId === 'verify_button') rateCategory = 'verify';
     else if (customId.startsWith('close_ticket_') || customId.startsWith('claim_ticket_') || customId.startsWith('help-ticket-')) rateCategory = 'ticket';
     else if (customId.startsWith('appeal_')) rateCategory = 'appeal';
     else if (customId.startsWith('spam_') || customId.startsWith('quarantine_') || customId.startsWith('risk_action_')) rateCategory = 'modAction';
@@ -465,40 +462,19 @@ async function handleButtonInteraction(interaction, bot) {
                 return true;
             }
             
-            // Verification skip/deny (staff buttons)
-            if (interaction.customId.startsWith('verify_allow_') || interaction.customId.startsWith('verify_deny_')) {
-                const targetId = interaction.customId.split('_')[2];
-                const approve = interaction.customId.startsWith('verify_allow_');
-                if (!interaction.member.permissions.has(PermissionFlagsBits.ManageGuild) &&
-                    !interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
-                    return interaction.reply({ content: 'Staff only.', ephemeral: true });
-                }
-                await interaction.deferReply({ ephemeral: true });
-                const member = await interaction.guild.members.fetch(targetId).catch(() => null);
-                if (!member) return interaction.editReply({ content: 'User not found.' });
-                const cfg = await bot.database.getGuildConfig(interaction.guild.id);
-                const unverifiedRole = cfg.unverified_role_id ? interaction.guild.roles.cache.get(cfg.unverified_role_id) : null;
-                const verifiedRole = cfg.verified_role_id ? interaction.guild.roles.cache.get(cfg.verified_role_id) : null;
-                if (approve) {
-                    if (unverifiedRole) await member.roles.remove(unverifiedRole).catch(() => {});
-                    if (verifiedRole) await member.roles.add(verifiedRole).catch(() => {});
-                    const welcomeChannel = cfg.verified_welcome_channel_id ? interaction.guild.channels.cache.get(cfg.verified_welcome_channel_id) : interaction.guild.systemChannel;
-                    if (welcomeChannel?.isTextBased()) {
-                        const msg = (cfg.verified_welcome_message || 'Welcome {user} to {server}!').replace('{user}', member).replace('{server}', interaction.guild.name);
-                        await welcomeChannel.send({ content: msg });
-                    }
-                    await interaction.message.edit({ components: [] });
-                    await interaction.editReply({ content: `Approved ${member.user.username}.` });
-                } else {
-                    await member.kick(`Verification denied by ${interaction.user.username}`);
-                    await interaction.message.edit({ components: [] });
-                    await interaction.editReply({ content: `Denied and kicked ${member.user.username}.` });
-                }
+            if ((interaction.customId.startsWith('darklock_verify_rules_') || interaction.customId.startsWith('verify_rules_')) && bot.verificationService) {
+                await bot.verificationService.handleRulesAction(interaction);
+                return true;
+            }
+
+            // Verification staff decisions
+            if ((interaction.customId.startsWith('darklock_verify_staff_') || interaction.customId.startsWith('verify_allow_') || interaction.customId.startsWith('verify_deny_')) && bot.verificationService) {
+                await bot.verificationService.handleStaffButton(interaction);
                 return true;
             }
             
             // Main verification button (verify_button)
-            if (interaction.customId === 'verify_button' || interaction.customId.startsWith('verify_method_')) {
+            if (interaction.customId === 'darklock_verify_start' || interaction.customId === 'darklock_verify_channel' || interaction.customId === 'verify_button' || interaction.customId.startsWith('verify_method_')) {
                 await handleVerifyButton(interaction, bot);
                 return true;
             }
@@ -1052,6 +1028,9 @@ async function handleHelpQuickSetupButton(interaction, bot) {
  * Handle main verification button (verify_button)
  */
 async function handleVerifyButton(interaction, bot) {
+    if (bot.verificationService) return bot.verificationService.handleVerifyButton(interaction);
+    return interaction.reply({ content: 'Verification is temporarily unavailable.', ephemeral: true });
+    /* Legacy implementation retained below for migration reference only. */
     try {
         const guildId = interaction.guild.id;
         const member = interaction.member;
@@ -1097,11 +1076,7 @@ async function handleVerifyButton(interaction, bot) {
             if (!pending) {
                 // Generate new code
                 const crypto = require('crypto');
-                const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-                let captchaCode = '';
-                for (let i = 0; i < 6; i++) {
-                    captchaCode += chars.charAt(Math.floor(Math.random() * chars.length));
-                }
+                const captchaCode = generateAlphanumericCode(6);
                 const codeHash = crypto.createHash('sha256').update(captchaCode.toLowerCase()).digest('hex');
                 const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
@@ -1230,6 +1205,11 @@ async function handleVerifyButton(interaction, bot) {
  * Handle dynamic verification buttons (verify_user_*)
  */
 async function handleDynamicVerifyButton(interaction, bot) {
+    return interaction.reply({
+        content: 'This legacy verification button has expired. Use the current verification panel.',
+        ephemeral: true
+    });
+    /* Legacy implementation retained below for migration reference only. */
     try {
         const parts = interaction.customId.split('_');
         if (parts.length < 4) {
@@ -1492,13 +1472,14 @@ async function handleModMailButton(interaction, bot) {
     }
 
     // Security Rule 4: Staff-only actions require permission check
-    if (interaction.guild && interaction.member) {
-        const isStaff = interaction.member.permissions.has(PermissionFlagsBits.ManageGuild) ||
-                        interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
-                        interaction.member.permissions.has(PermissionFlagsBits.ModerateMembers);
-        if (!isStaff) {
-            return interaction.reply({ content: '❌ Only staff can manage modmail tickets.', ephemeral: true });
-        }
+    if (!interaction.guild || !interaction.member) {
+        return interaction.reply({ content: 'ModMail staff actions must be used inside the owning server.', ephemeral: true });
+    }
+    const isStaff = interaction.member.permissions.has(PermissionFlagsBits.ManageGuild) ||
+                    interaction.member.permissions.has(PermissionFlagsBits.Administrator) ||
+                    interaction.member.permissions.has(PermissionFlagsBits.ModerateMembers);
+    if (!isStaff) {
+        return interaction.reply({ content: '❌ Only staff can manage modmail tickets.', ephemeral: true });
     }
 
     // Close ticket button
@@ -1506,7 +1487,7 @@ async function handleModMailButton(interaction, bot) {
         const ticketId = parseInt(customId.replace('modmail_close_', ''));
         if (isNaN(ticketId)) return interaction.reply({ content: '❌ Invalid ticket.', ephemeral: true });
         await interaction.reply('🔒 Closing ticket...');
-        await bot.modmail.closeTicket(ticketId, interaction.user.id);
+        await bot.modmail.closeTicket(ticketId, interaction.user.id, null, interaction.guild.id);
         return;
     }
 
@@ -1514,7 +1495,7 @@ async function handleModMailButton(interaction, bot) {
     if (customId.startsWith('modmail_claim_')) {
         const ticketId = parseInt(customId.replace('modmail_claim_', ''));
         if (isNaN(ticketId)) return interaction.reply({ content: '❌ Invalid ticket.', ephemeral: true });
-        const claimed = await bot.modmail.claimTicket(ticketId, interaction.user.id);
+        const claimed = await bot.modmail.claimTicket(ticketId, interaction.user.id, interaction.guild.id);
         
         if (claimed) {
             await interaction.reply(`✅ Ticket claimed by ${interaction.user.username}`);
@@ -1661,7 +1642,7 @@ async function handleModalSubmit(interaction, bot) {
         } else if (interaction.customId.startsWith('appeal_modal_')) {
             // Handle appeal modal submission
             await handleAppealModalSubmit(interaction, bot);
-        } else if (interaction.customId.startsWith('verify_modal_')) {
+        } else if (interaction.customId.startsWith('darklock_verify_code_') || interaction.customId.startsWith('verify_code_modal_') || interaction.customId.startsWith('verify_captcha_') || interaction.customId.startsWith('verify_modal_')) {
             // Handle verification code modal submission
             await handleVerifyModalSubmit(interaction, bot);
         }
@@ -1675,6 +1656,14 @@ async function handleModalSubmit(interaction, bot) {
  * Handle verification modal submission (captcha code)
  */
 async function handleVerifyModalSubmit(interaction, bot) {
+    if (bot.verificationService && interaction.customId.startsWith('darklock_verify_code_')) {
+        return bot.verificationService.handleCodeModalSubmit(interaction);
+    }
+    return interaction.reply({
+        content: 'This legacy verification form has expired. Use the current verification panel.',
+        ephemeral: true
+    });
+    /* Legacy implementation retained below for migration reference only. */
     try {
         const parts = interaction.customId.split('_');
         const guildId = parts[2];

@@ -5,16 +5,22 @@
  *
  * Credential sources (in order of precedence):
  *   1. RENDER_ADMIN_EMAIL / RENDER_ADMIN_PASSWORD (or ADMIN_USERNAME / ADMIN_PASSWORD)
- *      - ADMIN_PASSWORD may be plain text (hashed automatically) or a bcrypt hash
- *   2. A cryptographically random password generated at first run and printed
- *      ONCE to the console. Save it immediately and change it after login.
+ *      - ADMIN_PASSWORD may be plain text (hashed automatically) or a supported password hash
+ *   2. A cryptographically random password delivered through a private,
+ *      one-time local credential handoff file.
  *
  * No credentials are committed to source control.
  */
 
-const bcrypt = require('bcrypt');
 const crypto = require('crypto');
 const db = require('./utils/database');
+const { hashPassword } = require('./services/PasswordHasher');
+const {
+    getCredentialPath,
+    readAndDeleteOneTimeAdminCredential,
+    removePendingAdminCredential,
+    writeOneTimeAdminCredential,
+} = require('./services/OneTimeAdminCredentialStore');
 
 const DEFAULT_ADMIN = {
     email: 'owner@darklock.net',
@@ -30,13 +36,11 @@ function generateRandomPassword() {
 }
 
 /**
- * Generate a new bcrypt hash (for creating new credentials)
+ * Generate a new Argon2id hash (for creating new credentials)
  * Run: node -e "require('./default-admin').generateHash('YourNewPassword123!')"
  */
 async function generateHash(password) {
-    const hash = await bcrypt.hash(password, 12);
-    console.log('Password hash:', hash);
-    return hash;
+    return hashPassword(password);
 }
 
 /**
@@ -57,8 +61,6 @@ async function initializeDefaultAdmins() {
         }
 
         const now = new Date().toISOString();
-        const createdAdmins = [];
-
         // Check for environment-provided admin credentials
         const envEmail = process.env.RENDER_ADMIN_EMAIL || process.env.ADMIN_USERNAME;
         const envPassword = process.env.RENDER_ADMIN_PASSWORD || process.env.ADMIN_PASSWORD;
@@ -69,51 +71,56 @@ async function initializeDefaultAdmins() {
 
         if (envEmail && envPassword) {
             primaryEmail = envEmail;
-            // Check if it's already a hash (starts with $2b$ or $2a$)
-            if (envPassword.startsWith('$2')) {
+            if (envPassword.startsWith('$argon2') || envPassword.startsWith('$2')) {
                 primaryHash = envPassword;
                 console.log('[Default Admin] Using environment-provided admin hash');
             } else {
                 // Plain text password - hash it
-                primaryHash = await bcrypt.hash(envPassword, 12);
+                primaryHash = await hashPassword(envPassword);
                 console.log('[Default Admin] Hashing environment-provided password');
             }
         } else {
             // No env credentials: generate a one-time random password.
             generatedPassword = generateRandomPassword();
-            primaryHash = await bcrypt.hash(generatedPassword, 12);
+            primaryHash = await hashPassword(generatedPassword);
+            writeOneTimeAdminCredential({
+                purpose: 'initial-admin-bootstrap',
+                email: primaryEmail,
+                password: generatedPassword,
+            });
         }
 
         // Create primary admin
         const primaryId = crypto.randomUUID();
-        await db.run(`
-            INSERT INTO admins (id, email, username, password_hash, role, created_at, updated_at, active)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-        `, [
-            primaryId,
-            primaryEmail,
-            DEFAULT_ADMIN.username || null,
-            primaryHash,
-            DEFAULT_ADMIN.role,
-            now,
-            now
-        ]);
-        createdAdmins.push(primaryEmail);
-        console.log(`[Default Admin] ✅ Created primary admin: ${primaryEmail} (username: ${DEFAULT_ADMIN.username || 'none'})`);
+        try {
+            await db.run(`
+                INSERT INTO admins (id, email, username, password_hash, role, created_at, updated_at, active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            `, [
+                primaryId,
+                primaryEmail,
+                DEFAULT_ADMIN.username || null,
+                primaryHash,
+                DEFAULT_ADMIN.role,
+                now,
+                now
+            ]);
+        } catch (error) {
+            if (generatedPassword) removePendingAdminCredential();
+            throw error;
+        }
+        console.log('[Default Admin] Created the initial owner account');
 
         if (generatedPassword) {
-            console.log('[Default Admin] ============================================================');
-            console.log('[Default Admin] ⚠️  ONE-TIME GENERATED ADMIN PASSWORD (will not be shown again):');
-            console.log(`[Default Admin]     Email:    ${primaryEmail}`);
-            console.log(`[Default Admin]     Password: ${generatedPassword}`);
-            console.log('[Default Admin] Save it now and change it after first login.');
-            console.log('[Default Admin] ============================================================');
-        } else if (envPassword && !envPassword.startsWith('$2')) {
-            console.log('[Default Admin] ⚠️  Environment password was provided in plain text and has been hashed.');
-            console.log('[Default Admin] ⚠️  Consider using a pre-hashed password in environment variables.');
+            generatedPassword = null;
+            console.log(`[Default Admin] One-time credential pending at protected path: ${getCredentialPath()}`);
+            console.log('[Default Admin] Retrieve it locally with: node darklock/default-admin.js credential');
+        } else if (envPassword && !envPassword.startsWith('$2') && !envPassword.startsWith('$argon2')) {
+            console.log('[Default Admin] Environment password was provided in plain text and has been hashed.');
+            console.log('[Default Admin] Consider using a pre-hashed password in environment variables.');
         }
 
-        return { created: true, admins: createdAdmins };
+        return { created: true, adminCount: 1, credentialPending: !envPassword };
     } catch (err) {
         // If tables don't exist yet, that's OK - they'll be created later
         if (err.message.includes('no such table')) {
@@ -127,21 +134,31 @@ async function initializeDefaultAdmins() {
 
 /**
  * Reset an admin's password to a fresh random one (emergency recovery).
- * Prints the new password ONCE to the console.
+ * The credential is delivered through the protected one-time handoff.
  */
 async function resetToDefault(email) {
     const newPassword = generateRandomPassword();
-    const newHash = await bcrypt.hash(newPassword, 12);
+    const newHash = await hashPassword(newPassword);
+    writeOneTimeAdminCredential({
+        purpose: 'admin-password-recovery',
+        email,
+        password: newPassword,
+    });
 
-    await db.run(`
-        UPDATE admins 
-        SET password_hash = ?, updated_at = ?
-        WHERE email = ?
-    `, [newHash, new Date().toISOString(), email]);
+    try {
+        const result = await db.run(`
+            UPDATE admins
+            SET password_hash = ?, auth_epoch = auth_epoch + 1, updated_at = ?
+            WHERE email = ?
+        `, [newHash, new Date().toISOString(), email]);
+        if (result.changes !== 1) throw new Error('Admin account not found');
+    } catch (error) {
+        removePendingAdminCredential();
+        throw error;
+    }
 
-    console.log(`[Default Admin] ⚠️  Reset password for: ${email}`);
-    console.log(`[Default Admin] ⚠️  New one-time password: ${newPassword}`);
-    console.log('[Default Admin] ⚠️  CHANGE THIS PASSWORD IMMEDIATELY AFTER LOGIN!');
+    console.log(`[Default Admin] Password reset completed; one-time credential pending at: ${getCredentialPath()}`);
+    return { updated: true, credentialPending: true };
 }
 
 module.exports = {
@@ -166,17 +183,25 @@ if (require.main === module) {
                 console.log('Usage: node default-admin.js hash <password>');
                 process.exit(1);
             }
-            await generateHash(password);
+            console.log(await generateHash(password));
         } else if (command === 'reset') {
             const email = process.argv[3] || DEFAULT_ADMIN.email;
             await resetToDefault(email);
+        } else if (command === 'credential') {
+            if (!process.stdin.isTTY || !process.stdout.isTTY) {
+                throw new Error('Credential retrieval requires an interactive local terminal');
+            }
+            const credential = readAndDeleteOneTimeAdminCredential();
+            if (!credential) throw new Error('No pending admin credential');
+            process.stdout.write(`Account: ${credential.email}\nPassword: ${credential.password}\n`);
         } else {
             console.log('Darklock Default Admin Utility');
             console.log('==============================');
             console.log('Commands:');
             console.log('  create        - Create the first-run admin account');
-            console.log('  hash <pwd>    - Generate bcrypt hash for a password');
+            console.log('  hash <pwd>    - Generate an Argon2id hash for a password');
             console.log('  reset [email] - Reset an admin password to a fresh random one');
+            console.log('  credential    - Retrieve and delete a pending one-time credential');
         }
         
         process.exit(0);

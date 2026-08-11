@@ -37,6 +37,7 @@
     </style>
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <nav class="nav" id="mainNav">
         <div class="nav-inner">
             <a href="/platform" class="nav-brand">
@@ -54,9 +55,9 @@
         </div>
     </nav>
 
-    <div class="legal-container">
+    <main class="legal-container" id="main">
         <div class="legal-hero reveal">
-            <h1>Privacy Policy</h1>
+            <h1 data-i18n="publicContent.legal.privacyTitle">Privacy Policy</h1>
             <p class="updated">Last updated: May 11, 2026</p>
             <p>This Privacy Policy explains what data Darklock collects, how it is used, and the controls available to you.</p>
         </div>
@@ -132,9 +133,9 @@
             <h2>Contact</h2>
             <p>If you have any questions about this policy or your data, reach out to us at <a href="mailto:guardianbotsystem@gmail.com" style="color:var(--accent,#6366f1);">guardianbotsystem@gmail.com</a> or join our <a href="https://discord.gg/Vsq9PUTrgb" style="color:var(--accent,#6366f1);">Discord server</a>.</p>
         </div>
-    </div>
+    </main>
 
-    <footer class="legal-footer">&copy; 2026 Darklock. All rights reserved.</footer>
+    <footer class="legal-footer" data-i18n="publicContent.footer.copyright">&copy; 2026 Darklock. All rights reserved.</footer>
     <script>document.querySelectorAll('.legal-section').forEach(function(s){s.classList.add('reveal');});</script>
     <script src="/platform/static/js/site-fx.js"></script>
 </body>

@@ -5,6 +5,7 @@
 
 const { PermissionsBitField } = require('discord.js');
 const SafeRegex = require('../utils/SafeRegex');
+const { getRuntimeGuildConfig } = require('../services/runtime-guild-config');
 
 class AutoMod {
     constructor(bot) {
@@ -273,6 +274,11 @@ class AutoMod {
 
         // Always try to delete the message first
         try {
+            this.bot.discordLogger?.markMessageRemoval(message, {
+                event: 'automod_message_deleted',
+                title: 'AutoMod Message Removed',
+                module: 'AutoMod'
+            });
             await message.delete();
         } catch (e) {
             this.bot.logger?.warn(`[AutoMod] Failed to delete message:`, e.message);
@@ -402,7 +408,19 @@ class AutoMod {
      */
     async logToChannel(message, filterName, reason, action) {
         try {
-            const config = await this.bot.database?.getGuildConfig(message.guildId);
+            if (this.bot.discordLogger) {
+                return this.bot.discordLogger.logSecurity(message.guild, {
+                    event: 'automod_triggered',
+                    title: 'AutoMod Triggered',
+                    user: message.author,
+                    channel: message.channel,
+                    severity: 'Medium',
+                    action,
+                    reason,
+                    module: `AutoMod: ${filterName}`
+                });
+            }
+            const config = await getRuntimeGuildConfig(this.bot, message.guildId);
             const logChannelId = config?.log_channel_id;
             
             if (!logChannelId) return;

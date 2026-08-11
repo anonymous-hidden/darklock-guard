@@ -4,6 +4,7 @@
  */
 
 const { sendEmail } = require('./email');
+const { sanitizeForLog } = require('../security/LogSanitizer');
 
 class Logger {
     constructor(bot) {
@@ -385,51 +386,64 @@ class Logger {
                 userAgent = null
             } = data;
 
-            const before = beforeData ? JSON.stringify(beforeData) : null;
-            const after = afterData ? JSON.stringify(afterData) : null;
+            const safeBeforeData = sanitizeForLog(beforeData);
+            const safeAfterData = sanitizeForLog(afterData);
+            const safeIdentity = sanitizeForLog({ adminTag });
+            const safeIp = sanitizeForLog(ip);
+            const safeUserAgent = sanitizeForLog(userAgent);
+            const before = safeBeforeData ? JSON.stringify(safeBeforeData) : null;
+            const after = safeAfterData ? JSON.stringify(safeAfterData) : null;
 
             await this.db.run(`
                 INSERT INTO dashboard_audit (admin_id, admin_tag, guild_id, event_type, before_data, after_data, ip, user_agent)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            `, [adminId, adminTag, guildId, eventType, before, after, ip, userAgent]);
+            `, [adminId, safeIdentity.adminTag, guildId, eventType, before, after, safeIp, safeUserAgent]);
 
             // Also log to bot_logs for unified view
             const payload = JSON.stringify({
                 eventType,
-                beforeData,
-                afterData,
+                beforeData: safeBeforeData,
+                afterData: safeAfterData,
                 timestamp: new Date().toISOString()
             });
 
             await this.db.run(`
                 INSERT INTO bot_logs (type, user_id, user_tag, guild_id, endpoint, payload, success)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            `, ['dashboard', adminId, adminTag, guildId, eventType, payload, 1]);
+            `, ['dashboard', adminId, safeIdentity.adminTag, guildId, eventType, payload, 1]);
 
             this._broadcastLog({
                 type: 'dashboard',
                 adminId,
-                adminTag,
+                adminTag: safeIdentity.adminTag,
                 guildId,
                 eventType,
-                beforeData,
-                afterData,
+                beforeData: safeBeforeData,
+                afterData: safeAfterData,
                 timestamp: new Date().toISOString()
             });
 
             if (this.bot.consoleBuffer) {
-                const msg = `[DASHBOARD] ${adminTag} changed ${eventType} in ${guildId}`;
+                const msg = `[DASHBOARD] ${safeIdentity.adminTag} changed ${eventType} in ${guildId}`;
                 this._addToConsoleBuffer(guildId, msg);
             }
 
-            this._sendConfiguredAlerts({
-                sourceType: 'dashboard',
-                guildId,
-                eventType,
-                adminTag,
-                beforeData,
-                afterData
-            }).catch(() => {});
+            const guild = this.bot?.client?.guilds?.cache?.get(String(guildId));
+            if (guild && this.bot.discordLogger) {
+                this.bot.discordLogger.cancelQueuedDashboardChanges?.(guildId, adminId, 'Dashboard');
+                const changedKeys = safeAfterData && typeof safeAfterData === 'object'
+                    ? Object.keys(safeAfterData).filter(key => !safeBeforeData || String(safeBeforeData[key]) !== String(safeAfterData[key]))
+                    : [];
+                const setting = changedKeys.length === 1 ? changedKeys[0] : eventType;
+                await this.bot.discordLogger.logDashboard(guild, {
+                    event: eventType,
+                    admin: adminId ? { id: adminId, username: adminTag || undefined } : null,
+                    setting,
+                    before: changedKeys.length === 1 ? safeBeforeData?.[setting] : safeBeforeData,
+                    after: changedKeys.length === 1 ? safeAfterData?.[setting] : safeAfterData,
+                    source: 'Dashboard'
+                }).catch(() => {});
+            }
         } catch (err) {
             console.error('[Logger] Failed to log dashboard action:', err);
         }
@@ -487,15 +501,41 @@ class Logger {
                 this._addToConsoleBuffer(guildId, msg);
             }
 
-            this._sendConfiguredAlerts({
-                sourceType: 'security',
-                guildId,
-                eventType,
-                moderatorTag,
-                targetTag,
-                reason,
-                details
-            }).catch(() => {});
+            const guild = this.bot?.client?.guilds?.cache?.get(String(guildId));
+            if (guild && this.bot.discordLogger) {
+                const normalized = String(eventType || '').toLowerCase().replace(/[\s-]+/g, '_');
+                const target = targetId ? { id: targetId, username: targetTag || undefined } : null;
+                const moderator = moderatorId ? { id: moderatorId, username: moderatorTag || undefined } : null;
+                const isModeration = /^(?:user_)?(?:ban(?:ned)?|unban(?:ned)?|kick(?:ed)?|timeout|warn(?:ing|ed)?|strike|purge|quarantine|unquarantine|lock|unlock|lockdown|unlockdown|mod_note_(?:added|removed))$/.test(normalized);
+
+                if (isModeration) {
+                    const moderationAction = normalized.startsWith('mod_note_')
+                        ? normalized
+                        : normalized.replace(/^user_/, '').replace(/ed$/, '');
+                    await this.bot.discordLogger.logModeration(guild, {
+                        action: moderationAction,
+                        target,
+                        moderator,
+                        reason,
+                        duration: details?.duration || details?.formattedDuration,
+                        caseId: details?.caseId || details?.case_id,
+                        channel: channelId,
+                        details
+                    }).catch(() => {});
+                } else {
+                    await this.bot.discordLogger.logSecurity(guild, {
+                        event: normalized,
+                        title: String(eventType || 'Security Alert').replace(/[_-]+/g, ' '),
+                        user: target,
+                        severity: details?.severity || 'Medium',
+                        action: details?.action || details?.actionTaken || 'Logged for staff review',
+                        reason,
+                        channel: channelId,
+                        module: details?.module || 'DarkLock Security',
+                        details
+                    }).catch(() => {});
+                }
+            }
         } catch (err) {
             console.error('[Logger] Failed to log security event:', err);
         }
@@ -685,21 +725,16 @@ class Logger {
      * Broadcast log to dashboard via WebSocket
      */
     _broadcastLog(logData) {
-        if (this.dashboard && this.dashboard.wss) {
-            try {
-                const message = JSON.stringify({
-                    type: 'log',
-                    data: logData
-                });
+        const guildId = logData?.guildId ? String(logData.guildId) : null;
+        if (!guildId || !this.dashboard || typeof this.dashboard.broadcastToGuild !== 'function') return;
 
-                this.dashboard.wss.clients.forEach(client => {
-                    if (client.readyState === 1) { // WebSocket.OPEN
-                        client.send(message);
-                    }
-                });
-            } catch (err) {
-                // Non-fatal, don't log to avoid recursion
-            }
+        try {
+            this.dashboard.broadcastToGuild(guildId, {
+                type: 'log',
+                data: sanitizeForLog(logData)
+            });
+        } catch (err) {
+            // Non-fatal, don't log to avoid recursion.
         }
     }
 
@@ -708,17 +743,17 @@ class Logger {
      */
     _addToConsoleBuffer(guildId, message) {
         if (!this.bot.consoleBuffer) return;
-        
+
         const timestamp = new Date().toISOString();
         const formattedMsg = `[${timestamp}] ${message}`;
-        
+
         if (!this.bot.consoleBuffer.has(guildId)) {
             this.bot.consoleBuffer.set(guildId, []);
         }
-        
+
         const buffer = this.bot.consoleBuffer.get(guildId);
         buffer.push(formattedMsg);
-        
+
         // Keep last 5000 messages per guild
         if (buffer.length > 5000) {
             buffer.shift();

@@ -81,6 +81,9 @@ class DarklockDatabase {
                 banner TEXT,
                 two_factor_enabled INTEGER DEFAULT 0,
                 two_factor_secret TEXT,
+                two_factor_secret_enc TEXT,
+                two_factor_pending_secret_enc TEXT,
+                two_factor_pending_expires_at TEXT,
                 two_factor_backup_codes TEXT,
                 two_factor_enabled_at TEXT,
                 created_at TEXT NOT NULL,
@@ -136,6 +139,34 @@ class DarklockDatabase {
         `);
 
         await this.run(`
+            CREATE TABLE IF NOT EXISTS passkey_ceremonies (
+                id TEXT PRIMARY KEY,
+                ceremony_type TEXT NOT NULL CHECK (ceremony_type IN ('registration', 'authentication')),
+                browser_token_hash TEXT NOT NULL,
+                user_id TEXT,
+                session_jti TEXT,
+                challenge TEXT NOT NULL,
+                rp_id TEXT NOT NULL,
+                expected_origin TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                consumed_at TEXT,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        `);
+
+        await this.run(`
+            CREATE TABLE IF NOT EXISTS tenant_encryption_keys (
+                tenant_id TEXT NOT NULL,
+                key_version INTEGER NOT NULL CHECK (key_version >= 1),
+                wrapped_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1)),
+                PRIMARY KEY (tenant_id, key_version)
+            )
+        `);
+
+        await this.run(`
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id TEXT PRIMARY KEY,
                 notifications_enabled INTEGER DEFAULT 1,
@@ -176,6 +207,7 @@ class DarklockDatabase {
                 content TEXT NOT NULL,
                 published_at TEXT NOT NULL,
                 created_by TEXT,
+                created_by_admin_id TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (created_by) REFERENCES users(id)
             )
@@ -191,6 +223,9 @@ class DarklockDatabase {
         await this.run(`CREATE INDEX IF NOT EXISTS idx_updates_version ON updates(version)`);
         await this.run(`CREATE INDEX IF NOT EXISTS idx_passkeys_user_id ON passkey_credentials(user_id)`);
         await this.run(`CREATE INDEX IF NOT EXISTS idx_passkeys_credential_hash ON passkey_credentials(credential_id_hash)`);
+        await this.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_passkey_ceremonies_browser_token ON passkey_ceremonies(browser_token_hash)`);
+        await this.run(`CREATE INDEX IF NOT EXISTS idx_passkey_ceremonies_expires_at ON passkey_ceremonies(expires_at)`);
+        await this.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_keys_active ON tenant_encryption_keys(tenant_id) WHERE active = 1`);
 
         // Premium subscription tables
         await this.run(`
@@ -294,6 +329,27 @@ class DarklockDatabase {
         }
 
         try {
+            await this.run(`ALTER TABLE users ADD COLUMN two_factor_secret_enc TEXT`);
+            console.log('[Darklock DB] Migration: Added two_factor_secret_enc column');
+        } catch (err) {
+            // Column already exists
+        }
+
+        try {
+            await this.run(`ALTER TABLE users ADD COLUMN two_factor_pending_secret_enc TEXT`);
+            console.log('[Darklock DB] Migration: Added two_factor_pending_secret_enc column');
+        } catch (err) {
+            // Column already exists
+        }
+
+        try {
+            await this.run(`ALTER TABLE users ADD COLUMN two_factor_pending_expires_at TEXT`);
+            console.log('[Darklock DB] Migration: Added two_factor_pending_expires_at column');
+        } catch (err) {
+            // Column already exists
+        }
+
+        try {
             await this.run(`ALTER TABLE users ADD COLUMN timezone TEXT DEFAULT 'UTC'`);
             console.log('[Darklock DB] Migration: Added timezone column');
         } catch (err) {
@@ -333,7 +389,64 @@ class DarklockDatabase {
         } catch (err) {
             // Index already exists
         }
-        
+
+        try {
+            await this.run(`ALTER TABLE updates ADD COLUMN created_by_admin_id TEXT`);
+            console.log('[Darklock DB] Migration: Added admin update attribution column');
+        } catch (err) {
+            // Column already exists
+        }
+
+        await this.run(`
+            CREATE TRIGGER IF NOT EXISTS revoke_sessions_on_user_security_change
+            AFTER UPDATE OF password, email, username, role, active,
+                two_factor_enabled, two_factor_secret_enc, two_factor_backup_codes ON users
+            WHEN OLD.password IS NOT NEW.password
+              OR OLD.email IS NOT NEW.email
+              OR OLD.username IS NOT NEW.username
+              OR OLD.role IS NOT NEW.role
+              OR OLD.active IS NOT NEW.active
+              OR OLD.two_factor_enabled IS NOT NEW.two_factor_enabled
+              OR OLD.two_factor_secret_enc IS NOT NEW.two_factor_secret_enc
+              OR OLD.two_factor_backup_codes IS NOT NEW.two_factor_backup_codes
+            BEGIN
+                UPDATE sessions
+                SET revoked_at = datetime('now')
+                WHERE user_id = NEW.id AND revoked_at IS NULL;
+            END
+        `);
+
+        await this.run(`
+            CREATE TRIGGER IF NOT EXISTS revoke_sessions_on_passkey_added
+            AFTER INSERT ON passkey_credentials
+            BEGIN
+                UPDATE sessions
+                SET revoked_at = datetime('now')
+                WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+            END
+        `);
+
+        await this.run(`
+            CREATE TRIGGER IF NOT EXISTS revoke_sessions_on_passkey_revoked
+            AFTER UPDATE OF revoked_at ON passkey_credentials
+            WHEN OLD.revoked_at IS NOT NEW.revoked_at
+            BEGIN
+                UPDATE sessions
+                SET revoked_at = datetime('now')
+                WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+            END
+        `);
+
+        await this.run(`
+            CREATE TRIGGER IF NOT EXISTS revoke_sessions_on_passkey_deleted
+            AFTER DELETE ON passkey_credentials
+            BEGIN
+                UPDATE sessions
+                SET revoked_at = datetime('now')
+                WHERE user_id = OLD.user_id AND revoked_at IS NULL;
+            END
+        `);
+
         console.log('[Darklock DB] Migrations complete');
     }
 
@@ -477,7 +590,9 @@ class DarklockDatabase {
         const allowedFields = [
             'username', 'email', 'password', 'display_name', 'role', 
             'avatar', 'banner', 'two_factor_enabled', 'two_factor_secret',
-            'two_factor_backup_codes', 'two_factor_enabled_at',
+            'two_factor_secret_enc', 'two_factor_pending_secret_enc',
+            'two_factor_pending_expires_at', 'two_factor_backup_codes',
+            'two_factor_enabled_at',
             'last_login', 'last_login_ip', 'password_changed_at',
             'settings', 'preferences', 'notifications',
             'active', 'language', 'timezone',
@@ -718,6 +833,94 @@ class DarklockDatabase {
         `, [new Date().toISOString(), credentialIdHash]);
     }
 
+    async createPasskeyCeremony(data) {
+        const now = new Date().toISOString();
+
+        await this.run(`
+            DELETE FROM passkey_ceremonies
+            WHERE expires_at <= ?
+               OR (consumed_at IS NOT NULL AND consumed_at <= ?)
+        `, [now, new Date(Date.now() - 60 * 60 * 1000).toISOString()]);
+
+        await this.run(`
+            INSERT INTO passkey_ceremonies (
+                id,
+                ceremony_type,
+                browser_token_hash,
+                user_id,
+                session_jti,
+                challenge,
+                rp_id,
+                expected_origin,
+                created_at,
+                expires_at,
+                consumed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        `, [
+            data.id,
+            data.type,
+            data.browserTokenHash,
+            data.userId || null,
+            data.sessionJti || null,
+            data.challenge,
+            data.rpID,
+            JSON.stringify(data.expectedOrigin),
+            now,
+            data.expiresAt
+        ]);
+    }
+
+    async consumePasskeyCeremony({ id, type, browserTokenHash, userId = null, sessionJti = null }) {
+        const consumedAt = new Date().toISOString();
+        const result = await this.run(`
+            UPDATE passkey_ceremonies
+            SET consumed_at = ?
+            WHERE id = ?
+              AND ceremony_type = ?
+              AND browser_token_hash = ?
+              AND consumed_at IS NULL
+              AND expires_at > ?
+              AND (? IS NULL OR user_id = ?)
+              AND (? IS NULL OR session_jti = ?)
+        `, [
+            consumedAt,
+            id,
+            type,
+            browserTokenHash,
+            consumedAt,
+            userId,
+            userId,
+            sessionJti,
+            sessionJti
+        ]);
+
+        if (result.changes !== 1) {
+            return null;
+        }
+
+        const ceremony = await this.get(`
+            SELECT
+                id,
+                ceremony_type AS type,
+                user_id AS userId,
+                session_jti AS sessionJti,
+                challenge,
+                rp_id AS rpID,
+                expected_origin AS expectedOrigin,
+                created_at AS createdAt,
+                expires_at AS expiresAt,
+                consumed_at AS consumedAt
+            FROM passkey_ceremonies
+            WHERE id = ? AND consumed_at = ?
+            LIMIT 1
+        `, [id, consumedAt]);
+
+        if (ceremony) {
+            ceremony.expectedOrigin = JSON.parse(ceremony.expectedOrigin);
+        }
+        return ceremony || null;
+    }
+
     async cleanupExpiredSessions() {
         const result = await this.run(`
             DELETE FROM sessions 
@@ -808,14 +1011,15 @@ class DarklockDatabase {
      */
 
     async createUpdate(updateData) {
-        const { id, title, version, type, content, createdBy } = updateData;
+        const { id, title, version, type, content, createdBy = null, createdByAdmin = null } = updateData;
         const now = new Date().toISOString();
 
         await this.run(`
             INSERT INTO updates (
-                id, title, version, type, content, published_at, created_by, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `, [id, title, version, type, content, now, createdBy, now]);
+                id, title, version, type, content, published_at,
+                created_by, created_by_admin_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [id, title, version, type, content, now, createdBy, createdByAdmin, now]);
 
         return this.getUpdateById(id);
     }

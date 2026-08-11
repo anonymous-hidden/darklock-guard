@@ -51,6 +51,10 @@ input,textarea,select{font-family:inherit;font-size:.875rem}
 .main{flex:1;display:flex;flex-direction:column;overflow:hidden}
 .topbar{height:56px;background:var(--bg-sidebar);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 1.5rem;gap:.75rem;flex-shrink:0}
 .content{flex:1;overflow-y:auto;padding:1.75rem}
+.content>*{width:min(100%,1600px);margin-left:auto;margin-right:auto}
+.skip-link{position:fixed;top:10px;left:10px;z-index:3000;padding:.65rem .9rem;border-radius:var(--radius-sm);background:var(--accent);color:#fff;font-weight:700;transform:translateY(-160%);transition:transform .15s ease}
+.skip-link:focus{transform:translateY(0);text-decoration:none}
+.sr-only{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important}
 
 /* ── Sidebar internals ── */
 .sidebar-header{padding:1.25rem 1rem;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:.75rem;min-height:64px}
@@ -59,9 +63,9 @@ input,textarea,select{font-family:inherit;font-size:.875rem}
 .sidebar-header h1{font-size:.95rem;font-weight:700;color:var(--text);white-space:nowrap}
 .sidebar-header p{font-size:.65rem;color:var(--text-muted);text-transform:uppercase;letter-spacing:.6px;margin-top:1px}
 
-.nav-section{padding:.75rem 0}
+.nav-section{padding:.75rem 0;overflow-y:auto}
 .nav-section-title{font-size:.6rem;text-transform:uppercase;letter-spacing:1.2px;color:var(--text-muted);padding:0 1rem;margin-bottom:.4rem;font-weight:600}
-.nav-item{display:flex;align-items:center;gap:.65rem;padding:.55rem 1rem;cursor:pointer;transition:var(--transition);font-size:.825rem;color:var(--text-secondary);border-left:3px solid transparent;white-space:nowrap}
+.nav-item{display:flex;width:100%;align-items:center;gap:.65rem;padding:.55rem 1rem;cursor:pointer;transition:var(--transition);font-size:.825rem;color:var(--text-secondary);border-left:3px solid transparent;white-space:nowrap;text-align:left}
 .nav-item:hover{background:var(--bg-hover);color:var(--text)}
 .nav-item.active{background:var(--accent-dim);color:var(--accent);border-left-color:var(--accent);font-weight:600}
 .nav-item svg{width:18px;height:18px;flex-shrink:0}
@@ -156,6 +160,39 @@ tbody tr:last-child td{border-bottom:none}
 .modal-close:hover{background:var(--bg-hover);color:var(--text)}
 .modal-body{padding:1.5rem}
 .modal-footer{padding:1rem 1.5rem;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:.5rem}
+.modal-compact{max-width:430px}
+.modal-wide{max-width:760px}
+.modal-message{color:var(--text-secondary);line-height:1.6;white-space:pre-wrap}
+
+/* Operational workflow surfaces */
+.page-section-head{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;margin-bottom:1rem}
+.page-section-head h2{font-size:1.1rem;line-height:1.3}
+.page-section-head p{margin-top:.3rem;color:var(--text-secondary);font-size:.82rem}
+.workflow-toolbar{display:flex;align-items:end;gap:.75rem;flex-wrap:wrap;margin-bottom:1rem;padding:1rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-card)}
+.workflow-filter{display:grid;gap:.3rem;min-width:150px}
+.workflow-filter label{font-size:.65rem;font-weight:700;text-transform:uppercase;color:var(--text-muted)}
+.workflow-toolbar .btn-group{margin-left:auto}
+.workflow-list{display:grid;gap:.75rem}
+.workflow-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1rem;padding:1rem 1.1rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-card)}
+.workflow-card:hover{border-color:var(--border-hover)}
+.workflow-card>.btn-group{align-self:start;align-items:center;justify-content:flex-end}
+.workflow-title{font-size:.9rem;font-weight:700;overflow-wrap:anywhere}
+.workflow-badges{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-bottom:.55rem}
+.workflow-description{color:var(--text-secondary);font-size:.82rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.workflow-meta{display:flex;gap:.7rem;flex-wrap:wrap;margin-top:.65rem;color:var(--text-muted);font-size:.7rem}
+.workflow-links{display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.6rem}
+.workflow-link{display:inline-flex;align-items:center;gap:.3rem;padding:.25rem .5rem;border:1px solid var(--border);border-radius:var(--radius-sm);font-size:.72rem;color:var(--text-secondary)}
+.workflow-link:hover{border-color:var(--accent);color:var(--text);text-decoration:none}
+.detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;margin-bottom:1rem}
+.detail-block{padding:.75rem;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-input);min-width:0}
+.detail-block.wide{grid-column:1/-1}
+.detail-label{margin-bottom:.35rem;color:var(--text-muted);font-size:.65rem;font-weight:700;text-transform:uppercase}
+.detail-value{color:var(--text-secondary);font-size:.82rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.comment-list{display:grid;gap:.5rem;max-height:230px;overflow-y:auto}
+.comment-item{padding:.65rem .75rem;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-input)}
+.comment-meta{margin-bottom:.25rem;color:var(--text-muted);font-size:.68rem}
+.comment-body{font-size:.82rem;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.sidebar-scrim{position:fixed;inset:0;z-index:90;display:none;background:rgba(0,0,0,.58)}
 
 /* ── Search bar ── */
 .search-bar{display:flex;align-items:center;gap:.5rem;background:var(--bg-input);border:1px solid var(--border);border-radius:var(--radius-sm);padding:0 .75rem;transition:var(--transition)}
@@ -209,12 +246,20 @@ tbody tr:last-child td{border-bottom:none}
 @media(max-width:768px){
   .sidebar{position:fixed;left:0;top:0;bottom:0;z-index:100;transform:translateX(-100%)}
   .sidebar.mobile-open{transform:translateX(0)}
+  .sidebar-scrim.open{display:block}
   .stats-grid{grid-template-columns:repeat(2,1fr)}
   .form-row{grid-template-columns:1fr}
   .content{padding:1rem}
   .ana-charts-grid{grid-template-columns:1fr!important}
   .ana-controls{flex-direction:column;align-items:stretch!important}
   .ana-health-grid{grid-template-columns:1fr!important}
+  .page-section-head{align-items:stretch;flex-direction:column}
+  .workflow-toolbar{align-items:stretch}
+  .workflow-filter{flex:1;min-width:min(100%,140px)}
+  .workflow-toolbar .btn-group{width:100%;margin-left:0}
+  .workflow-card{grid-template-columns:minmax(0,1fr)}
+  .workflow-card>.btn-group{justify-content:flex-start}
+  .detail-grid{grid-template-columns:1fr}
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════
@@ -341,18 +386,6 @@ tbody tr:last-child td{border-bottom:none}
 body:hover .dl-cursor-glow{opacity:1}
 .dl-ripple-wave{position:absolute;border-radius:50%;background:radial-gradient(circle,rgba(99,102,241,.25) 0%,transparent 70%);transform:scale(0);animation:dl-ripple-expand .6s ease-out forwards;pointer-events:none;z-index:5}
 @keyframes dl-ripple-expand{to{transform:scale(4);opacity:0}}
-.dl-toast-container{position:fixed;top:24px;right:24px;z-index:100000;display:flex;flex-direction:column;gap:10px;pointer-events:none}
-.dl-toast{pointer-events:auto;display:flex;align-items:center;gap:12px;padding:14px 20px;background:rgba(14,16,21,.95);backdrop-filter:blur(20px);border:1px solid rgba(99,102,241,.2);border-radius:14px;color:#e8eaed;font-family:Inter,system-ui,sans-serif;font-size:.9rem;font-weight:500;box-shadow:0 8px 32px rgba(0,0,0,.3);animation:dl-toast-in .4s cubic-bezier(.16,1,.3,1) forwards;max-width:400px;cursor:pointer}
-.dl-toast:hover{transform:translateX(-4px)}
-.dl-toast.dl-toast-out{animation:dl-toast-out .3s ease-in forwards}
-.dl-toast-icon{width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:.9rem;flex-shrink:0}
-.dl-toast-success .dl-toast-icon{background:rgba(16,185,129,.15);color:#10b981}
-.dl-toast-error .dl-toast-icon{background:rgba(239,68,68,.15);color:#ef4444}
-.dl-toast-info .dl-toast-icon{background:rgba(99,102,241,.15);color:#6366f1}
-.dl-toast-progress{position:absolute;bottom:0;left:0;height:3px;border-radius:0 0 14px 14px;background:linear-gradient(90deg,#6366f1,#7c3aed);animation:dl-toast-shrink var(--dl-toast-duration,4s) linear forwards}
-@keyframes dl-toast-in{from{transform:translateX(120%);opacity:0}to{transform:translateX(0);opacity:1}}
-@keyframes dl-toast-out{from{transform:translateX(0);opacity:1}to{transform:translateX(120%);opacity:0}}
-@keyframes dl-toast-shrink{from{width:100%}to{width:0%}}
 a,button,input,select,textarea,[class*="card"]{transition:all .25s cubic-bezier(.23,1,.32,1)}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:rgba(99,102,241,.15);border-radius:99px;border:2px solid transparent;background-clip:content-box}::-webkit-scrollbar-thumb:hover{background:rgba(99,102,241,.3);background-clip:content-box}
 :focus-visible{outline:2px solid rgba(99,102,241,.5)!important;outline-offset:2px!important;border-radius:4px}
@@ -378,33 +411,21 @@ a,button,input,select,textarea,[class*="card"]{transition:all .25s cubic-bezier(
     t.style.position=t.style.position||'relative';t.style.overflow='hidden';t.appendChild(s);
     s.addEventListener('animationend',function(){s.remove()});
   });
-  // Toast system
-  document.addEventListener('DOMContentLoaded',function(){
-    var c=document.createElement('div');c.className='dl-toast-container';document.body.appendChild(c);
-    window.dlToast=function(msg,type,dur){
-      type=type||'info';dur=dur||4000;
-      var icons={success:'✓',error:'✕',warning:'⚠',info:'ℹ'};
-      var t=document.createElement('div');t.className='dl-toast dl-toast-'+type;
-      t.style.setProperty('--dl-toast-duration',dur+'ms');
-      t.innerHTML='<div class="dl-toast-icon">'+icons[type]+'</div><span>'+msg+'</span><div class="dl-toast-progress"></div>';
-      t.addEventListener('click',function(){t.classList.add('dl-toast-out');setTimeout(function(){t.remove()},300)});
-      c.appendChild(t);
-      setTimeout(function(){if(t.parentNode){t.classList.add('dl-toast-out');setTimeout(function(){t.remove()},300)}},dur);
-    };
-  });
 })();
 </script>
 </head>
 <body>
 
+<a class="skip-link" href="#adminContent">Skip to admin content</a>
+
 <div class="app">
   <!-- ── Sidebar ── -->
-  <aside class="sidebar" id="sidebar">
+  <aside class="sidebar" id="sidebar" aria-label="Admin navigation">
     <div class="sidebar-header">
       <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
       <div><h1 class="sidebar-text">Darklock</h1><p class="sidebar-text">Admin Panel</p></div>
     </div>
-    <nav class="nav-section" id="navItems"></nav>
+    <nav class="nav-section" id="navItems" aria-label="Admin sections"></nav>
     <div class="sidebar-footer">
       <div class="admin-info">
         <div class="admin-avatar" id="adminAvatar">?</div>
@@ -412,38 +433,39 @@ a,button,input,select,textarea,[class*="card"]{transition:all .25s cubic-bezier(
       </div>
     </div>
   </aside>
+  <button class="sidebar-scrim" id="sidebarScrim" type="button" aria-label="Close navigation" onclick="closeMobileSidebar()"></button>
 
   <!-- ── Main area ── -->
   <div class="main">
     <header class="topbar">
-      <button class="topbar-toggle" onclick="toggleSidebar()" title="Toggle sidebar">
+      <button class="topbar-toggle" id="sidebarToggle" type="button" onclick="toggleSidebar()" title="Toggle sidebar" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <span class="topbar-title" id="pageTitle">Overview</span>
+      <h1 class="topbar-title" id="pageTitle">Overview</h1>
       <div class="topbar-right">
-        <span class="topbar-badge" id="roleBadge">—</span>
-        <button class="btn btn-secondary btn-sm" onclick="signOut()" title="Sign Out">
+        <span class="topbar-badge" id="roleBadge" aria-label="Administrator role">—</span>
+        <button class="btn btn-secondary btn-sm" type="button" onclick="signOut()" title="Sign Out" aria-label="Sign out">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
         </button>
       </div>
     </header>
-    <div class="content" id="content">
-      <div class="loading">Loading dashboard...</div>
-    </div>
+    <main class="content" id="adminContent" tabindex="-1">
+      <div id="content"><div class="loading">Loading dashboard...</div></div>
+    </main>
   </div>
 </div>
 
 <!-- ── Modal container ── -->
-<div class="modal-overlay" id="modalOverlay" onclick="if(event.target===this)closeModal()">
-  <div class="modal" id="modal">
-    <div class="modal-header"><h3 id="modalTitle">Modal</h3><button class="modal-close" onclick="closeModal()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+<div class="modal-overlay" id="modalOverlay" onclick="if(event.target===this)closeModal()" aria-hidden="true">
+  <div class="modal" id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+    <div class="modal-header"><h3 id="modalTitle">Modal</h3><button class="modal-close" type="button" onclick="closeModal()" aria-label="Close dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
     <div class="modal-body" id="modalBody"></div>
     <div class="modal-footer" id="modalFooter"></div>
   </div>
 </div>
 
 <!-- ── Toast container ── -->
-<div class="toast-container" id="toastContainer"></div>
+<div class="toast-container" id="toastContainer" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <script>
 /* ═══════════════════════════════════════════════════════════════════════════════
@@ -543,35 +565,124 @@ async function api(path, opts = {}) {
   return data;
 }
 // ── Utility ─────────────────────────────────────────────────────────────────────
-function esc(str) { if (!str) return ''; const d = document.createElement('div'); d.textContent = str; return d.innerHTML; }
+function esc(str) { if (str === null || str === undefined) return ''; const d = document.createElement('div'); d.textContent = String(str); return d.innerHTML; }
+function escAttr(str) { return esc(str).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function fmtDate(d) { if (!d) return '—'; return new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }); }
 function fmtDateTime(d) { if (!d) return '—'; return new Date(d).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
 function truncate(s, n = 80) { return s && s.length > n ? s.slice(0, n) + '…' : s || ''; }
+function hasAdminCapability(capability) { return Array.isArray(shellData?.capabilities) && shellData.capabilities.includes(capability); }
+function roleLabel(role) {
+  return ({ owner: 'Owner', coowner: 'Co-owner', admin: 'Developer', bug_tester: 'Bug tester', pr: 'PR', mod: 'Moderator', helper: 'Helper' })[String(role || '').toLowerCase()] || 'Admin';
+}
+function safeHttpsUrl(value) {
+  try {
+    const parsed = new URL(String(value || ''));
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password ? parsed.toString() : '';
+  } catch (_) { return ''; }
+}
+function renderWorkflowLinks(links, label = 'Reference') {
+  return (Array.isArray(links) ? links : []).map((link, index) => {
+    const href = safeHttpsUrl(link);
+    return href ? `<a class="workflow-link" href="${escAttr(href)}" target="_blank" rel="noopener noreferrer">${esc(label)} ${index + 1}<span aria-hidden="true">↗</span></a>` : '';
+  }).join('');
+}
 
 // ── Toast ───────────────────────────────────────────────────────────────────────
 function toast(msg, type = 'info') {
   const el = document.createElement('div');
-  el.className = `toast toast-${type}`;
-  el.innerHTML = `<span>${esc(msg)}</span>`;
+  const safeType = ['success', 'error', 'info'].includes(type) ? type : 'info';
+  el.className = `toast toast-${safeType}`;
+  const text = document.createElement('span');
+  text.textContent = String(msg || '');
+  el.appendChild(text);
   document.getElementById('toastContainer').appendChild(el);
   setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, 4000);
 }
 
 // ── Modal ───────────────────────────────────────────────────────────────────────
-function openModal(title, bodyHtml, footerHtml = '') {
+let modalReturnFocus = null;
+function modalFocusableElements() {
+  return [...document.querySelectorAll('#modal button:not([disabled]),#modal a[href],#modal input:not([disabled]),#modal select:not([disabled]),#modal textarea:not([disabled]),#modal [tabindex]:not([tabindex="-1"])')]
+    .filter(el => !el.hidden && el.getClientRects().length > 0);
+}
+function openModal(title, bodyHtml, footerHtml = '', size = '') {
+  const overlay = document.getElementById('modalOverlay');
+  if (!overlay.classList.contains('open')) {
+    modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   document.getElementById('modalTitle').textContent = title;
   document.getElementById('modalBody').innerHTML = bodyHtml;
   document.getElementById('modalFooter').innerHTML = footerHtml;
-  document.getElementById('modalOverlay').classList.add('open');
+  document.getElementById('modal').className = `modal${size === 'wide' ? ' modal-wide' : size === 'compact' ? ' modal-compact' : ''}`;
+  overlay.classList.add('open');
+  overlay.setAttribute('aria-hidden', 'false');
+  document.querySelector('.app')?.setAttribute('inert', '');
+  requestAnimationFrame(() => (modalFocusableElements()[0] || document.getElementById('modal')).focus());
 }
-function closeModal() { document.getElementById('modalOverlay').classList.remove('open'); }
+function closeModal() {
+  const overlay = document.getElementById('modalOverlay');
+  if (!overlay.classList.contains('open')) return;
+  overlay.classList.remove('open');
+  overlay.setAttribute('aria-hidden', 'true');
+  document.querySelector('.app')?.removeAttribute('inert');
+  const returnFocus = modalReturnFocus;
+  modalReturnFocus = null;
+  if (returnFocus?.isConnected) returnFocus.focus();
+}
+function confirmAction({ title, message, confirmLabel = 'Confirm', danger = true }, action) {
+  openModal(
+    title,
+    `<p class="modal-message">${esc(message)}</p>`,
+    `<button class="btn btn-secondary" type="button" onclick="closeModal()">Cancel</button><button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" type="button" id="modalConfirmAction">${esc(confirmLabel)}</button>`,
+    'compact'
+  );
+  document.getElementById('modalConfirmAction').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = 'Working…';
+    try { await action(); }
+    catch (error) { button.disabled = false; button.textContent = confirmLabel; toast(error.message, 'error'); }
+  });
+}
 
 // ── Sidebar toggle ──────────────────────────────────────────────────────────────
+function syncSidebarState() {
+  const sidebar = document.getElementById('sidebar');
+  const mobile = window.innerWidth <= 768;
+  const expanded = mobile ? sidebar.classList.contains('mobile-open') : !sidebar.classList.contains('collapsed');
+  document.getElementById('sidebarToggle').setAttribute('aria-expanded', String(expanded));
+  document.getElementById('sidebarScrim').classList.toggle('open', mobile && expanded);
+}
+function closeMobileSidebar() {
+  document.getElementById('sidebar').classList.remove('mobile-open');
+  syncSidebarState();
+}
 function toggleSidebar() {
   const sb = document.getElementById('sidebar');
   if (window.innerWidth <= 768) sb.classList.toggle('mobile-open');
   else sb.classList.toggle('collapsed');
+  syncSidebarState();
 }
+
+document.addEventListener('keydown', event => {
+  const overlay = document.getElementById('modalOverlay');
+  if (overlay.classList.contains('open')) {
+    if (event.key === 'Escape') { event.preventDefault(); closeModal(); return; }
+    if (event.key === 'Tab') {
+      const items = modalFocusableElements();
+      if (!items.length) { event.preventDefault(); document.getElementById('modal').focus(); return; }
+      const first = items[0], last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    }
+    return;
+  }
+  if (event.key === 'Escape' && window.innerWidth <= 768) closeMobileSidebar();
+});
+window.addEventListener('resize', () => {
+  if (window.innerWidth > 768) document.getElementById('sidebar').classList.remove('mobile-open');
+  syncSidebarState();
+});
 
 // ── Boot ────────────────────────────────────────────────────────────────────────
 async function boot() {
@@ -588,7 +699,9 @@ async function boot() {
     renderSidebar(shellData.tabs);
     document.getElementById('adminAvatar').textContent = (shellData.admin.name || '?')[0].toUpperCase();
     document.getElementById('adminName').textContent = shellData.admin.name;
-    document.getElementById('roleBadge').textContent = shellData.admin.role;
+    document.getElementById('roleBadge').textContent = roleLabel(shellData.admin.role);
+    document.getElementById('roleBadge').setAttribute('aria-label', `Administrator role: ${roleLabel(shellData.admin.role)}`);
+    syncSidebarState();
     navigate('overview');
   } catch (err) {
     document.getElementById('content').innerHTML = `<div class="empty-state"><h4>Authentication Failed</h4><p>${esc(err.message)}</p><a href="/signin" class="btn btn-primary mt-2">Sign In</a></div>`;
@@ -597,21 +710,43 @@ async function boot() {
 
 function renderSidebar(tabs) {
   const nav = document.getElementById('navItems');
-  nav.innerHTML = `<div class="nav-section-title sidebar-text">Navigation</div>` + 
-    tabs.map(t => `<div class="nav-item${t.id === currentTab ? ' active' : ''}" data-tab="${t.id}" onclick="navigate('${t.id}')">
-      ${ICONS[t.icon] || ''}<span class="sidebar-text">${esc(t.label)}</span>
-    </div>`).join('');
+  nav.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'nav-section-title sidebar-text';
+  heading.textContent = 'Navigation';
+  nav.appendChild(heading);
+  tabs.forEach(tab => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `nav-item${tab.id === currentTab ? ' active' : ''}`;
+    button.dataset.tab = tab.id;
+    button.setAttribute('aria-current', tab.id === currentTab ? 'page' : 'false');
+    const icon = document.createElement('span');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = ICONS[tab.icon] || '';
+    const label = document.createElement('span');
+    label.className = 'sidebar-text';
+    label.textContent = tab.label;
+    button.append(icon, label);
+    button.addEventListener('click', () => navigate(tab.id, true));
+    nav.appendChild(button);
+  });
 }
 
-function navigate(tab) {
+function navigate(tab, focusContent = false) {
   currentTab = tab;
-  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
+  document.querySelectorAll('.nav-item').forEach(el => {
+    const active = el.dataset.tab === tab;
+    el.classList.toggle('active', active);
+    el.setAttribute('aria-current', active ? 'page' : 'false');
+  });
   const titleMap = { overview:'Overview', tickets:'Tickets', announcements:'Platform Updates', accounts:'Accounts', roles:'Role & Access', 'app-updates':'App Updates', shop:'Shop', server:'Server', polls:'Polls', tasks:'Tasks', 'bug-reports':'Bug Reports', 'system-logs':'System Logs', maintenance:'Maintenance', settings:'Platform Settings', analytics:'Analytics' };
   document.getElementById('pageTitle').textContent = titleMap[tab] || tab;
   document.getElementById('content').innerHTML = '<div class="loading">Loading...</div>';
   const loaders = { overview: loadOverview, tickets: loadTickets, announcements: loadAnnouncements, accounts: loadAccounts, roles: loadRoles, 'app-updates': loadAppUpdates, shop: loadShop, server: loadServer, polls: loadPolls, tasks: loadTasks, 'bug-reports': loadBugReports, 'system-logs': loadSystemLogs, maintenance: loadMaintenance, settings: loadSettings, analytics: loadAnalytics };
   (loaders[tab] || (() => {}))();
-  if (window.innerWidth <= 768) document.getElementById('sidebar').classList.remove('mobile-open');
+  if (window.innerWidth <= 768) closeMobileSidebar();
+  if (focusContent) document.getElementById('adminContent').focus({ preventScroll: true });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -704,9 +839,12 @@ async function loadAnnouncements() {
                 <span style="font-weight:700">${esc(a.title)}</span>
                 ${a.version ? `<span class="badge badge-accent">v${esc(a.version)}</span>` : ''}
                 ${a.pinned ? '<span class="badge badge-yellow">Pinned</span>' : ''}
+                <span class="badge badge-${a.status === 'published' ? 'green' : a.status === 'draft' ? 'yellow' : 'muted'}">${esc(a.status || 'draft')}</span>
                 <span class="badge badge-${a.visibility === 'public' ? 'green' : 'blue'}">${esc(a.visibility)}</span>
+                ${a.category ? `<span class="badge badge-muted">${esc(a.category)}</span>` : ''}
               </div>
               <p style="color:var(--text-secondary);font-size:.825rem;white-space:pre-wrap;margin-bottom:.4rem">${esc(truncate(a.content, 200))}</p>
+              ${a.distribution ? `<div style="font-size:.7rem;color:var(--text-muted);margin-bottom:.35rem">Guild delivery: ${Number(a.distribution.delivered || 0)} delivered, ${Number((a.distribution.queued || 0) + (a.distribution.retry || 0) + (a.distribution.processing || 0))} pending, ${Number(a.distribution.failed || 0)} failed, ${Number(a.distribution.skipped || 0)} skipped</div>` : ''}
               <span style="font-size:.7rem;color:var(--text-muted)">${fmtDateTime(a.created_at)} — ${esc(a.author_email || 'Unknown')}</span>
             </div>
             <div class="btn-group" style="flex-shrink:0">
@@ -726,21 +864,28 @@ function showCreateAnnouncement() {
       <div class="form-group"><label class="form-label">Version (auto if blank)</label><input class="form-input" id="mVersion" placeholder="e.g. 2.1.0"></div>
       <div class="form-group"><label class="form-label">Visibility</label><select class="form-select" id="mVisibility"><option value="public">Public</option><option value="premium">Premium Only</option></select></div>
     </div>
+    <div class="form-group"><label class="form-label">Category</label><select class="form-select" id="mCategory"><option value="update">Update</option><option value="bug fix">Bug fix</option><option value="security">Critical security notice</option><option value="announcement">Announcement</option><option value="maintenance">Maintenance</option></select></div>
     <div class="form-toggle"><label class="toggle-switch"><input type="checkbox" id="mPinned"><span class="toggle-slider"></span></label><span style="font-size:.85rem">Pin this announcement</span></div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-     <button class="btn btn-primary" onclick="submitAnnouncement()">Publish</button>`);
+     <button class="btn btn-secondary" onclick="submitAnnouncement('draft')">Save Draft</button>
+     <button class="btn btn-primary" onclick="submitAnnouncement('published')">Publish</button>`);
 }
 
-async function submitAnnouncement() {
+async function submitAnnouncement(status) {
   try {
     const title = document.getElementById('mTitle').value.trim();
     const content = document.getElementById('mContent').value.trim();
     const version = document.getElementById('mVersion').value.trim() || undefined;
     const visibility = document.getElementById('mVisibility').value;
+    const category = document.getElementById('mCategory').value;
     const pinned = document.getElementById('mPinned').checked;
     if (!title || !content) return toast('Title and content required', 'error');
-    await api('/announcements', { method: 'POST', body: JSON.stringify({ title, content, version, visibility, pinned }) });
-    closeModal(); toast('Announcement published!', 'success'); loadAnnouncements();
+    const result = await api('/announcements', { method: 'POST', body: JSON.stringify({ title, content, version, visibility, category, pinned, status }) });
+    closeModal();
+    toast(status === 'published'
+      ? (result.distribution?.queued ? 'Announcement published and guild delivery queued.' : 'Announcement published.')
+      : 'Draft saved.', 'success');
+    loadAnnouncements();
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -755,6 +900,8 @@ async function showEditAnnouncement(id) {
       <div class="form-group"><label class="form-label">Version</label><input class="form-input" id="mVersion" value="${esc(a.version || '')}"></div>
       <div class="form-group"><label class="form-label">Visibility</label><select class="form-select" id="mVisibility"><option value="public" ${a.visibility==='public'?'selected':''}>Public</option><option value="premium" ${a.visibility==='premium'?'selected':''}>Premium Only</option></select></div>
     </div>
+    <div class="form-group"><label class="form-label">Category</label><select class="form-select" id="mCategory"><option value="update" ${a.category==='update'?'selected':''}>Update</option><option value="bug fix" ${a.category==='bug fix'?'selected':''}>Bug fix</option><option value="security" ${a.category==='security'?'selected':''}>Critical security notice</option><option value="announcement" ${a.category==='announcement'?'selected':''}>Announcement</option><option value="maintenance" ${a.category==='maintenance'?'selected':''}>Maintenance</option></select></div>
+    <div class="form-group"><label class="form-label">Status</label><select class="form-select" id="mStatus"><option value="draft" ${a.status==='draft'?'selected':''}>Draft</option><option value="published" ${a.status==='published'?'selected':''}>Published</option><option value="archived" ${a.status==='archived'?'selected':''}>Archived</option></select></div>
     <div class="form-toggle"><label class="toggle-switch"><input type="checkbox" id="mPinned" ${a.pinned?'checked':''}><span class="toggle-slider"></span></label><span style="font-size:.85rem">Pin this announcement</span></div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
      <button class="btn btn-primary" onclick="updateAnnouncement('${id}')">Save Changes</button>`);
@@ -762,14 +909,18 @@ async function showEditAnnouncement(id) {
 
 async function updateAnnouncement(id) {
   try {
-    await api(`/announcements/${id}`, { method: 'PUT', body: JSON.stringify({
+    const result = await api(`/announcements/${id}`, { method: 'PUT', body: JSON.stringify({
       title: document.getElementById('mTitle').value.trim(),
       content: document.getElementById('mContent').value.trim(),
       version: document.getElementById('mVersion').value.trim() || undefined,
       visibility: document.getElementById('mVisibility').value,
+      category: document.getElementById('mCategory').value,
       pinned: document.getElementById('mPinned').checked,
+      status: document.getElementById('mStatus').value,
     })});
-    closeModal(); toast('Announcement updated', 'success'); loadAnnouncements();
+    closeModal();
+    toast(result.distribution?.queued ? 'Announcement published and guild delivery queued.' : 'Announcement updated', 'success');
+    loadAnnouncements();
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -1279,74 +1430,116 @@ async function deletePoll(id) {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  TAB: TASKS
 // ═══════════════════════════════════════════════════════════════════════════════
-let tasksFilter = '';
+const TASK_STATUS_OPTIONS = ['requested','approved','open','new','confirmed','in progress','blocked','needs testing','fixed','complete','closed',"won't fix",'denied'];
+const TASK_TYPE_OPTIONS = ['task','bug','content','security','maintenance','testing'];
+const TASK_SEVERITY_OPTIONS = ['none','low','medium','high','critical'];
+const TASK_PRIORITY_OPTIONS = ['low','normal','high','urgent'];
+let tasksFilter = '', tasksTypeFilter = '', tasksSeverityFilter = '';
+function workflowLabel(value) { return String(value || '').replace(/_/g, ' ').replace(/\b\w/g, letter => letter.toUpperCase()); }
+function taskStatusBadge(status) {
+  if (['fixed','complete','closed'].includes(status)) return 'green';
+  if (['blocked',"won't fix",'denied'].includes(status)) return 'red';
+  if (['requested','needs testing'].includes(status)) return 'yellow';
+  return 'blue';
+}
+function severityBadge(severity) {
+  return severity === 'critical' ? 'red' : severity === 'high' ? 'yellow' : severity === 'low' || severity === 'none' ? 'muted' : 'blue';
+}
+function priorityBadge(priority) {
+  return priority === 'urgent' ? 'red' : priority === 'high' ? 'yellow' : priority === 'normal' ? 'blue' : 'muted';
+}
 async function loadTasks() {
   try {
-    const q = tasksFilter ? `?status=${encodeURIComponent(tasksFilter)}` : '';
-    const d = await api(`/tasks${q}`);
+    const params = new URLSearchParams();
+    if (tasksFilter) params.set('status', tasksFilter);
+    if (tasksTypeFilter) params.set('task_type', tasksTypeFilter);
+    if (tasksSeverityFilter) params.set('severity', tasksSeverityFilter);
+    const d = await api(`/tasks${params.size ? `?${params}` : ''}`);
     const list = d.tasks || [];
     document.getElementById('content').innerHTML = `
-      <div class="flex-between mb-2">
-        <div class="filter-bar" style="margin-bottom:0">
-          ${['','requested','approved','open','in progress','blocked','complete','denied'].map(s => `<button class="filter-chip${tasksFilter===s?' active':''}" onclick="tasksFilter='${s}';loadTasks()">${s||'All'}</button>`).join('')}
+      <section aria-labelledby="tasksHeading">
+        <div class="page-section-head">
+          <div><h2 id="tasksHeading">Tasks</h2><p>Track operational work, ownership, and review status across the admin team.</p></div>
+          <div class="btn-group">
+            ${hasAdminCapability('tasks.request') ? '<button class="btn btn-secondary" type="button" onclick="showCreateTaskRequest()">Request Task</button>' : ''}
+            ${hasAdminCapability('tasks.create') ? '<button class="btn btn-primary" type="button" onclick="showCreateTaskDirect()">Create Task</button>' : ''}
+          </div>
         </div>
-        <div class="btn-group">
-          <button class="btn btn-secondary" onclick="showCreateTaskRequest()">Request Task</button>
-          ${['owner','coowner'].includes(String(shellData?.admin?.role || '').toLowerCase()) ? '<button class="btn btn-primary" onclick="showCreateTaskDirect()">Create Task</button>' : ''}
+        <div class="workflow-toolbar" aria-label="Task filters">
+          <div class="workflow-filter"><label for="tasksStatusFilter">Status</label><select class="form-select" id="tasksStatusFilter" onchange="tasksFilter=this.value;loadTasks()"><option value="">All statuses</option>${TASK_STATUS_OPTIONS.map(value => `<option value="${escAttr(value)}" ${tasksFilter===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+          <div class="workflow-filter"><label for="tasksTypeFilter">Type</label><select class="form-select" id="tasksTypeFilter" onchange="tasksTypeFilter=this.value;loadTasks()"><option value="">All types</option>${TASK_TYPE_OPTIONS.map(value => `<option value="${escAttr(value)}" ${tasksTypeFilter===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+          <div class="workflow-filter"><label for="tasksSeverityFilter">Severity</label><select class="form-select" id="tasksSeverityFilter" onchange="tasksSeverityFilter=this.value;loadTasks()"><option value="">All severities</option>${TASK_SEVERITY_OPTIONS.map(value => `<option value="${escAttr(value)}" ${tasksSeverityFilter===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+          <div class="btn-group"><button class="btn btn-secondary btn-sm" type="button" onclick="loadTasks()">Refresh</button></div>
         </div>
-      </div>
-      ${list.length === 0 ? '<div class="empty-state"><h4>No tasks yet</h4><p>Create or request tasks to begin workflow tracking.</p></div>' :
-        list.map(t => `<div class="card mb-1"><div class="card-body" style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem">
-          <div style="flex:1;min-width:0">
-            <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.4rem">
-              <span style="font-weight:700">${esc(t.title)}</span>
-              <span class="badge badge-${t.status==='complete'?'green':t.status==='blocked'?'red':t.status==='requested'?'yellow':'blue'}">${esc(t.status)}</span>
-              <span class="badge badge-${t.priority==='urgent'?'red':t.priority==='high'?'yellow':t.priority==='normal'?'blue':'muted'}">${esc(t.priority)}</span>
-              ${t.assigned_role ? `<span class="badge badge-muted">${esc(t.assigned_role)}</span>` : ''}
+        ${list.length === 0 ? '<div class="empty-state"><h4>No tasks found</h4><p>Adjust the filters or create a task to begin workflow tracking.</p></div>' :
+          `<div class="workflow-list">${list.map(t => `<article class="workflow-card">
+            <div>
+              <div class="workflow-badges">
+                <span class="workflow-title">${esc(t.title)}</span>
+                <span class="badge badge-${taskStatusBadge(t.status)}">${esc(workflowLabel(t.status))}</span>
+                <span class="badge badge-${severityBadge(t.severity)}">${esc(workflowLabel(t.severity || 'none'))}</span>
+                <span class="badge badge-${priorityBadge(t.priority)}">${esc(workflowLabel(t.priority))} priority</span>
+                <span class="badge badge-muted">${esc(workflowLabel(t.task_type || 'task'))}</span>
+                ${t.assigned_role ? `<span class="badge badge-accent">${esc(roleLabel(t.assigned_role))}</span>` : ''}
+              </div>
+              <p class="workflow-description">${esc(truncate(t.description || '', 320) || 'No description provided.')}</p>
+              ${Array.isArray(t.links) && t.links.length ? `<div class="workflow-links">${renderWorkflowLinks(t.links)}</div>` : ''}
+              <div class="workflow-meta"><span>Created ${fmtDateTime(t.created_at)}</span><span>Updated ${fmtDateTime(t.updated_at)}</span>${t.due_date ? `<span>Due ${fmtDateTime(t.due_date)}</span>` : ''}${t.category ? `<span>Category: ${esc(t.category)}</span>` : ''}</div>
             </div>
-            <p style="font-size:.82rem;color:var(--text-secondary);margin-bottom:.4rem">${esc(truncate(t.description || '', 220) || 'No description')}</p>
-            <span style="font-size:.7rem;color:var(--text-muted)">updated ${fmtDateTime(t.updated_at)}${t.due_date ? ` • due ${fmtDateTime(t.due_date)}` : ''}</span>
-          </div>
-          <div class="btn-group" style="flex-shrink:0">
-            <button class="btn btn-secondary btn-sm" onclick="showTaskDetails('${t.id}')">Details</button>
-            ${['owner','coowner'].includes(String(shellData?.admin?.role || '').toLowerCase()) ? `<button class="btn btn-danger btn-sm" onclick="deleteTask('${t.id}')">Delete</button>` : ''}
-          </div>
-        </div></div>`).join('')}
-    `;
+            <div class="btn-group">
+              <button class="btn btn-secondary btn-sm" type="button" onclick="showTaskDetails('${escAttr(t.id)}')">Details</button>
+              ${hasAdminCapability('tasks.delete') ? `<button class="btn btn-danger btn-sm" type="button" onclick="deleteTask('${escAttr(t.id)}')">Delete</button>` : ''}
+            </div>
+          </article>`).join('')}</div>`}
+      </section>`;
   } catch (err) { toast(err.message, 'error'); }
 }
 
-function showTaskForm(title, submitFn, defaults = {}) {
+function showTaskForm(title, submitFn, defaults = {}, allowAssignment = false) {
   openModal(title, `
-    <div class="form-group"><label class="form-label">Title</label><input class="form-input" id="mTaskTitle" value="${esc(defaults.title || '')}" placeholder="Task title"></div>
-    <div class="form-group"><label class="form-label">Description</label><textarea class="form-textarea" id="mTaskDesc" rows="4" placeholder="Task description">${esc(defaults.description || '')}</textarea></div>
+    <div class="form-group"><label class="form-label" for="mTaskTitle">Title</label><input class="form-input" id="mTaskTitle" maxlength="160" value="${escAttr(defaults.title || '')}" placeholder="Task title" required></div>
+    <div class="form-group"><label class="form-label" for="mTaskDesc">Description</label><textarea class="form-textarea" id="mTaskDesc" rows="4" placeholder="Task description">${esc(defaults.description || '')}</textarea></div>
     <div class="form-row">
-      <div class="form-group"><label class="form-label">Priority</label><select class="form-select" id="mTaskPriority">${['low','normal','high','urgent'].map(p => `<option value="${p}" ${(defaults.priority||'normal')===p?'selected':''}>${p}</option>`).join('')}</select></div>
-      <div class="form-group"><label class="form-label">Category</label><input class="form-input" id="mTaskCategory" value="${esc(defaults.category || '')}" placeholder="tickets, platform_updates, bug_reports..."></div>
+      <div class="form-group"><label class="form-label" for="mTaskType">Type</label><select class="form-select" id="mTaskType">${TASK_TYPE_OPTIONS.map(value => `<option value="${value}" ${(defaults.task_type||'task')===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+      <div class="form-group"><label class="form-label" for="mTaskSeverity">Severity</label><select class="form-select" id="mTaskSeverity">${TASK_SEVERITY_OPTIONS.map(value => `<option value="${value}" ${(defaults.severity||'none')===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
     </div>
     <div class="form-row">
-      <div class="form-group"><label class="form-label">Assigned Role (optional)</label><select class="form-select" id="mTaskAssignedRole"><option value="">None</option>${['helper','bug_tester','pr','mod','admin','coowner'].map(r => `<option value="${r}" ${(defaults.assigned_role||'')===r?'selected':''}>${r}</option>`).join('')}</select></div>
-      <div class="form-group"><label class="form-label">Due Date (optional)</label><input class="form-input" id="mTaskDue" type="datetime-local" value="${defaults.due_date ? esc(defaults.due_date.slice(0,16)) : ''}"></div>
+      <div class="form-group"><label class="form-label" for="mTaskPriority">Priority</label><select class="form-select" id="mTaskPriority">${TASK_PRIORITY_OPTIONS.map(value => `<option value="${value}" ${(defaults.priority||'normal')===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+      <div class="form-group"><label class="form-label" for="mTaskCategory">Category</label><input class="form-input" id="mTaskCategory" maxlength="64" value="${escAttr(defaults.category || '')}" placeholder="Example: platform updates"></div>
+    </div>
+    <div class="form-group"><label class="form-label" for="mTaskLinks">Reference links (optional)</label><textarea class="form-textarea" id="mTaskLinks" rows="3" placeholder="One HTTPS link per line">${esc((defaults.links || []).join('\n'))}</textarea></div>
+    <div class="form-row">
+      ${allowAssignment ? `<div class="form-group"><label class="form-label" for="mTaskAssignedRole">Assigned role (optional)</label><select class="form-select" id="mTaskAssignedRole"><option value="">Unassigned</option>${['helper','bug_tester','pr','mod','admin','coowner'].map(role => `<option value="${role}" ${(defaults.assigned_role||'')===role?'selected':''}>${esc(roleLabel(role))}</option>`).join('')}</select></div>` : ''}
+      <div class="form-group"><label class="form-label" for="mTaskDue">Due date (optional)</label><input class="form-input" id="mTaskDue" type="datetime-local" value="${defaults.due_date ? escAttr(defaults.due_date.slice(0,16)) : ''}"></div>
     </div>
   `,
-  `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-   <button class="btn btn-primary" onclick="${submitFn}()">Save</button>`);
+  `<button class="btn btn-secondary" type="button" onclick="closeModal()">Cancel</button>
+   <button class="btn btn-primary" type="button" onclick="${submitFn}()">Save</button>`, 'wide');
 }
 
 function showCreateTaskRequest() { showTaskForm('Request Task', 'submitTaskRequest'); }
-function showCreateTaskDirect() { showTaskForm('Create Task', 'submitTaskDirect'); }
+function showCreateTaskDirect() { showTaskForm('Create Task', 'submitTaskDirect', {}, true); }
+
+function collectTaskFormPayload(includeAssignment = false) {
+  const payload = {
+    title: document.getElementById('mTaskTitle').value.trim(),
+    description: document.getElementById('mTaskDesc').value.trim(),
+    task_type: document.getElementById('mTaskType').value,
+    severity: document.getElementById('mTaskSeverity').value,
+    priority: document.getElementById('mTaskPriority').value,
+    category: document.getElementById('mTaskCategory').value.trim() || null,
+    links: document.getElementById('mTaskLinks').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
+    due_date: document.getElementById('mTaskDue').value || null,
+  };
+  if (includeAssignment) payload.assigned_role = document.getElementById('mTaskAssignedRole').value || null;
+  return payload;
+}
 
 async function submitTaskRequest() {
   try {
     await api('/tasks/request', {
       method: 'POST',
-      body: JSON.stringify({
-        title: document.getElementById('mTaskTitle').value.trim(),
-        description: document.getElementById('mTaskDesc').value.trim(),
-        priority: document.getElementById('mTaskPriority').value,
-        category: document.getElementById('mTaskCategory').value.trim() || null,
-        due_date: document.getElementById('mTaskDue').value || null,
-      })
+      body: JSON.stringify(collectTaskFormPayload())
     });
     closeModal(); toast('Task requested', 'success'); loadTasks();
   } catch (err) { toast(err.message, 'error'); }
@@ -1356,14 +1549,7 @@ async function submitTaskDirect() {
   try {
     await api('/tasks', {
       method: 'POST',
-      body: JSON.stringify({
-        title: document.getElementById('mTaskTitle').value.trim(),
-        description: document.getElementById('mTaskDesc').value.trim(),
-        priority: document.getElementById('mTaskPriority').value,
-        category: document.getElementById('mTaskCategory').value.trim() || null,
-        assigned_role: document.getElementById('mTaskAssignedRole').value || null,
-        due_date: document.getElementById('mTaskDue').value || null,
-      })
+      body: JSON.stringify(collectTaskFormPayload(true))
     });
     closeModal(); toast('Task created', 'success'); loadTasks();
   } catch (err) { toast(err.message, 'error'); }
@@ -1374,47 +1560,70 @@ async function showTaskDetails(id) {
     const d = await api(`/tasks/${id}`);
     const t = d.task;
     const comments = t.comments || [];
+    const canAssign = hasAdminCapability('tasks.assign');
     openModal(`Task: ${t.title}`, `
-      <div style="margin-bottom:1rem">
-        <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.5rem">
-          <span class="badge badge-${t.status==='complete'?'green':t.status==='blocked'?'red':t.status==='requested'?'yellow':'blue'}">${esc(t.status)}</span>
-          <span class="badge badge-${t.priority==='urgent'?'red':t.priority==='high'?'yellow':t.priority==='normal'?'blue':'muted'}">${esc(t.priority)}</span>
-          ${t.assigned_role ? `<span class="badge badge-muted">${esc(t.assigned_role)}</span>` : ''}
-          ${t.assigned_user_id ? `<span class="badge badge-muted">user:${esc(t.assigned_user_id)}</span>` : ''}
-        </div>
-        <p style="color:var(--text-secondary);white-space:pre-wrap">${esc(t.description || 'No description')}</p>
+      <div class="workflow-badges">
+        <span class="badge badge-${taskStatusBadge(t.status)}">${esc(workflowLabel(t.status))}</span>
+        <span class="badge badge-${severityBadge(t.severity)}">${esc(workflowLabel(t.severity || 'none'))}</span>
+        <span class="badge badge-${priorityBadge(t.priority)}">${esc(workflowLabel(t.priority))} priority</span>
+      </div>
+      <div class="detail-grid">
+        <div class="detail-block wide"><div class="detail-label">Description</div><div class="detail-value">${esc(t.description || 'No description provided.')}</div></div>
+        <div class="detail-block"><div class="detail-label">Type</div><div class="detail-value">${esc(workflowLabel(t.task_type || 'task'))}</div></div>
+        <div class="detail-block"><div class="detail-label">Assignment</div><div class="detail-value">${esc(t.assigned_user_id ? `Admin ${t.assigned_user_id}` : t.assigned_role ? roleLabel(t.assigned_role) : 'Unassigned')}</div></div>
+        <div class="detail-block"><div class="detail-label">Reporter</div><div class="detail-value">${esc(t.requested_by || t.created_by || 'Not recorded')}</div></div>
+        <div class="detail-block"><div class="detail-label">Dates</div><div class="detail-value">Created ${fmtDateTime(t.created_at)}\nUpdated ${fmtDateTime(t.updated_at)}${t.due_date ? `\nDue ${fmtDateTime(t.due_date)}` : ''}</div></div>
+        ${Array.isArray(t.links) && t.links.length ? `<div class="detail-block wide"><div class="detail-label">References</div><div class="workflow-links">${renderWorkflowLinks(t.links)}</div></div>` : ''}
       </div>
       <div class="form-row">
-        <div class="form-group"><label class="form-label">Status</label><select class="form-select" id="mTaskStatus">${['requested','approved','open','in progress','blocked','complete','denied'].map(s => `<option value="${s}" ${t.status===s?'selected':''}>${s}</option>`).join('')}</select></div>
-        <div class="form-group"><label class="form-label">Priority</label><select class="form-select" id="mTaskPriority">${['low','normal','high','urgent'].map(p => `<option value="${p}" ${t.priority===p?'selected':''}>${p}</option>`).join('')}</select></div>
+        <div class="form-group"><label class="form-label" for="mTaskStatus">Status</label><select class="form-select" id="mTaskStatus">${TASK_STATUS_OPTIONS.map(value => `<option value="${escAttr(value)}" ${t.status===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+        <div class="form-group"><label class="form-label" for="mTaskPriority">Priority</label><select class="form-select" id="mTaskPriority">${TASK_PRIORITY_OPTIONS.map(value => `<option value="${value}" ${t.priority===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
       </div>
-      <div class="form-group"><label class="form-label">Comment</label><textarea class="form-textarea" id="mTaskComment" rows="3" placeholder="Add context for this update"></textarea></div>
-      ${comments.length ? `<div class="divider"></div><div style="font-size:.75rem;color:var(--text-muted);text-transform:uppercase;font-weight:600;margin-bottom:.5rem">Comments</div>
-        <div style="max-height:220px;overflow:auto;display:flex;flex-direction:column;gap:.5rem">${comments.map(c => `<div style="padding:.55rem;background:var(--bg-input);border-radius:var(--radius-sm)"><div style="font-size:.74rem;color:var(--text-muted)">${esc(c.admin_email || 'system')} • ${fmtDateTime(c.created_at)}</div><div style="font-size:.82rem">${esc(c.comment)}</div></div>`).join('')}</div>` : ''}
+      ${canAssign ? `<div class="form-row"><div class="form-group"><label class="form-label" for="mTaskSeverity">Severity</label><select class="form-select" id="mTaskSeverity">${TASK_SEVERITY_OPTIONS.map(value => `<option value="${value}" ${(t.severity||'none')===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div><div class="form-group"><label class="form-label" for="mTaskAssignedRole">Assigned role</label><select class="form-select" id="mTaskAssignedRole"><option value="">Unassigned</option>${['helper','bug_tester','pr','mod','admin','coowner'].map(role => `<option value="${role}" ${t.assigned_role===role?'selected':''}>${esc(roleLabel(role))}</option>`).join('')}</select></div></div>` : ''}
+      <div class="form-group"><label class="form-label" for="mTaskComment">Comment</label><textarea class="form-textarea" id="mTaskComment" rows="3" maxlength="4000" placeholder="Add context for this update"></textarea></div>
+      <div class="divider"></div><div class="detail-label">Comments</div>
+      ${comments.length ? `<div class="comment-list">${comments.map(c => `<div class="comment-item"><div class="comment-meta">${esc(c.admin_email || 'System')} · ${fmtDateTime(c.created_at)}</div><div class="comment-body">${esc(c.comment)}</div></div>`).join('')}</div>` : '<p class="text-muted">No comments yet.</p>'}
     `,
-    `<button class="btn btn-secondary" onclick="closeModal()">Close</button>
-     <button class="btn btn-primary" onclick="saveTask('${id}')">Save Task</button>`);
+    `${canAssign && t.status === 'requested' ? `<button class="btn btn-success" type="button" onclick="approveTask('${escAttr(id)}')" style="margin-right:auto">Approve</button>` : ''}
+     <button class="btn btn-secondary" type="button" onclick="closeModal()">Close</button>
+     <button class="btn btn-primary" type="button" onclick="saveTask('${escAttr(id)}')">Save Task</button>`, 'wide');
   } catch (err) { toast(err.message, 'error'); }
 }
 
 async function saveTask(id) {
   try {
+    const payload = {
+      status: document.getElementById('mTaskStatus').value,
+      priority: document.getElementById('mTaskPriority').value,
+      comment: document.getElementById('mTaskComment').value.trim() || undefined,
+    };
+    if (hasAdminCapability('tasks.assign')) {
+      payload.severity = document.getElementById('mTaskSeverity').value;
+      payload.assigned_role = document.getElementById('mTaskAssignedRole').value || null;
+    }
     await api(`/tasks/${id}`, {
       method: 'PUT',
-      body: JSON.stringify({
-        status: document.getElementById('mTaskStatus').value,
-        priority: document.getElementById('mTaskPriority').value,
-        comment: document.getElementById('mTaskComment').value.trim() || undefined,
-      })
+      body: JSON.stringify(payload)
     });
     closeModal(); toast('Task updated', 'success'); loadTasks();
   } catch (err) { toast(err.message, 'error'); }
 }
 
+async function approveTask(id) {
+  try {
+    await api(`/tasks/${id}/approve`, { method: 'POST', body: JSON.stringify({
+      assigned_role: document.getElementById('mTaskAssignedRole')?.value || null,
+      comment: document.getElementById('mTaskComment')?.value.trim() || 'Task approved',
+    }) });
+    closeModal(); toast('Task approved', 'success'); loadTasks();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
 async function deleteTask(id) {
-  if (!confirm('Delete this task?')) return;
-  try { await api(`/tasks/${id}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) }); toast('Task deleted', 'success'); loadTasks(); }
-  catch (err) { toast(err.message, 'error'); }
+  confirmAction({ title: 'Delete task?', message: 'This permanently removes the task and its comments.', confirmLabel: 'Delete task' }, async () => {
+    await api(`/tasks/${id}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) });
+    closeModal(); toast('Task deleted', 'success'); loadTasks();
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1480,7 +1689,8 @@ async function createAdmin() {
     const role = document.getElementById('mRole').value;
     if (!email || !password) return toast('Email and password required', 'error');
     if (password.length < 12) return toast('Password must be 12+ characters', 'error');
-    await api('/roles/admins', { method: 'POST', body: JSON.stringify({ email, password, role, display_name }) });
+    if (!confirm(`Create a ${role} admin account for ${email}?`)) return;
+    await api('/roles/admins', { method: 'POST', body: JSON.stringify({ email, password, role, display_name, confirm: true }) });
     closeModal(); toast('Admin created!', 'success'); loadRoles();
   } catch (err) { toast(err.message, 'error'); }
 }
@@ -1494,7 +1704,7 @@ function showEditAdmin(id, email, currentRole) {
       <option value="pr" ${currentRole==='pr'?'selected':''}>PR</option>
       <option value="mod" ${currentRole==='mod'?'selected':''}>Mod</option>
       <option value="admin" ${currentRole==='admin'?'selected':''}>Admin</option>
-      ${shellData?.admin?.role === 'owner' ? `<option value="coowner" ${currentRole==='coowner'?'selected':''}>Co-Owner</option><option value="owner" ${currentRole==='owner'?'selected':''}>Owner</option>` : ''}
+      ${shellData?.admin?.role === 'owner' ? `<option value="coowner" ${currentRole==='coowner'?'selected':''}>Co-Owner</option>` : ''}
     </select></div>`,
     `<button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
      <button class="btn btn-primary" onclick="updateAdminRole('${id}')">Update Role</button>`);
@@ -1503,7 +1713,8 @@ function showEditAdmin(id, email, currentRole) {
 async function updateAdminRole(id) {
   try {
     const role = document.getElementById('mRole').value;
-    await api(`/roles/admins/${id}`, { method: 'PUT', body: JSON.stringify({ role }) });
+    if (!confirm(`Change this admin account to ${role}? Existing sessions will be revoked.`)) return;
+    await api(`/roles/admins/${id}`, { method: 'PUT', body: JSON.stringify({ role, confirm: true }) });
     closeModal(); toast('Role updated', 'success'); loadRoles();
   } catch (err) { toast(err.message, 'error'); }
 }
@@ -1527,8 +1738,12 @@ function fmtSize(bytes) {
 
 async function loadAppUpdates() {
   try {
-    const d = await api('/app-updates');
+    const [d, telemetryData] = await Promise.all([api('/app-updates'), api('/app-updates/telemetry')]);
     const list = d.updates || [];
+    const telemetry = telemetryData.summary || [];
+    const failedEvents = telemetry.filter(row => row.event === 'verification_failed' || row.event === 'installation_failed').reduce((sum, row) => sum + Number(row.count || 0), 0);
+    const stagedEvents = telemetry.filter(row => row.event === 'update_staged').reduce((sum, row) => sum + Number(row.count || 0), 0);
+    const failureRate = stagedEvents > 0 ? ((failedEvents / stagedEvents) * 100).toFixed(1) : '0.0';
     // UI shows Ridgeline only — backend keeps full app history for legacy records.
     // Legacy apps (secure-guard / secure-channel / secure-notes) are still labeled if they appear in history.
     const apps = ['ridgeline'];
@@ -1538,6 +1753,8 @@ async function loadAppUpdates() {
       <div class="flex-between mb-2">
         <div style="display:flex;gap:.5rem;align-items:center">
           <span style="font-size:.85rem;color:var(--text-muted)">${list.length} update${list.length !== 1 ? 's' : ''} pushed</span>
+          <span class="badge badge-muted">Staged: ${stagedEvents}</span>
+          <span class="badge ${failedEvents ? 'badge-red' : 'badge-green'}">Failures: ${failedEvents} (${failureRate}%)</span>
           <div style="display:flex;gap:.35rem">
             ${apps.map(a => {
               const count = list.filter(u => u.app === a).length;
@@ -1546,8 +1763,7 @@ async function loadAppUpdates() {
           </div>
         </div>
         <div style="display:flex;gap:.5rem">
-          <button class="btn btn-secondary" onclick="showUploadFiles()"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg> Upload Files</button>
-          <button class="btn btn-primary" onclick="showPushUpdate()"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> Push Update</button>
+          <span class="badge badge-green">CI signed releases only</span>
         </div>
       </div>
       ${list.length === 0 ? '<div class="empty-state"><h4>No updates pushed</h4><p>Push your first app update to make it available for users across all Darklock apps.</p></div>' :
@@ -1563,6 +1779,8 @@ async function loadAppUpdates() {
                 ${u.min_version ? `<span class="badge badge-muted">Min: v${esc(u.min_version)}</span>` : ''}
                 <span class="badge" style="background:${u.channel === 'beta' ? 'rgba(139,92,246,.2)' : 'rgba(34,197,94,.15)'};color:${u.channel === 'beta' ? '#a78bfa' : '#4ade80'}">${u.channel || 'stable'}</span>
                 ${u.platform ? `<span class="badge badge-muted">${esc(u.platform)}</span>` : ''}
+                ${u.metadata_signature ? '<span class="badge badge-green">Signed</span>' : '<span class="badge badge-red">Legacy / not installable</span>'}
+                ${u.rollout_percentage ? `<span class="badge badge-muted">Rollout ${esc(u.rollout_percentage)}%${u.rollout_paused ? ' / paused' : ''}</span>` : ''}
               </div>
               <p style="color:var(--text-secondary);font-size:.825rem;white-space:pre-wrap;margin-bottom:.4rem">${esc(truncate(u.changelog, 200))}</p>
               <span style="font-size:.7rem;color:var(--text-muted)">${fmtDateTime(u.published_at)} by ${esc(u.published_by || 'Unknown')}</span>
@@ -1581,7 +1799,7 @@ async function loadAppUpdates() {
                     </div>`).join('')}
                 </div>` : ''}
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteAppUpdate('${u.id}')">Delete</button>
+            ${u.app === 'ridgeline' ? '<span style="font-size:.7rem;color:var(--text-muted)">Revoke through a newer signed release record</span>' : `<button class="btn btn-danger btn-sm" onclick="deleteAppUpdate('${u.id}')">Delete</button>`}
           </div>
         </div>`).join('')}
       <div class="card mt-2">
@@ -1593,7 +1811,7 @@ async function loadAppUpdates() {
               /site/updates.html
             </a>
           </div>
-          <strong>App-specific polling:</strong> <code style="background:var(--bg-input);padding:.2rem .5rem;border-radius:4px;font-size:.75rem">GET /api/v4/admin/app/latest-update?app=ridgeline</code>
+          <strong>Signed Ridgeline polling:</strong> <code style="background:var(--bg-input);padding:.2rem .5rem;border-radius:4px;font-size:.75rem">GET /api/v4/admin/app/latest-update?app=ridgeline&amp;format=signed-v1</code>
           <br><strong>All apps latest:</strong> <code style="background:var(--bg-input);padding:.2rem .5rem;border-radius:4px;font-size:.75rem">GET /api/v4/admin/app/all-updates</code>
           <br><strong>Update history:</strong> <code style="background:var(--bg-input);padding:.2rem .5rem;border-radius:4px;font-size:.75rem">GET /api/v4/admin/app/update-history/ridgeline</code>
         </div>
@@ -2222,112 +2440,163 @@ function _renderServerSecurityControls(d) {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  TAB 6: BUG REPORTS
 // ═══════════════════════════════════════════════════════════════════════════════
-let bugsPage = 0, bugsSource = '', bugsStatus = '', bugsSeverity = '';
+const BUG_STATUS_OPTIONS = ['open','reviewing','resolved'];
+const BUG_SEVERITY_OPTIONS = ['low','medium','high','critical'];
+let bugsPage = 0, bugsSource = '', bugsStatus = '', bugsSeverity = '', bugsMine = false;
+function bugStatusBadge(status) { return status === 'resolved' ? 'green' : status === 'reviewing' ? 'yellow' : 'red'; }
+function canManageBug(report) {
+  if (!hasAdminCapability('bug_reports.manage')) return false;
+  if (String(shellData?.admin?.role || '').toLowerCase() !== 'bug_tester') return true;
+  return [shellData?.admin?.id, shellData?.admin?.email].includes(report?.assigned_to);
+}
 async function loadBugReports() {
   try {
     const params = new URLSearchParams({ limit: '20', offset: String(bugsPage * 20) });
     if (bugsSource) params.set('source', bugsSource);
     if (bugsStatus) params.set('status', bugsStatus);
     if (bugsSeverity) params.set('severity', bugsSeverity);
+    if (bugsMine && shellData?.admin?.id) params.set('assigned_to', shellData.admin.id);
     const d = await api(`/bug-reports?${params}`);
     const total = d.total || 0;
     const pages = Math.ceil(total / 20) || 1;
 
     document.getElementById('content').innerHTML = `
-      <div class="filter-bar">
-        <span style="font-size:.75rem;color:var(--text-muted);font-weight:600">SOURCE:</span>
-        ${['','site','app'].map(f => `<button class="filter-chip${bugsSource===f?' active':''}" onclick="bugsSource='${f}';bugsPage=0;loadBugReports()">${f||'All'}</button>`).join('')}
-        <span style="font-size:.75rem;color:var(--text-muted);font-weight:600;margin-left:.5rem">STATUS:</span>
-        ${['','open','reviewing','resolved'].map(s => `<button class="filter-chip${bugsStatus===s?' active':''}" onclick="bugsStatus='${s}';bugsPage=0;loadBugReports()">${s||'All'}</button>`).join('')}
-        <span style="font-size:.75rem;color:var(--text-muted);font-weight:600;margin-left:.5rem">SEVERITY:</span>
-        ${['','low','medium','high','critical'].map(s => `<button class="filter-chip${bugsSeverity===s?' active':''}" onclick="bugsSeverity='${s}';bugsPage=0;loadBugReports()">${s||'All'}</button>`).join('')}
-        <button class="btn btn-secondary btn-sm" onclick="loadBugReports()" style="margin-left:auto" title="Refresh bug reports">🔄 Refresh</button>
-      </div>
-      <div class="card">
-        <div class="table-wrap"><table>
-          <thead><tr><th>#</th><th>Title</th><th>Source</th><th>Severity</th><th>Status</th><th>Reporter</th><th>Date</th><th></th></tr></thead>
-          <tbody>${(d.reports || []).length === 0 ? '<tr><td colspan="8" style="text-align:center;padding:2rem;color:var(--text-muted)">No bug reports found</td></tr>' :
-            (d.reports || []).map(r => `<tr>
-              <td style="color:var(--text-muted)">#${r.id}</td>
-              <td style="font-weight:600;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title)}</td>
-              <td><span class="badge badge-${r.source === 'app' ? 'accent' : 'blue'}">${esc(r.source)}</span></td>
-              <td><span class="badge badge-${r.severity === 'critical' ? 'red' : r.severity === 'high' ? 'yellow' : r.severity === 'low' ? 'muted' : 'blue'}">${esc(r.severity)}</span></td>
-              <td><span class="badge badge-${r.status === 'resolved' ? 'green' : r.status === 'reviewing' ? 'yellow' : 'red'}">${esc(r.status)}</span></td>
-              <td>${esc(r.reporter || r.email || '—')}</td>
-              <td>${fmtDate(r.created_at)}</td>
-              <td><button class="btn btn-secondary btn-sm" onclick="viewBugReport(${r.id})">View</button></td>
-            </tr>`).join('')}</tbody>
-        </table></div>
-        <div class="pagination">
-          <div class="pagination-info">${total} total • Page ${bugsPage + 1} of ${pages}</div>
-          <div class="pagination-buttons">
-            <button ${bugsPage===0?'disabled':''} onclick="bugsPage--;loadBugReports()">‹</button>
-            <button ${bugsPage>=pages-1?'disabled':''} onclick="bugsPage++;loadBugReports()">›</button>
-          </div>
+      <section aria-labelledby="bugsHeading">
+        <div class="page-section-head">
+          <div><h2 id="bugsHeading">Bug Reports</h2><p>Review reproducible reports, assignments, and testing progress without exposing this queue publicly.</p></div>
+          <button class="btn btn-primary" type="button" onclick="showCreateBugReport()">Report Bug</button>
         </div>
-      </div>`;
+        <div class="workflow-toolbar" aria-label="Bug report filters">
+          <div class="workflow-filter"><label for="bugsSourceFilter">Source</label><select class="form-select" id="bugsSourceFilter" onchange="bugsSource=this.value;bugsPage=0;loadBugReports()"><option value="">All sources</option>${['site','app','admin'].map(value => `<option value="${value}" ${bugsSource===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+          <div class="workflow-filter"><label for="bugsStatusFilter">Status</label><select class="form-select" id="bugsStatusFilter" onchange="bugsStatus=this.value;bugsPage=0;loadBugReports()"><option value="">All statuses</option>${BUG_STATUS_OPTIONS.map(value => `<option value="${value}" ${bugsStatus===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+          <div class="workflow-filter"><label for="bugsSeverityFilter">Severity</label><select class="form-select" id="bugsSeverityFilter" onchange="bugsSeverity=this.value;bugsPage=0;loadBugReports()"><option value="">All severities</option>${BUG_SEVERITY_OPTIONS.map(value => `<option value="${value}" ${bugsSeverity===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>
+          <label class="form-toggle"><span class="toggle-switch"><input type="checkbox" ${bugsMine?'checked':''} onchange="bugsMine=this.checked;bugsPage=0;loadBugReports()"><span class="toggle-slider"></span></span><span>Assigned to me</span></label>
+          <div class="btn-group"><button class="btn btn-secondary btn-sm" type="button" onclick="loadBugReports()">Refresh</button></div>
+        </div>
+        ${(d.reports || []).length === 0 ? '<div class="empty-state"><h4>No bug reports found</h4><p>Adjust the filters or create a report with reproducible details.</p></div>' :
+          `<div class="workflow-list">${(d.reports || []).map(report => `<article class="workflow-card">
+            <div>
+              <div class="workflow-badges"><span class="workflow-title">#${report.id} ${esc(report.title)}</span><span class="badge badge-${bugStatusBadge(report.status)}">${esc(workflowLabel(report.status))}</span><span class="badge badge-${severityBadge(report.severity)}">${esc(workflowLabel(report.severity))}</span><span class="badge badge-${report.source === 'app' ? 'accent' : 'blue'}">${esc(workflowLabel(report.source))}</span></div>
+              <p class="workflow-description">${esc(truncate(report.description || '', 320) || 'No description provided.')}</p>
+              <div class="workflow-meta"><span>Reported by ${esc(report.reporter || 'Unknown reporter')}</span><span>${fmtDateTime(report.created_at)}</span>${report.assigned_to ? `<span>Assigned: ${esc(report.assigned_to)}</span>` : '<span>Unassigned</span>'}${report.environment ? `<span>${esc(truncate(report.environment, 80))}</span>` : ''}</div>
+            </div>
+            <div class="btn-group"><button class="btn btn-secondary btn-sm" type="button" onclick="viewBugReport(${Number(report.id)})">View report</button></div>
+          </article>`).join('')}</div>`}
+        <div class="pagination">
+          <div class="pagination-info">${total} total · Page ${bugsPage + 1} of ${pages}</div>
+          <div class="pagination-buttons"><button type="button" aria-label="Previous page" ${bugsPage===0?'disabled':''} onclick="bugsPage--;loadBugReports()">‹</button><button type="button" aria-label="Next page" ${bugsPage>=pages-1?'disabled':''} onclick="bugsPage++;loadBugReports()">›</button></div>
+        </div>
+      </section>`;
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+function showCreateBugReport() {
+  openModal('Report Bug', `
+    <div class="form-group"><label class="form-label" for="mBugTitle">Title</label><input class="form-input" id="mBugTitle" maxlength="160" placeholder="Clear summary of the problem" required></div>
+    <div class="form-group"><label class="form-label" for="mBugDescription">Description</label><textarea class="form-textarea" id="mBugDescription" rows="4" maxlength="12000" placeholder="What happened and how did it affect the product?" required></textarea></div>
+    <div class="form-row"><div class="form-group"><label class="form-label" for="mBugSeverity">Severity</label><select class="form-select" id="mBugSeverity">${BUG_SEVERITY_OPTIONS.map(value => `<option value="${value}" ${value==='medium'?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div><div class="form-group"><label class="form-label" for="mBugVersion">App version (optional)</label><input class="form-input" id="mBugVersion" maxlength="80" placeholder="Example: 2.1.0"></div></div>
+    <div class="form-group"><label class="form-label" for="mBugReproduction">Reproduction steps</label><textarea class="form-textarea" id="mBugReproduction" rows="4" maxlength="8000" placeholder="1. Open…&#10;2. Select…&#10;3. Observe…"></textarea></div>
+    <div class="form-row"><div class="form-group"><label class="form-label" for="mBugExpected">Expected result</label><textarea class="form-textarea" id="mBugExpected" rows="3" maxlength="8000"></textarea></div><div class="form-group"><label class="form-label" for="mBugActual">Actual result</label><textarea class="form-textarea" id="mBugActual" rows="3" maxlength="8000"></textarea></div></div>
+    <div class="form-group"><label class="form-label" for="mBugEnvironment">Environment</label><input class="form-input" id="mBugEnvironment" maxlength="500" placeholder="Production, staging, or relevant configuration"></div>
+    <div class="form-row"><div class="form-group"><label class="form-label" for="mBugBrowser">Browser</label><input class="form-input" id="mBugBrowser" maxlength="160" placeholder="Firefox 150"></div><div class="form-group"><label class="form-label" for="mBugDevice">Device</label><input class="form-input" id="mBugDevice" maxlength="160" placeholder="Windows 11 desktop"></div></div>
+    <div class="form-group"><label class="form-label" for="mBugAttachments">Attachment links (optional)</label><textarea class="form-textarea" id="mBugAttachments" rows="3" placeholder="Up to five HTTPS links, one per line"></textarea></div>
+    <div class="form-group"><label class="form-label" for="mBugLogs">Relevant logs (optional)</label><textarea class="form-textarea" id="mBugLogs" rows="4" maxlength="12000" placeholder="Remove tokens, passwords, and personal data before submitting."></textarea></div>`,
+    `<button class="btn btn-secondary" type="button" onclick="closeModal()">Cancel</button><button class="btn btn-primary" type="button" onclick="submitBugReport()">Submit report</button>`,
+    'wide');
+}
+
+async function submitBugReport() {
+  const title = document.getElementById('mBugTitle').value.trim();
+  const description = document.getElementById('mBugDescription').value.trim();
+  if (!title || !description) { toast('Title and description are required', 'error'); return; }
+  const attachment_urls = document.getElementById('mBugAttachments').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+  if (attachment_urls.length > 5) { toast('Add no more than five attachment links', 'error'); return; }
+  try {
+    await api('/bug-reports', { method: 'POST', body: JSON.stringify({
+      title,
+      description,
+      severity: document.getElementById('mBugSeverity').value,
+      app_version: document.getElementById('mBugVersion').value.trim(),
+      reproduction_steps: document.getElementById('mBugReproduction').value.trim(),
+      expected_result: document.getElementById('mBugExpected').value.trim(),
+      actual_result: document.getElementById('mBugActual').value.trim(),
+      environment: document.getElementById('mBugEnvironment').value.trim(),
+      browser: document.getElementById('mBugBrowser').value.trim(),
+      device: document.getElementById('mBugDevice').value.trim(),
+      attachment_urls,
+      logs: document.getElementById('mBugLogs').value.trim(),
+    }) });
+    closeModal(); toast('Bug report submitted', 'success'); bugsPage = 0; loadBugReports();
   } catch (err) { toast(err.message, 'error'); }
 }
 
 async function viewBugReport(id) {
   try {
-    const d = await api(`/bug-reports/${id}`);
+    const canAssign = hasAdminCapability('bug_reports.assign');
+    const [d, assigneeData] = await Promise.all([
+      api(`/bug-reports/${id}`),
+      canAssign ? api('/bug-reports/assignees') : Promise.resolve({ assignees: [] }),
+    ]);
     const r = d.report;
+    const comments = Array.isArray(r.comments) ? r.comments : [];
+    const assignees = assigneeData?.assignees || [];
+    const canManage = canManageBug(r);
+    const knownAssignee = assignees.some(admin => admin.id === r.assigned_to);
     openModal(`Bug Report #${r.id}`, `
-      <div style="margin-bottom:1rem">
-        <h4 style="margin-bottom:.5rem">${esc(r.title)}</h4>
-        <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.75rem">
-          <span class="badge badge-${r.source === 'app' ? 'accent' : 'blue'}">${esc(r.source)}</span>
-          <span class="badge badge-${r.severity === 'critical' ? 'red' : r.severity === 'high' ? 'yellow' : 'blue'}">${esc(r.severity)}</span>
-          <span class="badge badge-${r.status === 'resolved' ? 'green' : r.status === 'reviewing' ? 'yellow' : 'red'}">${esc(r.status)}</span>
-          ${r.app_version ? `<span class="badge badge-muted">v${esc(r.app_version)}</span>` : ''}
-        </div>
+      <div class="workflow-badges"><span class="workflow-title">${esc(r.title)}</span><span class="badge badge-${r.source === 'app' ? 'accent' : 'blue'}">${esc(workflowLabel(r.source))}</span><span class="badge badge-${severityBadge(r.severity)}">${esc(workflowLabel(r.severity))}</span><span class="badge badge-${bugStatusBadge(r.status)}">${esc(workflowLabel(r.status))}</span>${r.app_version ? `<span class="badge badge-muted">v${esc(r.app_version)}</span>` : ''}</div>
+      <div class="detail-grid">
+        <div class="detail-block wide"><div class="detail-label">Description</div><div class="detail-value">${esc(r.description || 'No description provided.')}</div></div>
+        ${r.reproduction_steps ? `<div class="detail-block wide"><div class="detail-label">Reproduction steps</div><div class="detail-value">${esc(r.reproduction_steps)}</div></div>` : ''}
+        ${r.expected_result ? `<div class="detail-block"><div class="detail-label">Expected result</div><div class="detail-value">${esc(r.expected_result)}</div></div>` : ''}
+        ${r.actual_result ? `<div class="detail-block"><div class="detail-label">Actual result</div><div class="detail-value">${esc(r.actual_result)}</div></div>` : ''}
+        <div class="detail-block"><div class="detail-label">Reporter</div><div class="detail-value">${esc(r.reporter || 'Unknown')}${r.email ? `\n${esc(r.email)}` : ''}</div></div>
+        <div class="detail-block"><div class="detail-label">Assignment</div><div class="detail-value">${esc(r.assigned_to || 'Unassigned')}</div></div>
+        <div class="detail-block"><div class="detail-label">Environment</div><div class="detail-value">${esc(r.environment || 'Not provided')}</div></div>
+        <div class="detail-block"><div class="detail-label">Client</div><div class="detail-value">${esc([r.browser, r.device].filter(Boolean).join('\n') || 'Not provided')}</div></div>
+        <div class="detail-block"><div class="detail-label">Created</div><div class="detail-value">${fmtDateTime(r.created_at)}</div></div>
+        <div class="detail-block"><div class="detail-label">Updated</div><div class="detail-value">${fmtDateTime(r.updated_at)}</div></div>
+        ${Array.isArray(r.attachment_urls) && r.attachment_urls.length ? `<div class="detail-block wide"><div class="detail-label">Attachments</div><div class="workflow-links">${renderWorkflowLinks(r.attachment_urls, 'Attachment')}</div></div>` : ''}
+        ${r.logs ? `<div class="detail-block wide"><div class="detail-label">Logs</div><pre class="detail-value" style="max-height:200px;overflow:auto">${esc(r.logs)}</pre></div>` : ''}
       </div>
-      <div style="margin-bottom:1rem">
-        <div class="form-label">Description</div>
-        <div style="background:var(--bg-input);padding:.75rem;border-radius:var(--radius-sm);color:var(--text-secondary);font-size:.85rem;white-space:pre-wrap;max-height:200px;overflow-y:auto">${esc(r.description)}</div>
-      </div>
-      ${r.logs ? `<div style="margin-bottom:1rem"><div class="form-label">Logs</div><pre style="background:var(--bg-input);padding:.75rem;border-radius:var(--radius-sm);color:var(--text-muted);font-size:.75rem;max-height:150px;overflow-y:auto">${esc(r.logs)}</pre></div>` : ''}
-      <div style="display:flex;gap:.5rem;font-size:.75rem;color:var(--text-muted);flex-wrap:wrap;margin-bottom:1rem">
-        <span>Reporter: ${esc(r.reporter || '—')}</span> • <span>Email: ${esc(r.email || '—')}</span> • <span>${fmtDateTime(r.created_at)}</span>
-        ${r.environment ? ` • <span>Env: ${esc(r.environment)}</span>` : ''}
-      </div>
-      <div class="divider"></div>
-      <div class="form-row">
-        <div class="form-group"><label class="form-label">Status</label><select class="form-select" id="mBugStatus">
-          <option value="open" ${r.status==='open'?'selected':''}>Open</option>
-          <option value="reviewing" ${r.status==='reviewing'?'selected':''}>Reviewing</option>
-          <option value="resolved" ${r.status==='resolved'?'selected':''}>Resolved</option>
-        </select></div>
-        <div class="form-group"><label class="form-label">Severity</label><select class="form-select" id="mBugSeverity">
-          <option value="low" ${r.severity==='low'?'selected':''}>Low</option>
-          <option value="medium" ${r.severity==='medium'?'selected':''}>Medium</option>
-          <option value="high" ${r.severity==='high'?'selected':''}>High</option>
-          <option value="critical" ${r.severity==='critical'?'selected':''}>Critical</option>
-        </select></div>
-      </div>
-      <div class="form-group"><label class="form-label">Internal Notes</label><textarea class="form-textarea" id="mBugNotes" rows="3" placeholder="Add internal notes...">${esc(r.internal_notes || '')}</textarea></div>`,
-      `<button class="btn btn-danger btn-sm" onclick="deleteBugReport(${r.id})" style="margin-right:auto">Delete</button>
-       <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
-       <button class="btn btn-primary" onclick="updateBugReport(${r.id})">Save Changes</button>`);
+      ${canManage ? `<div class="divider"></div><div class="form-row"><div class="form-group"><label class="form-label" for="mBugStatus">Status</label><select class="form-select" id="mBugStatus">${BUG_STATUS_OPTIONS.map(value => `<option value="${value}" ${r.status===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>${canAssign ? `<div class="form-group"><label class="form-label" for="mBugSeverity">Severity</label><select class="form-select" id="mBugSeverity">${BUG_SEVERITY_OPTIONS.map(value => `<option value="${value}" ${r.severity===value?'selected':''}>${esc(workflowLabel(value))}</option>`).join('')}</select></div>` : ''}</div>${canAssign ? `<div class="form-group"><label class="form-label" for="mBugAssignee">Assignee</label><select class="form-select" id="mBugAssignee" data-original="${escAttr(r.assigned_to || '')}"><option value="" ${r.assigned_to?'':'selected'}>Unassigned</option>${assignees.map(admin => `<option value="${escAttr(admin.id)}" ${r.assigned_to===admin.id?'selected':''}>${esc(admin.display_name || admin.username || admin.id)} · ${esc(roleLabel(admin.role))}</option>`).join('')}${r.assigned_to && !knownAssignee ? `<option value="${escAttr(r.assigned_to)}" selected>Current assignment · ${esc(r.assigned_to)}</option>` : ''}</select></div>` : ''}<div class="form-group"><label class="form-label" for="mBugNotes">Internal notes</label><textarea class="form-textarea" id="mBugNotes" rows="3" maxlength="8000" placeholder="Visible only to the admin team">${esc(r.internal_notes || '')}</textarea></div>` : ''}
+      <div class="divider"></div><div class="detail-label">Comments</div>${comments.length ? `<div class="comment-list">${comments.map(comment => `<div class="comment-item"><div class="comment-meta">${esc(comment.admin_email || 'Admin')} · ${fmtDateTime(comment.created_at)}</div><div class="comment-body">${esc(comment.comment)}</div></div>`).join('')}</div>` : '<p class="text-muted">No comments yet.</p>'}
+      <div class="form-group mt-2"><label class="form-label" for="mBugComment">Add comment</label><textarea class="form-textarea" id="mBugComment" rows="3" maxlength="4000" placeholder="Add testing notes or reproduction context"></textarea></div>`,
+      `${hasAdminCapability('bug_reports.delete') ? `<button class="btn btn-danger btn-sm" type="button" onclick="deleteBugReport(${Number(r.id)})" style="margin-right:auto">Delete</button>` : ''}<button class="btn btn-secondary" type="button" onclick="closeModal()">Close</button><button class="btn btn-secondary" type="button" onclick="addBugComment(${Number(r.id)})">Add comment</button>${canManage ? `<button class="btn btn-primary" type="button" onclick="updateBugReport(${Number(r.id)})">Save changes</button>` : ''}`,
+      'wide');
   } catch (err) { toast(err.message, 'error'); }
 }
 
 async function updateBugReport(id) {
   try {
-    await api(`/bug-reports/${id}`, { method: 'PUT', body: JSON.stringify({
+    const payload = {
       status: document.getElementById('mBugStatus').value,
-      severity: document.getElementById('mBugSeverity').value,
       internal_notes: document.getElementById('mBugNotes').value.trim(),
-    })});
+    };
+    const severity = document.getElementById('mBugSeverity');
+    if (severity) payload.severity = severity.value;
+    const assignee = document.getElementById('mBugAssignee');
+    if (assignee && assignee.value !== assignee.dataset.original) payload.assigned_to = assignee.value;
+    await api(`/bug-reports/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
     closeModal(); toast('Report updated', 'success'); loadBugReports();
   } catch (err) { toast(err.message, 'error'); }
 }
 
+async function addBugComment(id) {
+  const input = document.getElementById('mBugComment');
+  const comment = input?.value.trim();
+  if (!comment) { toast('Enter a comment first', 'error'); return; }
+  try {
+    await api(`/bug-reports/${id}/comments`, { method: 'POST', body: JSON.stringify({ comment }) });
+    toast('Comment added', 'success');
+    await viewBugReport(id);
+  } catch (err) { toast(err.message, 'error'); }
+}
+
 async function deleteBugReport(id) {
-  if (!confirm('Delete this bug report?')) return;
-  try { await api(`/bug-reports/${id}`, { method: 'DELETE' }); closeModal(); toast('Deleted', 'success'); loadBugReports(); }
-  catch (err) { toast(err.message, 'error'); }
+  confirmAction({ title: 'Delete bug report?', message: 'This permanently removes the report and its internal comments.', confirmLabel: 'Delete report' }, async () => {
+    await api(`/bug-reports/${id}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) });
+    closeModal(); toast('Bug report deleted', 'success'); loadBugReports();
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

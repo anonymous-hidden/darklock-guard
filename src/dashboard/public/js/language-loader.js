@@ -181,8 +181,52 @@ const TRANSLATIONS = {
 };
 
 let currentLanguage = 'en';
-let lastLanguageCheck = 0;
+let currentGuildId = null;
+const lastLanguageCheckByGuild = new Map();
 const LANGUAGE_CACHE_TTL = 30000; // 30 seconds - refresh language periodically
+const localeAssetCache = new Map();
+
+function normalizeLanguage(value) {
+    const candidate = String(value || '').trim().toLowerCase().split(/[-_]/, 1)[0];
+    return /^[a-z]{2,8}$/.test(candidate) ? candidate : 'en';
+}
+
+async function loadLocaleAsset(language) {
+    const normalized = normalizeLanguage(language);
+    if (localeAssetCache.has(normalized)) return localeAssetCache.get(normalized);
+
+    const request = fetch(`/locale/${encodeURIComponent(normalized)}.json`, {
+        credentials: 'include'
+    })
+        .then(async (response) => {
+            if (!response.ok) throw new Error(`Locale request failed with ${response.status}`);
+            const payload = await response.json();
+            return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+        })
+        .catch(() => {
+            localeAssetCache.delete(normalized);
+            return {};
+        });
+
+    localeAssetCache.set(normalized, request);
+    return request;
+}
+
+async function ensureLocaleTranslations(language) {
+    const normalized = normalizeLanguage(language);
+    const englishAsset = await loadLocaleAsset('en');
+    TRANSLATIONS.en = { ...TRANSLATIONS.en, ...englishAsset };
+
+    if (normalized !== 'en') {
+        const localizedAsset = await loadLocaleAsset(normalized);
+        TRANSLATIONS[normalized] = {
+            ...(TRANSLATIONS[normalized] || {}),
+            ...localizedAsset
+        };
+    }
+
+    return normalized;
+}
 
 /**
  * Load guild language preference
@@ -191,13 +235,17 @@ const LANGUAGE_CACHE_TTL = 30000; // 30 seconds - refresh language periodically
 async function loadGuildLanguage(forceRefresh = false) {
     const guildId = localStorage.getItem('selectedGuildId');
     if (!guildId) {
+        currentGuildId = null;
         currentLanguage = 'en';
+        await ensureLocaleTranslations(currentLanguage);
+        applyLanguage();
         return 'en';
     }
     
     // Use cached value if within TTL and not forcing refresh
     const now = Date.now();
-    if (!forceRefresh && (now - lastLanguageCheck) < LANGUAGE_CACHE_TTL) {
+    const lastLanguageCheck = lastLanguageCheckByGuild.get(guildId) || 0;
+    if (!forceRefresh && currentGuildId === guildId && (now - lastLanguageCheck) < LANGUAGE_CACHE_TTL) {
         return currentLanguage;
     }
     
@@ -208,25 +256,40 @@ async function loadGuildLanguage(forceRefresh = false) {
         
         if (response.ok) {
             const data = await response.json();
-            const newLanguage = data.language || 'en';
-            lastLanguageCheck = now;
-            
-            // If language changed, refresh the page UI
+            const newLanguage = await ensureLocaleTranslations(data.language || 'en');
+
+            // A guild can change while either request is in flight. Never apply
+            // one guild's language to another guild's dashboard.
+            if (localStorage.getItem('selectedGuildId') !== guildId) {
+                return loadGuildLanguage(true);
+            }
+
+            lastLanguageCheckByGuild.set(guildId, now);
+
             if (newLanguage !== currentLanguage) {
                 console.log(`[Language] Changed from ${currentLanguage} to ${newLanguage}`);
-                currentLanguage = newLanguage;
-                localStorage.setItem('guildLanguage', currentLanguage);
-                applyLanguage();
             }
-            
+
+            currentGuildId = guildId;
+            currentLanguage = newLanguage;
+            localStorage.setItem(`guildLanguage:${guildId}`, currentLanguage);
+            localStorage.setItem('guildLanguage', currentLanguage);
+            applyLanguage();
             return currentLanguage;
         }
     } catch (error) {
         console.error('Failed to load guild language:', error);
     }
     
-    // Fallback to cached language or English
-    currentLanguage = localStorage.getItem('guildLanguage') || 'en';
+    // Fallback is scoped to this guild. The unscoped key remains as a
+    // compatibility fallback for sessions created before this cache format.
+    currentGuildId = guildId;
+    currentLanguage = await ensureLocaleTranslations(
+        localStorage.getItem(`guildLanguage:${guildId}`)
+        || localStorage.getItem('guildLanguage')
+        || 'en'
+    );
+    applyLanguage();
     return currentLanguage;
 }
 
@@ -235,7 +298,9 @@ async function loadGuildLanguage(forceRefresh = false) {
  */
 function t(key, fallback) {
     const translations = TRANSLATIONS[currentLanguage] || TRANSLATIONS.en;
-    return translations[key] || TRANSLATIONS.en[key] || fallback || key;
+    if (Object.prototype.hasOwnProperty.call(translations, key)) return translations[key];
+    if (Object.prototype.hasOwnProperty.call(TRANSLATIONS.en, key)) return TRANSLATIONS.en[key];
+    return fallback || key;
 }
 
 /**
@@ -252,6 +317,11 @@ function applyLanguage() {
         } else {
             element.textContent = translation;
         }
+    });
+
+    document.querySelectorAll('[data-i18n-placeholder]').forEach(element => {
+        const key = element.getAttribute('data-i18n-placeholder');
+        element.setAttribute('placeholder', t(key));
     });
     
     // Update HTML lang attribute
@@ -277,11 +347,16 @@ if (typeof window !== 'undefined') {
             loadGuildLanguage(true); // Force refresh on guild change
         }
     });
+
+    window.addEventListener('guildChanged', () => {
+        loadGuildLanguage(true);
+    });
     
-    // Periodically check for language changes (every 30 seconds)
+    // Check cheaply for same-document guild changes. API requests remain
+    // limited by the per-guild 30-second cache above.
     setInterval(() => {
         loadGuildLanguage(false); // Allow cache check
-    }, 30000);
+    }, 2000);
     
     // Also refresh when user focuses the window (they might have changed language in Discord)
     window.addEventListener('focus', () => {
@@ -291,5 +366,12 @@ if (typeof window !== 'undefined') {
 
 // Export for use in other scripts
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { loadGuildLanguage, t, applyLanguage };
+    module.exports = {
+        loadGuildLanguage,
+        loadLocaleAsset,
+        ensureLocaleTranslations,
+        normalizeLanguage,
+        t,
+        applyLanguage
+    };
 }

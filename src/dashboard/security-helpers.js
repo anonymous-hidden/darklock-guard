@@ -21,6 +21,12 @@ const MIN_OAUTH_STATE_SECRET_LENGTH = 32;
 const MIN_INTERNAL_API_KEY_LENGTH = 32;
 const CSRF_TOKEN_BYTES = 32;
 const CSRF_TOKEN_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DASHBOARD_ACCESS_LEVELS = new Set(['viewer', 'moderator', 'admin']);
+
+function normalizeAccessLevel(value) {
+    const normalized = String(value || '').toLowerCase();
+    return DASHBOARD_ACCESS_LEVELS.has(normalized) ? normalized : 'viewer';
+}
 
 // Weak/placeholder patterns that MUST be rejected
 const WEAK_SECRET_PATTERNS = [
@@ -171,7 +177,10 @@ async function requireGuildAccess(bot, userId, guildId, requireManage = true) {
         );
         
         if (explicitAccess) {
-            return { authorized: true, accessType: 'explicit_grant', level: explicitAccess.permission_level };
+            const level = normalizeAccessLevel(explicitAccess.permission_level);
+            if (!requireManage || level === 'moderator' || level === 'admin') {
+                return { authorized: true, accessType: 'explicit_grant', level };
+            }
         }
     } catch (e) {
         // Database error - fail secure
@@ -204,17 +213,21 @@ async function requireGuildAccess(bot, userId, guildId, requireManage = true) {
     // Check 4: Role-based access
     try {
         const roleAccess = await bot.database.all(
-            'SELECT role_id FROM dashboard_role_access WHERE guild_id = ?',
+            'SELECT role_id, permission_level FROM dashboard_role_access WHERE guild_id = ?',
             [guildId]
         );
         
         if (roleAccess && roleAccess.length > 0) {
-            const grantedRoleIds = roleAccess.map(r => r.role_id);
             const userRoleIds = Array.from(member.roles.cache.keys());
-            const hasGrantedRole = grantedRoleIds.some(rid => userRoleIds.includes(rid));
-            
-            if (hasGrantedRole) {
-                return { authorized: true, accessType: 'role_grant' };
+            const matching = roleAccess.filter(row => userRoleIds.includes(row.role_id));
+            const rank = { viewer: 0, moderator: 1, admin: 2 };
+            const level = matching.reduce((best, row) => {
+                const candidate = normalizeAccessLevel(row.permission_level);
+                return rank[candidate] > rank[best] ? candidate : best;
+            }, 'viewer');
+
+            if (matching.length > 0 && (!requireManage || level === 'moderator' || level === 'admin')) {
+                return { authorized: true, accessType: 'role_grant', level };
             }
         }
     } catch (e) {

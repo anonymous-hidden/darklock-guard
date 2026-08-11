@@ -1,1060 +1,517 @@
-/**
- * DarkLock Dashboard Settings Panel v2.0
- * Professional settings system for all dashboard pages
- * Tabs: Appearance, Account, Notifications, Security, Accessibility, Data & Privacy, Widgets
- */
+/* Dashboard settings modal with server-backed, allowlisted preferences. */
+(function () {
+    'use strict';
 
-class SettingsPanel {
-    constructor() {
-        this.settings = this._loadSettings();
-        this.activeTab = 'appearance';
-        this._clockInterval = null;
-        this._initialized = false;
-        this._init();
-    }
+    const appearance = window.DarkLockAppearance;
+    const DEFAULTS = appearance ? appearance.defaults() : {
+        theme: 'dark', accentColor: '#4f7cff', fontScale: 100,
+        compactMode: false, reduceMotion: false, highContrast: false,
+        dashboardAlerts: true, desktopNotifications: false
+    };
 
-    /* ─── Default Settings ──────────────────────────────────── */
-    _defaults() {
-        return {
-            // Appearance
-            theme: 'dark',
-            accentColor: '#00d4ff',
-            compactMode: false,
-            animations: true,
-            glassEffects: true,
-            timeFormat: '12hr',
-            dateFormat: 'MM/DD/YYYY',
-            fontScale: 100,
-            sidebarCollapsed: false,
-
-            // Notifications
-            dashboardAlerts: true,
-            soundEffects: false,
-            desktopNotifications: false,
-            emailDigest: 'none',
-            criticalOnly: false,
-            notificationPosition: 'bottom-right',
-            notificationDuration: 3,
-
-            // Security
-            sessionTimeout: 30,
-            require2FAForActions: false,
-            auditMyActions: true,
-            loginAlerts: true,
-            ipWhitelist: '',
-
-            // Accessibility
-            reduceMotion: false,
-            highContrast: false,
-            largeText: false,
-            screenReaderMode: false,
-            keyboardShortcuts: true,
-
-            // Data & Privacy
-            analyticsOptIn: true,
-            shareUsageData: false,
-            autoDeleteLogs: 'never',
-
-            // Clock Widget
-            clockEnabled: true,
-            clockPosition: 'top-right',
-            clockSize: 'medium',
-            clockShowSeconds: false,
-            clockShowDate: true,
-            clockShowTimezone: false,
-            clockStyle: 'modern',
-
-            // Settings Bobble Widget
-            bobbleEnabled: true,
-            bobblePosition: 'bottom-right',
-            bobbleSize: 'medium',
-            bobbleOpacity: 100,
-            bobbleAutoHide: false,
-
-            // Quick Actions
-            quickActions: ['settings', 'theme', 'notifications', 'refresh', 'logout']
-        };
-    }
-
-    /* ─── Settings I/O ──────────────────────────────────────── */
-    _loadSettings() {
-        try {
-            const stored = localStorage.getItem('dashboardSettings');
-            if (stored) return { ...this._defaults(), ...JSON.parse(stored) };
-        } catch (e) { console.error('[Settings] Parse error:', e); }
-        return this._defaults();
-    }
-
-    async saveSettings() {
-        localStorage.setItem('dashboardSettings', JSON.stringify(this.settings));
-        try {
-            await fetch('/api/user/settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': this._csrf() },
-                credentials: 'include',
-                body: JSON.stringify(this.settings)
-            });
-        } catch (e) { console.warn('[Settings] Server sync failed:', e); }
-        this._toast('Settings saved', 'success');
-    }
-
-    updateSetting(key, value) {
-        this.settings[key] = value;
-        localStorage.setItem('dashboardSettings', JSON.stringify(this.settings));
-
-        // Live-apply relevant setting
-        if (key.startsWith('clock'))       return this._applyClockSettings();
-        if (key.startsWith('bobble'))      return this._applyBobbleSettings();
-        if (key === 'theme')               return (this._applyTheme(), this._updateThemeBadge());
-        if (key === 'accentColor')         return this._applyAccentColor(value);
-        if (key === 'compactMode')         return document.body.classList.toggle('compact-mode', value);
-        if (key === 'animations')          return document.body.classList.toggle('no-animations', !value);
-        if (key === 'glassEffects')        return document.body.classList.toggle('no-glass', !value);
-        if (key === 'fontScale')           return (document.documentElement.style.fontSize = value + '%');
-        if (key === 'reduceMotion') {
-            document.body.classList.toggle('reduce-motion', value);
-            window.dispatchEvent(new CustomEvent('DLReduceMotion', { detail: { active: value } }));
-            return;
+    class SettingsPanel {
+        constructor() {
+            this.settings = appearance ? appearance.read() : { ...DEFAULTS };
+            this.draft = { ...this.settings };
+            this.activeTab = 'appearance';
+            this.lastTrigger = null;
+            this.modal = null;
+            this.guildStatistics = this._emptyStatisticsState();
+            this.deleteConfirmationOpen = false;
+            this._onKeydown = this._onKeydown.bind(this);
+            this._create();
         }
-        if (key === 'highContrast')        return document.body.classList.toggle('high-contrast', value);
-        if (key === 'largeText')           return document.body.classList.toggle('large-text', value);
 
-        this._applyAll();
-    }
-
-    /* ─── Initialization ─────────────────────────────────────── */
-    _init() {
-        if (this._initialized) return;
-        this._initialized = true;
-        this._createModal();
-        this._createBobble();
-        this._createClockWidget();
-        this._applyAll();
-
-        // System theme listener
-        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-            if (this.settings.theme === 'auto') this._applyTheme();
-        });
-
-        console.log('[SettingsPanel] v2.0 initialized');
-    }
-
-    /* ─── Modal Creation ─────────────────────────────────────── */
-    _createModal() {
-        const existing = document.getElementById('settingsModal');
-        if (existing) existing.remove();
-
-        const el = document.createElement('div');
-        el.className = 'sp-overlay';
-        el.id = 'settingsModal';
-        el.innerHTML = `
-        <div class="sp-modal">
-            <div class="sp-header">
-                <div class="sp-header-left">
-                    <div class="sp-logo"><i class="fas fa-cog"></i></div>
-                    <div>
-                        <h2>Settings</h2>
-                        <span class="sp-subtitle">Customize your DarkLock experience</span>
-                    </div>
-                </div>
-                <button class="sp-close" id="spClose" aria-label="Close settings">
-                    <i class="fas fa-times"></i>
-                </button>
-            </div>
-
-            <div class="sp-body">
-                <nav class="sp-sidebar">
-                    <button class="sp-nav active" data-tab="appearance"><i class="fas fa-palette"></i><span>Appearance</span></button>
-                    <button class="sp-nav" data-tab="account"><i class="fas fa-user-circle"></i><span>Account</span></button>
-                    <button class="sp-nav" data-tab="notifications"><i class="fas fa-bell"></i><span>Notifications</span></button>
-                    <button class="sp-nav" data-tab="security"><i class="fas fa-shield-alt"></i><span>Security</span></button>
-                    <button class="sp-nav" data-tab="accessibility"><i class="fas fa-universal-access"></i><span>Accessibility</span></button>
-                    <button class="sp-nav" data-tab="privacy"><i class="fas fa-user-secret"></i><span>Data & Privacy</span></button>
-                    <button class="sp-nav" data-tab="widgets"><i class="fas fa-th-large"></i><span>Widgets</span></button>
-                    <div class="sp-nav-divider"></div>
-                    <button class="sp-nav sp-nav-danger" id="spResetBtn"><i class="fas fa-undo"></i><span>Reset All</span></button>
-                </nav>
-
-                <div class="sp-content">
-                    ${this._tabAppearance()}
-                    ${this._tabAccount()}
-                    ${this._tabNotifications()}
-                    ${this._tabSecurity()}
-                    ${this._tabAccessibility()}
-                    ${this._tabPrivacy()}
-                    ${this._tabWidgets()}
-                </div>
-            </div>
-
-            <div class="sp-footer">
-                <div class="sp-footer-info"><i class="fas fa-info-circle"></i> Changes auto-apply. Click Save to sync across devices.</div>
-                <div class="sp-footer-actions">
-                    <button class="sp-btn sp-btn-ghost" id="spCancelBtn">Cancel</button>
-                    <button class="sp-btn sp-btn-primary" id="spSaveBtn"><i class="fas fa-check"></i> Save</button>
-                </div>
-            </div>
-        </div>`;
-
-        document.body.appendChild(el);
-
-        // Event Delegation
-        el.addEventListener('click', (e) => {
-            if (e.target === el) this.close();
-        });
-        document.getElementById('spClose').addEventListener('click', () => this.close());
-        document.getElementById('spCancelBtn').addEventListener('click', () => this.close());
-        document.getElementById('spSaveBtn').addEventListener('click', () => this.saveSettings());
-        document.getElementById('spResetBtn').addEventListener('click', () => this._resetToDefaults());
-
-        // Tab navigation
-        el.querySelectorAll('.sp-nav[data-tab]').forEach(btn => {
-            btn.addEventListener('click', () => this.switchTab(btn.dataset.tab));
-        });
-
-        // Escape key
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && el.classList.contains('active')) this.close();
-        });
-    }
-
-    /* ─── Tab HTML Generators ────────────────────────────────── */
-    _tabAppearance() {
-        return `
-        <div class="sp-tab active" id="tab-appearance">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-moon"></i> Theme</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Color Scheme</div><div class="sp-desc">Choose your preferred look</div></div>
-                    <span class="sp-badge" id="currentThemeBadge"><i class="fas fa-moon"></i> Dark</span>
-                </div>
-                <div class="sp-theme-grid">
-                    <div class="sp-theme-card ${this.settings.theme === 'dark' ? 'active' : ''}" data-theme="dark" onclick="window.settingsPanel.setTheme('dark')">
-                        <div class="sp-theme-preview sp-tp-dark"></div>
-                        <div class="sp-theme-name"><i class="fas fa-moon"></i> Dark</div>
-                    </div>
-                    <div class="sp-theme-card ${this.settings.theme === 'light' ? 'active' : ''}" data-theme="light" onclick="window.settingsPanel.setTheme('light')">
-                        <div class="sp-theme-preview sp-tp-light"></div>
-                        <div class="sp-theme-name"><i class="fas fa-sun"></i> Light</div>
-                    </div>
-                    <div class="sp-theme-card ${this.settings.theme === 'auto' ? 'active' : ''}" data-theme="auto" onclick="window.settingsPanel.setTheme('auto')">
-                        <div class="sp-theme-preview sp-tp-auto"></div>
-                        <div class="sp-theme-name"><i class="fas fa-wand-magic-sparkles"></i> Auto</div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-paint-brush"></i> Accent Color</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Primary Color</div><div class="sp-desc">Used for highlights and interactive elements</div></div>
-                    <div class="sp-color-group">
-                        <div class="sp-color-dot ${this.settings.accentColor === '#00d4ff' ? 'active' : ''}" style="background:#00d4ff" onclick="window.settingsPanel.setAccentColor('#00d4ff')"></div>
-                        <div class="sp-color-dot ${this.settings.accentColor === '#4ade80' ? 'active' : ''}" style="background:#4ade80" onclick="window.settingsPanel.setAccentColor('#4ade80')"></div>
-                        <div class="sp-color-dot ${this.settings.accentColor === '#3b82f6' ? 'active' : ''}" style="background:#3b82f6" onclick="window.settingsPanel.setAccentColor('#3b82f6')"></div>
-                        <div class="sp-color-dot ${this.settings.accentColor === '#8b5cf6' ? 'active' : ''}" style="background:#8b5cf6" onclick="window.settingsPanel.setAccentColor('#8b5cf6')"></div>
-                        <div class="sp-color-dot ${this.settings.accentColor === '#f59e0b' ? 'active' : ''}" style="background:#f59e0b" onclick="window.settingsPanel.setAccentColor('#f59e0b')"></div>
-                        <div class="sp-color-dot ${this.settings.accentColor === '#ef4444' ? 'active' : ''}" style="background:#ef4444" onclick="window.settingsPanel.setAccentColor('#ef4444')"></div>
-                        <div class="sp-color-dot ${this.settings.accentColor === '#ec4899' ? 'active' : ''}" style="background:#ec4899" onclick="window.settingsPanel.setAccentColor('#ec4899')"></div>
-                        <input type="color" class="sp-color-input" value="${this.settings.accentColor}" onchange="window.settingsPanel.setAccentColor(this.value)">
-                    </div>
-                </div>
-            </div>
-
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-sliders-h"></i> Display</div>
-                ${this._toggle('Compact Mode', 'Tighter spacing for dense layouts', 'compactMode')}
-                ${this._toggle('Animations', 'Smooth transitions and effects', 'animations')}
-                ${this._toggle('Glass Effects', 'Blur & transparency overlays', 'glassEffects')}
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Font Scale</div><div class="sp-desc">Adjust base text size (${this.settings.fontScale}%)</div></div>
-                    <input type="range" class="sp-range" min="80" max="130" step="5" value="${this.settings.fontScale}" oninput="window.settingsPanel.updateSetting('fontScale', parseInt(this.value)); this.closest('.sp-row').querySelector('.sp-desc').textContent='Adjust base text size ('+this.value+'%)'">
-                </div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Time Format</div><div class="sp-desc">Clock and timestamp display</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('timeFormat', this.value)">
-                        <option value="12hr" ${this.settings.timeFormat === '12hr' ? 'selected' : ''}>12 Hour (AM/PM)</option>
-                        <option value="24hr" ${this.settings.timeFormat === '24hr' ? 'selected' : ''}>24 Hour</option>
-                    </select>
-                </div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Date Format</div><div class="sp-desc">How dates appear on the dashboard</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('dateFormat', this.value)">
-                        <option value="MM/DD/YYYY" ${this.settings.dateFormat === 'MM/DD/YYYY' ? 'selected' : ''}>MM/DD/YYYY</option>
-                        <option value="DD/MM/YYYY" ${this.settings.dateFormat === 'DD/MM/YYYY' ? 'selected' : ''}>DD/MM/YYYY</option>
-                        <option value="YYYY-MM-DD" ${this.settings.dateFormat === 'YYYY-MM-DD' ? 'selected' : ''}>YYYY-MM-DD</option>
-                    </select>
-                </div>
-            </div>
-        </div>`;
-    }
-
-    _tabAccount() {
-        return `
-        <div class="sp-tab" id="tab-account">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-user"></i> Profile</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Display Name</div><div class="sp-desc">How you appear in logs and chats</div></div>
-                    <input type="text" class="sp-input" id="spDisplayName" placeholder="Your name" style="width:200px">
-                </div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Email</div><div class="sp-desc">For notifications (optional)</div></div>
-                    <input type="email" class="sp-input" id="spEmail" placeholder="email@example.com" style="width:250px">
-                </div>
-                <div class="sp-row" style="justify-content:flex-end">
-                    <button class="sp-btn sp-btn-primary" onclick="window.settingsPanel._updateProfile()"><i class="fas fa-save"></i> Update Profile</button>
-                </div>
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fab fa-discord"></i> Linked Discord</div>
-                <div class="sp-row">
-                    <div class="sp-row-info">
-                        <div class="sp-label" id="spLinkedDiscord">Loading...</div>
-                        <div class="sp-desc">Your connected Discord account</div>
-                    </div>
-                    <button class="sp-btn sp-btn-ghost" onclick="window.location.href='/auth/discord'"><i class="fas fa-sync"></i> Relink</button>
-                </div>
-            </div>
-        </div>`;
-    }
-
-    _tabNotifications() {
-        return `
-        <div class="sp-tab" id="tab-notifications">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-bell"></i> Alert Preferences</div>
-                ${this._toggle('Dashboard Alerts', 'Toast notifications for events', 'dashboardAlerts')}
-                ${this._toggle('Sound Effects', 'Play audio on alerts', 'soundEffects')}
-                ${this._toggle('Desktop Notifications', 'Browser push notifications', 'desktopNotifications', 'window.settingsPanel._requestNotifPerm(this)')}
-                ${this._toggle('Critical Only', 'Only high-severity alerts', 'criticalOnly')}
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-envelope"></i> Email Digest</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Frequency</div><div class="sp-desc">Periodic summary emails</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('emailDigest', this.value)">
-                        <option value="none" ${this.settings.emailDigest === 'none' ? 'selected' : ''}>Disabled</option>
-                        <option value="daily" ${this.settings.emailDigest === 'daily' ? 'selected' : ''}>Daily</option>
-                        <option value="weekly" ${this.settings.emailDigest === 'weekly' ? 'selected' : ''}>Weekly</option>
-                        <option value="monthly" ${this.settings.emailDigest === 'monthly' ? 'selected' : ''}>Monthly</option>
-                    </select>
-                </div>
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-map-marker-alt"></i> Toast Position</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Location</div><div class="sp-desc">Where toasts appear on screen</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('notificationPosition', this.value)">
-                        <option value="top-right" ${this.settings.notificationPosition === 'top-right' ? 'selected' : ''}>Top Right</option>
-                        <option value="top-left" ${this.settings.notificationPosition === 'top-left' ? 'selected' : ''}>Top Left</option>
-                        <option value="bottom-right" ${this.settings.notificationPosition === 'bottom-right' ? 'selected' : ''}>Bottom Right</option>
-                        <option value="bottom-left" ${this.settings.notificationPosition === 'bottom-left' ? 'selected' : ''}>Bottom Left</option>
-                    </select>
-                </div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Duration</div><div class="sp-desc">Seconds before auto-dismiss</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('notificationDuration', parseInt(this.value))">
-                        <option value="2" ${this.settings.notificationDuration === 2 ? 'selected' : ''}>2 seconds</option>
-                        <option value="3" ${this.settings.notificationDuration === 3 ? 'selected' : ''}>3 seconds</option>
-                        <option value="5" ${this.settings.notificationDuration === 5 ? 'selected' : ''}>5 seconds</option>
-                        <option value="10" ${this.settings.notificationDuration === 10 ? 'selected' : ''}>10 seconds</option>
-                    </select>
-                </div>
-            </div>
-        </div>`;
-    }
-
-    _tabSecurity() {
-        return `
-        <div class="sp-tab" id="tab-security">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-key"></i> Two-Factor Authentication</div>
-                <div class="sp-2fa-card" id="sp2faStatus">
-                    <div class="sp-2fa-icon"><i class="fas fa-shield-alt"></i></div>
-                    <div class="sp-2fa-info">
-                        <div class="sp-label">2FA Status</div>
-                        <div class="sp-desc">Loading...</div>
-                    </div>
-                    <button class="sp-btn sp-btn-primary" onclick="window.location.href='/setup-2fa'"><i class="fas fa-lock"></i> Manage 2FA</button>
-                </div>
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-clock"></i> Session Management</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Session Timeout</div><div class="sp-desc">Auto-logout after inactivity</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('sessionTimeout', parseInt(this.value))">
-                        <option value="15" ${this.settings.sessionTimeout === 15 ? 'selected' : ''}>15 minutes</option>
-                        <option value="30" ${this.settings.sessionTimeout === 30 ? 'selected' : ''}>30 minutes</option>
-                        <option value="60" ${this.settings.sessionTimeout === 60 ? 'selected' : ''}>1 hour</option>
-                        <option value="240" ${this.settings.sessionTimeout === 240 ? 'selected' : ''}>4 hours</option>
-                        <option value="0" ${this.settings.sessionTimeout === 0 ? 'selected' : ''}>Never</option>
-                    </select>
-                </div>
-                ${this._toggle('Require 2FA for Actions', 'Extra verification for bans and settings', 'require2FAForActions')}
-                ${this._toggle('Login Alerts', 'Notify on new device logins', 'loginAlerts')}
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-laptop"></i> Active Sessions</div>
-                <div id="spSessionList" class="sp-session-list">
-                    <div class="sp-loader"><i class="fas fa-spinner fa-spin"></i> Loading sessions...</div>
-                </div>
-                <button class="sp-btn sp-btn-danger" style="margin-top:12px" onclick="window.settingsPanel._revokeAll()">
-                    <i class="fas fa-sign-out-alt"></i> Sign Out All Other Sessions
-                </button>
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-history"></i> Login History</div>
-                <div id="spLoginHistory" class="sp-session-list">
-                    <div class="sp-loader"><i class="fas fa-spinner fa-spin"></i> Loading...</div>
-                </div>
-            </div>
-        </div>`;
-    }
-
-    _tabAccessibility() {
-        return `
-        <div class="sp-tab" id="tab-accessibility">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-universal-access"></i> Motion & Visual</div>
-                ${this._toggle('Reduce Motion', 'Minimize animations for comfort', 'reduceMotion')}
-                ${this._toggle('High Contrast', 'Stronger text/background contrast', 'highContrast')}
-                ${this._toggle('Large Text', 'Increase default font sizes', 'largeText')}
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-keyboard"></i> Input</div>
-                ${this._toggle('Keyboard Shortcuts', 'Enable hotkeys (Ctrl+, for settings)', 'keyboardShortcuts')}
-                ${this._toggle('Screen Reader Mode', 'Enhanced ARIA labels', 'screenReaderMode')}
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-info-circle"></i> Keyboard Shortcuts Reference</div>
-                <div class="sp-shortcuts-grid">
-                    <div class="sp-shortcut"><kbd>Ctrl</kbd> + <kbd>,</kbd><span>Open Settings</span></div>
-                    <div class="sp-shortcut"><kbd>Esc</kbd><span>Close Modal</span></div>
-                    <div class="sp-shortcut"><kbd>Ctrl</kbd> + <kbd>D</kbd><span>Toggle Dark Mode</span></div>
-                    <div class="sp-shortcut"><kbd>Ctrl</kbd> + <kbd>/</kbd><span>Search</span></div>
-                </div>
-            </div>
-        </div>`;
-    }
-
-    _tabPrivacy() {
-        return `
-        <div class="sp-tab" id="tab-privacy">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-chart-bar"></i> Usage & Analytics</div>
-                ${this._toggle('Audit My Actions', 'Log your dashboard activity', 'auditMyActions')}
-                ${this._toggle('Anonymous Analytics', 'Help improve DarkLock', 'analyticsOptIn')}
-                ${this._toggle('Share Usage Data', 'Contribute anonymous feature usage', 'shareUsageData')}
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-trash-alt"></i> Auto-Cleanup</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Auto-Delete Logs</div><div class="sp-desc">Automatically purge old activity logs</div></div>
-                    <select class="sp-select" onchange="window.settingsPanel.updateSetting('autoDeleteLogs', this.value)">
-                        <option value="never" ${this.settings.autoDeleteLogs === 'never' ? 'selected' : ''}>Never</option>
-                        <option value="30d" ${this.settings.autoDeleteLogs === '30d' ? 'selected' : ''}>After 30 days</option>
-                        <option value="90d" ${this.settings.autoDeleteLogs === '90d' ? 'selected' : ''}>After 90 days</option>
-                        <option value="1y" ${this.settings.autoDeleteLogs === '1y' ? 'selected' : ''}>After 1 year</option>
-                    </select>
-                </div>
-            </div>
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-database"></i> Your Data</div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Export All Data</div><div class="sp-desc">Download everything we store about you</div></div>
-                    <button class="sp-btn sp-btn-ghost" onclick="window.location.href='/api/user/export'"><i class="fas fa-download"></i> Export</button>
-                </div>
-                <div class="sp-row">
-                    <div class="sp-row-info"><div class="sp-label">Delete All Data</div><div class="sp-desc">Permanently erase your data — cannot be undone</div></div>
-                    <button class="sp-btn sp-btn-danger" onclick="window.settingsPanel._deleteData()"><i class="fas fa-trash"></i> Delete</button>
-                </div>
-            </div>
-        </div>`;
-    }
-
-    _tabWidgets() {
-        return `
-        <div class="sp-tab" id="tab-widgets">
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-clock"></i> Clock Widget</div>
-                ${this._toggle('Enable Clock', 'Show a customizable clock overlay', 'clockEnabled')}
-                <div class="sp-widget-opts" id="spClockOpts" style="display:${this.settings.clockEnabled ? 'block' : 'none'}">
-                    <div class="sp-row">
-                        <div class="sp-row-info"><div class="sp-label">Position</div></div>
-                        <select class="sp-select" onchange="window.settingsPanel.updateSetting('clockPosition', this.value)">
-                            <option value="top-left" ${this.settings.clockPosition === 'top-left' ? 'selected' : ''}>Top Left</option>
-                            <option value="top-center" ${this.settings.clockPosition === 'top-center' ? 'selected' : ''}>Top Center</option>
-                            <option value="top-right" ${this.settings.clockPosition === 'top-right' ? 'selected' : ''}>Top Right</option>
-                            <option value="bottom-left" ${this.settings.clockPosition === 'bottom-left' ? 'selected' : ''}>Bottom Left</option>
-                            <option value="bottom-center" ${this.settings.clockPosition === 'bottom-center' ? 'selected' : ''}>Bottom Center</option>
-                            <option value="bottom-right" ${this.settings.clockPosition === 'bottom-right' ? 'selected' : ''}>Bottom Right</option>
-                        </select>
-                    </div>
-                    <div class="sp-row">
-                        <div class="sp-row-info"><div class="sp-label">Size</div></div>
-                        <select class="sp-select" onchange="window.settingsPanel.updateSetting('clockSize', this.value)">
-                            <option value="tiny" ${this.settings.clockSize === 'tiny' ? 'selected' : ''}>Tiny</option>
-                            <option value="small" ${this.settings.clockSize === 'small' ? 'selected' : ''}>Small</option>
-                            <option value="medium" ${this.settings.clockSize === 'medium' ? 'selected' : ''}>Medium</option>
-                            <option value="large" ${this.settings.clockSize === 'large' ? 'selected' : ''}>Large</option>
-                            <option value="xlarge" ${this.settings.clockSize === 'xlarge' ? 'selected' : ''}>Extra Large</option>
-                        </select>
-                    </div>
-                    <div class="sp-row">
-                        <div class="sp-row-info"><div class="sp-label">Style</div></div>
-                        <select class="sp-select" onchange="window.settingsPanel.updateSetting('clockStyle', this.value)">
-                            <option value="minimal" ${this.settings.clockStyle === 'minimal' ? 'selected' : ''}>Minimal</option>
-                            <option value="modern" ${this.settings.clockStyle === 'modern' ? 'selected' : ''}>Modern</option>
-                            <option value="classic" ${this.settings.clockStyle === 'classic' ? 'selected' : ''}>Classic</option>
-                            <option value="neon" ${this.settings.clockStyle === 'neon' ? 'selected' : ''}>Neon Glow</option>
-                            <option value="glassmorphic" ${this.settings.clockStyle === 'glassmorphic' ? 'selected' : ''}>Glass</option>
-                        </select>
-                    </div>
-                    ${this._toggle('Show Seconds', 'Display seconds in time', 'clockShowSeconds')}
-                    ${this._toggle('Show Date', 'Show current date', 'clockShowDate')}
-                    ${this._toggle('Show Timezone', 'Show timezone info', 'clockShowTimezone')}
-                </div>
-            </div>
-
-            <div class="sp-section">
-                <div class="sp-section-header"><i class="fas fa-cog"></i> Settings Button</div>
-                ${this._toggle('Enable Settings Button', 'Floating gear icon', 'bobbleEnabled')}
-                <div class="sp-widget-opts" id="spBobbleOpts" style="display:${this.settings.bobbleEnabled ? 'block' : 'none'}">
-                    <div class="sp-row">
-                        <div class="sp-row-info"><div class="sp-label">Position</div></div>
-                        <select class="sp-select" onchange="window.settingsPanel.updateSetting('bobblePosition', this.value)">
-                            <option value="top-left" ${this.settings.bobblePosition === 'top-left' ? 'selected' : ''}>Top Left</option>
-                            <option value="top-right" ${this.settings.bobblePosition === 'top-right' ? 'selected' : ''}>Top Right</option>
-                            <option value="bottom-left" ${this.settings.bobblePosition === 'bottom-left' ? 'selected' : ''}>Bottom Left</option>
-                            <option value="bottom-right" ${this.settings.bobblePosition === 'bottom-right' ? 'selected' : ''}>Bottom Right</option>
-                        </select>
-                    </div>
-                    <div class="sp-row">
-                        <div class="sp-row-info"><div class="sp-label">Size</div></div>
-                        <select class="sp-select" onchange="window.settingsPanel.updateSetting('bobbleSize', this.value)">
-                            <option value="small" ${this.settings.bobbleSize === 'small' ? 'selected' : ''}>Small</option>
-                            <option value="medium" ${this.settings.bobbleSize === 'medium' ? 'selected' : ''}>Medium</option>
-                            <option value="large" ${this.settings.bobbleSize === 'large' ? 'selected' : ''}>Large</option>
-                        </select>
-                    </div>
-                    <div class="sp-row">
-                        <div class="sp-row-info"><div class="sp-label">Opacity</div><div class="sp-desc">${this.settings.bobbleOpacity}%</div></div>
-                        <input type="range" class="sp-range" min="20" max="100" value="${this.settings.bobbleOpacity}" oninput="window.settingsPanel.updateSetting('bobbleOpacity', parseInt(this.value)); this.closest('.sp-row').querySelector('.sp-desc').textContent=this.value+'%'">
-                    </div>
-                    ${this._toggle('Auto-Hide', 'Fade when not hovering', 'bobbleAutoHide')}
-                </div>
-            </div>
-        </div>`;
-    }
-
-    /* ─── Reusable Toggle Generator ──────────────────────────── */
-    _toggle(label, desc, key, customOnchange) {
-        const onchange = customOnchange || `window.settingsPanel.updateSetting('${key}', this.checked)`;
-        // Special handling for widget sub-options visibility
-        let extra = '';
-        if (key === 'clockEnabled') extra = `;var o=document.getElementById('spClockOpts');if(o)o.style.display=this.checked?'block':'none'`;
-        if (key === 'bobbleEnabled') extra = `;var o=document.getElementById('spBobbleOpts');if(o)o.style.display=this.checked?'block':'none'`;
-
-        return `
-        <div class="sp-row">
-            <div class="sp-row-info"><div class="sp-label">${label}</div><div class="sp-desc">${desc}</div></div>
-            <label class="sp-toggle">
-                <input type="checkbox" ${this.settings[key] ? 'checked' : ''} onchange="${onchange}${extra}">
-                <span class="sp-toggle-track"><span class="sp-toggle-thumb"></span></span>
-            </label>
-        </div>`;
-    }
-
-    /* ─── Open / Close ───────────────────────────────────────── */
-    open() {
-        const modal = document.getElementById('settingsModal');
-        if (!modal) return;
-        modal.classList.add('active');
-        this._loadAccountInfo();
-        this._check2FA();
-        this._loadSessions();
-        this._loadLoginHistory();
-    }
-
-    close() {
-        const modal = document.getElementById('settingsModal');
-        if (modal) modal.classList.remove('active');
-    }
-
-    switchTab(tabId) {
-        const modal = document.getElementById('settingsModal');
-        if (!modal) return;
-        modal.querySelectorAll('.sp-nav[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
-        modal.querySelectorAll('.sp-tab').forEach(t => t.classList.toggle('active', t.id === `tab-${tabId}`));
-        this.activeTab = tabId;
-    }
-
-    /* ─── Theme & Accent ─────────────────────────────────────── */
-    setTheme(theme) {
-        this.settings.theme = theme;
-        localStorage.setItem('dashboardSettings', JSON.stringify(this.settings));
-        document.querySelectorAll('.sp-theme-card').forEach(c => c.classList.toggle('active', c.dataset.theme === theme));
-        this._applyTheme();
-        this._updateThemeBadge();
-    }
-
-    _applyTheme() {
-        let t = this.settings.theme;
-        if (t === 'auto') {
-            if (window.GuardianTheme) { window.GuardianTheme.refresh(); return; }
-            t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        }
-        document.documentElement.setAttribute('data-theme', t);
-        // Strip any previously-applied seasonal theme classes.
-        const seasonalSuffix = '-mode';
-        [...document.body.classList].forEach(cls => {
-            if (cls.endsWith(seasonalSuffix)) document.body.classList.remove(cls);
-        });
-    }
-
-    _updateThemeBadge() {
-        const badge = document.getElementById('currentThemeBadge');
-        if (!badge) return;
-        const map = { dark: ['fa-moon', 'Dark'], light: ['fa-sun', 'Light'], auto: ['fa-wand-magic-sparkles', 'Auto'] };
-        const [icon, name] = map[this.settings.theme] || map.dark;
-        badge.innerHTML = `<i class="fas ${icon}"></i> ${name}`;
-    }
-
-    setAccentColor(color) {
-        this.settings.accentColor = color;
-        localStorage.setItem('dashboardSettings', JSON.stringify(this.settings));
-        this._applyAccentColor(color);
-        const inp = document.querySelector('.sp-color-input');
-        if (inp) inp.value = color;
-        document.querySelectorAll('.sp-color-dot').forEach(d => {
-            d.classList.toggle('active', d.style.background === color || d.style.backgroundColor === color);
-        });
-    }
-
-    // Apply the accent color to every CSS variable the dashboard reads from.
-    // Previously only --cyber-accent was set, so --ds-primary / --color-primary
-    // never updated and the color picker appeared to do nothing on most pages.
-    _applyAccentColor(color) {
-        const root = document.documentElement.style;
-        root.setProperty('--cyber-accent', color);
-        root.setProperty('--color-primary', color);
-        root.setProperty('--ds-primary', color);
-        root.setProperty('--ds-accent', color);
-    }
-
-    /* ─── Apply All Settings ─────────────────────────────────── */
-    _applyAll() {
-        this._applyTheme();
-        this._updateThemeBadge();
-        this._applyAccentColor(this.settings.accentColor);
-        document.body.classList.toggle('compact-mode', this.settings.compactMode);
-        document.body.classList.toggle('no-animations', !this.settings.animations);
-        document.body.classList.toggle('no-glass', !this.settings.glassEffects);
-        document.body.classList.toggle('reduce-motion', this.settings.reduceMotion);
-        window.dispatchEvent(new CustomEvent('DLReduceMotion', { detail: { active: !!this.settings.reduceMotion } }));
-        document.body.classList.toggle('high-contrast', this.settings.highContrast);
-        document.body.classList.toggle('large-text', this.settings.largeText);
-        if (this.settings.fontScale !== 100) document.documentElement.style.fontSize = this.settings.fontScale + '%';
-        this._applyClockSettings();
-        this._applyBobbleSettings();
-    }
-
-    /* ─── Clock Widget ───────────────────────────────────────── */
-    _createClockWidget() {
-        const old = document.getElementById('dashboardClock');
-        if (old) old.remove();
-        if (this._clockInterval) { clearInterval(this._clockInterval); this._clockInterval = null; }
-
-        const clock = document.createElement('div');
-        clock.className = 'dashboard-clock';
-        clock.id = 'dashboardClock';
-        clock.innerHTML = `<div class="clock-time" id="clockTime">00:00</div><div class="clock-date" id="clockDate"></div><div class="clock-timezone" id="clockTimezone"></div>`;
-        document.body.appendChild(clock);
-
-        this._updateClock();
-        this._clockInterval = setInterval(() => this._updateClock(), 1000);
-    }
-
-    _updateClock() {
-        const timeEl = document.getElementById('clockTime');
-        const dateEl = document.getElementById('clockDate');
-        const tzEl   = document.getElementById('clockTimezone');
-        if (!timeEl) return;
-
-        const now = new Date();
-        let h = now.getHours(), m = now.getMinutes(), s = now.getSeconds(), ampm = '';
-
-        if (this.settings.timeFormat === '12hr') {
-            ampm = h >= 12 ? ' PM' : ' AM';
-            h = h % 12 || 12;
-        }
-        const pad = n => String(n).padStart(2, '0');
-        timeEl.textContent = this.settings.clockShowSeconds
-            ? `${pad(h)}:${pad(m)}:${pad(s)}${ampm}`
-            : `${pad(h)}:${pad(m)}${ampm}`;
-
-        if (this.settings.clockShowDate && dateEl) {
-            const day = now.getDate(), month = now.getMonth() + 1, year = now.getFullYear();
-            const wd = now.toLocaleDateString('en-US', { weekday: 'short' });
-            const fmts = {
-                'DD/MM/YYYY': `${wd}, ${pad(day)}/${pad(month)}/${year}`,
-                'YYYY-MM-DD': `${wd}, ${year}-${pad(month)}-${pad(day)}`,
-                'MM/DD/YYYY': `${wd}, ${pad(month)}/${pad(day)}/${year}`
+        _emptyStatisticsState() {
+            return {
+                guildId: null,
+                loaded: false,
+                loading: false,
+                disabled: false,
+                savedDisabled: false,
+                dirty: false,
+                error: ''
             };
-            dateEl.textContent = fmts[this.settings.dateFormat] || fmts['MM/DD/YYYY'];
-            dateEl.style.display = 'block';
-        } else if (dateEl) dateEl.style.display = 'none';
-
-        if (this.settings.clockShowTimezone && tzEl) {
-            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-            const off = now.getTimezoneOffset();
-            const oh = Math.abs(Math.floor(off / 60)), om = Math.abs(off % 60);
-            tzEl.textContent = `${tz} (UTC${off <= 0 ? '+' : '-'}${oh}:${pad(om)})`;
-            tzEl.style.display = 'block';
-        } else if (tzEl) tzEl.style.display = 'none';
-    }
-
-    _applyClockSettings() {
-        const c = document.getElementById('dashboardClock');
-        if (!c) return;
-        c.style.display = this.settings.clockEnabled ? 'flex' : 'none';
-        c.className = 'dashboard-clock';
-        c.classList.add(`clock-${this.settings.clockPosition}`, `clock-${this.settings.clockSize}`, `clock-style-${this.settings.clockStyle}`);
-    }
-
-    /* ─── Settings Bobble ────────────────────────────────────── */
-    _createBobble() {
-        const old = document.getElementById('settingsBobble');
-        if (old) old.remove();
-
-        const b = document.createElement('div');
-        b.className = 'sp-bobble';
-        b.id = 'settingsBobble';
-        b.innerHTML = `<i class="fas fa-cog"></i><span class="sp-bobble-tip">Settings</span>`;
-
-        // Restore position
-        const saved = localStorage.getItem('settingsBobblePosition');
-        if (saved) {
-            try {
-                const pos = JSON.parse(saved);
-                b.style.top = pos.top; b.style.left = pos.left; b.style.right = 'auto';
-            } catch(e) {}
         }
 
-        b.addEventListener('click', (e) => {
-            if (!b.classList.contains('was-dragged')) this.open();
-            b.classList.remove('was-dragged');
-        });
-
-        this._makeDraggable(b);
-        document.body.appendChild(b);
-        this._applyBobbleSettings();
-
-        // Re-clamp on resize
-        window.addEventListener('resize', () => this._clampBobble(b));
-    }
-
-    _applyBobbleSettings() {
-        const b = document.getElementById('settingsBobble');
-        if (!b) return;
-        b.style.display = this.settings.bobbleEnabled ? 'flex' : 'none';
-
-        // Only apply corner position if no saved drag position
-        if (!localStorage.getItem('settingsBobblePosition')) {
-            b.style.top = ''; b.style.bottom = ''; b.style.left = ''; b.style.right = '';
-            const pos = this.settings.bobblePosition;
-            if (pos.includes('top')) b.style.top = '20px'; else b.style.bottom = '20px';
-            if (pos.includes('left')) b.style.left = '20px'; else b.style.right = '20px';
+        _create() {
+            this.modal = document.createElement('div');
+            this.modal.className = 'sp-overlay';
+            this.modal.id = 'settingsModal';
+            this.modal.setAttribute('aria-hidden', 'true');
+            this.modal.innerHTML = '<section class="sp-modal" role="dialog" aria-modal="true" aria-labelledby="spTitle"></section>';
+            document.body.appendChild(this.modal);
+            this.modal.addEventListener('click', event => {
+                if (event.target === this.modal) this.close();
+            });
+            document.addEventListener('keydown', this._onKeydown);
         }
 
-        b.className = 'sp-bobble';
-        b.classList.add(`bobble-${this.settings.bobbleSize}`);
-        b.style.opacity = this.settings.bobbleOpacity / 100;
-        b.classList.toggle('bobble-auto-hide', this.settings.bobbleAutoHide);
-    }
+        _render() {
+            const safe = appearance ? appearance.normalize(this.draft) : { ...this.draft };
+            const root = this.modal.querySelector('.sp-modal');
+            root.innerHTML = `
+                <header class="sp-header">
+                    <div>
+                        <h2 id="spTitle">Settings</h2>
+                        <p>Personal dashboard preferences</p>
+                    </div>
+                    <button class="sp-icon-button" type="button" data-action="close" aria-label="Close settings"><i class="fas fa-times"></i></button>
+                </header>
+                <div class="sp-body">
+                    <nav class="sp-sidebar" aria-label="Settings sections">
+                        ${this._nav('appearance', 'Appearance', 'fa-palette')}
+                        ${this._nav('accessibility', 'Accessibility', 'fa-universal-access')}
+                        ${this._nav('notifications', 'Notifications', 'fa-bell')}
+                        ${this._nav('account', 'Account', 'fa-user')}
+                        ${this._nav('security', 'Security', 'fa-shield-halved')}
+                        ${this._nav('privacy', 'Data and Privacy', 'fa-user-shield')}
+                    </nav>
+                    <div class="sp-content" tabindex="-1">
+                        ${this._appearanceTab(safe)}
+                        ${this._accessibilityTab(safe)}
+                        ${this._notificationsTab(safe)}
+                        ${this._accountTab()}
+                        ${this._securityTab()}
+                        ${this._privacyTab()}
+                    </div>
+                </div>
+                <footer class="sp-footer">
+                    <span class="sp-save-status" aria-live="polite"></span>
+                    <div class="sp-footer-actions">
+                        <button class="sp-btn sp-btn-secondary" type="button" data-action="reset">Reset</button>
+                        <button class="sp-btn sp-btn-secondary" type="button" data-action="cancel">Cancel</button>
+                        <button class="sp-btn sp-btn-primary" type="button" data-action="save">Save changes</button>
+                    </div>
+                </footer>`;
+            this._bindEvents();
+            this._showTab(this.activeTab);
+        }
 
-    _makeDraggable(el) {
-        let dragging = false, moved = false, sx, sy, sl, st;
+        _nav(id, label, icon) {
+            return `<button class="sp-nav" type="button" data-tab="${id}"><i class="fas ${icon}" aria-hidden="true"></i><span>${label}</span></button>`;
+        }
 
-        const down = (e) => {
-            if (e.target.closest('.sp-bobble-tip')) return;
-            dragging = true; moved = false;
-            el.classList.add('dragging');
-            const r = el.getBoundingClientRect();
-            sx = e.clientX || e.touches?.[0]?.clientX;
-            sy = e.clientY || e.touches?.[0]?.clientY;
-            sl = r.left; st = r.top;
-            e.preventDefault();
-        };
-        const move = (e) => {
-            if (!dragging) return;
-            const cx = e.clientX || e.touches?.[0]?.clientX, cy = e.clientY || e.touches?.[0]?.clientY;
-            if (Math.abs(cx - sx) > 5 || Math.abs(cy - sy) > 5) moved = true;
-            let nl = Math.max(0, Math.min(sl + cx - sx, window.innerWidth - el.offsetWidth));
-            let nt = Math.max(0, Math.min(st + cy - sy, window.innerHeight - el.offsetHeight));
-            el.style.left = nl + 'px'; el.style.top = nt + 'px'; el.style.right = 'auto';
-        };
-        const up = () => {
-            if (!dragging) return;
-            dragging = false; el.classList.remove('dragging');
-            if (moved) {
-                el.classList.add('was-dragged');
-                localStorage.setItem('settingsBobblePosition', JSON.stringify({ left: el.style.left, top: el.style.top }));
-            }
-        };
+        _section(title, description, content) {
+            return `<section class="sp-section"><div class="sp-section-heading"><h3>${title}</h3>${description ? `<p>${description}</p>` : ''}</div>${content}</section>`;
+        }
 
-        el.addEventListener('mousedown', down);
-        el.addEventListener('touchstart', down, { passive: false });
-        document.addEventListener('mousemove', move);
-        document.addEventListener('touchmove', move, { passive: false });
-        document.addEventListener('mouseup', up);
-        document.addEventListener('touchend', up);
-    }
+        _setting(label, description, control) {
+            return `<div class="sp-row"><div><div class="sp-label">${label}</div><div class="sp-desc">${description}</div></div>${control}</div>`;
+        }
 
-    _clampBobble(b) {
-        if (!b) return;
-        const max_l = window.innerWidth - b.offsetWidth - 10, max_t = window.innerHeight - b.offsetHeight - 10;
-        let l = parseInt(b.style.left) || 10, t = parseInt(b.style.top) || 10;
-        b.style.left = Math.max(10, Math.min(l, max_l)) + 'px';
-        b.style.top = Math.max(10, Math.min(t, max_t)) + 'px';
-    }
+        _toggle(key, label, description, value) {
+            return this._setting(label, description, `<label class="sp-toggle"><input type="checkbox" data-setting="${key}" aria-label="${label}" ${value ? 'checked' : ''}><span aria-hidden="true"></span></label>`);
+        }
 
-    /* ─── Account Methods ────────────────────────────────────── */
-    async _loadAccountInfo() {
-        try {
-            const res = await fetch('/api/auth/me', { credentials: 'include' });
-            if (res.ok) {
-                const user = await res.json();
-                const ld = document.getElementById('spLinkedDiscord');
-                if (ld) ld.textContent = user.username || 'Not linked';
-                const dn = document.getElementById('spDisplayName');
-                if (dn) dn.value = user.displayName || user.username || '';
-            }
-        } catch(e) { console.warn('[Settings] Account load failed:', e); }
+        _appearanceTab(settings) {
+            const themes = [
+                ['dark', 'Dark', 'Deep security-focused surfaces'],
+                ['light', 'Light', 'High-legibility light surfaces'],
+                ['system', 'System', 'Follow your device preference']
+            ];
+            const accents = appearance ? appearance.accents : ['#4f7cff'];
+            const accentNames = { '#4f7cff': 'Blue', '#22a06b': 'Green', '#0f9fd6': 'Cyan', '#c47a16': 'Amber', '#c13c4a': 'Red' };
+            return `<div class="sp-tab" data-panel="appearance">
+                ${this._section('Appearance', 'Applied to every DarkLock dashboard page after saving.', `
+                    <div class="sp-choice-grid">${themes.map(([id, label, description]) => `<button class="sp-choice ${settings.theme === id ? 'is-selected' : ''}" type="button" data-theme="${id}"><strong>${label}</strong><span>${description}</span></button>`).join('')}</div>
+                `)}
+                ${this._section('Accent color', 'Used for selected navigation, primary actions, and focus states.', `
+                    <div class="sp-accent-list">${accents.map(color => `<button class="sp-accent ${settings.accentColor === color ? 'is-selected' : ''}" type="button" data-accent="${color}" aria-label="Use ${accentNames[color] || 'accent'}"><span style="background:${color}"></span>${accentNames[color] || color}</button>`).join('')}</div>
+                `)}
+                ${this._section('Layout', '', `
+                    ${this._toggle('compactMode', 'Compact layout', 'Use denser spacing in tables and configuration pages.', settings.compactMode)}
+                    <div class="sp-row"><div><div class="sp-label">Text size</div><div class="sp-desc">Sets the base text size for the dashboard.</div></div><select class="sp-select" data-setting="fontScale"><option value="90" ${settings.fontScale === 90 ? 'selected' : ''}>Small</option><option value="100" ${settings.fontScale === 100 ? 'selected' : ''}>Default</option><option value="110" ${settings.fontScale === 110 ? 'selected' : ''}>Large</option><option value="120" ${settings.fontScale === 120 ? 'selected' : ''}>Extra large</option></select></div>
+                `)}
+            </div>`;
+        }
 
-        try {
-            const res = await fetch('/api/user/profile', { credentials: 'include' });
-            if (res.ok) {
-                const data = await res.json();
-                if (data.success && data.profile) {
-                    const dn = document.getElementById('spDisplayName');
-                    const em = document.getElementById('spEmail');
-                    const ld = document.getElementById('spLinkedDiscord');
-                    if (dn && data.profile.displayName) dn.value = data.profile.displayName;
-                    if (em && data.profile.email) em.value = data.profile.email;
-                    if (ld && data.profile.discordId) ld.textContent = `${data.profile.username} (${data.profile.discordId})`;
+        _accessibilityTab(settings) {
+            return `<div class="sp-tab" data-panel="accessibility">
+                ${this._section('Accessibility', 'These controls apply across dashboard pages.', `
+                    ${this._toggle('reduceMotion', 'Reduce motion', 'Turn off non-essential visual motion.', settings.reduceMotion)}
+                    ${this._toggle('highContrast', 'High contrast', 'Increase border and text contrast.', settings.highContrast)}
+                `)}
+            </div>`;
+        }
+
+        _notificationsTab(settings) {
+            return `<div class="sp-tab" data-panel="notifications">
+                ${this._section('Dashboard alerts', 'Controls notifications created by the DarkLock dashboard.', `
+                    ${this._toggle('dashboardAlerts', 'Dashboard alerts', 'Show confirmation and error notifications in the dashboard.', settings.dashboardAlerts)}
+                    ${this._toggle('desktopNotifications', 'Desktop notifications', 'Request browser permission for desktop alerts.', settings.desktopNotifications)}
+                `)}
+            </div>`;
+        }
+
+        _accountTab() {
+            return `<div class="sp-tab" data-panel="account">
+                ${this._section('Linked account', 'Dashboard access uses your authenticated Discord identity.', `
+                    <div class="sp-row"><div><div class="sp-label" id="spLinkedDiscord">Loading account...</div><div class="sp-desc">Discord account currently linked to this dashboard session.</div></div><a class="sp-btn sp-btn-secondary" href="/auth/discord">Relink Discord</a></div>
+                    <div class="sp-row"><div><div class="sp-label">Sign out</div><div class="sp-desc">End this dashboard session on this browser.</div></div><a class="sp-btn sp-btn-secondary" href="/logout">Sign out</a></div>
+                `)}
+            </div>`;
+        }
+
+        _securityTab() {
+            return `<div class="sp-tab" data-panel="security">
+                ${this._section('Account security', 'DarkLock does not duplicate controls that belong to your Discord account.', `
+                    <div class="sp-row"><div><div class="sp-label">Authenticated dashboard session</div><div class="sp-desc">Protected dashboard APIs require your signed-in session and permission checks.</div></div><a class="sp-btn sp-btn-secondary" href="/auth/discord">Reauthenticate</a></div>
+                    <div class="sp-row"><div><div class="sp-label">Discord security</div><div class="sp-desc">Review authorized apps and account security directly in Discord.</div></div><a class="sp-btn sp-btn-secondary" href="https://discord.com/settings/authorized-apps" target="_blank" rel="noopener noreferrer">Open Discord <i class="fas fa-arrow-up-right-from-square" aria-hidden="true"></i></a></div>
+                `)}
+            </div>`;
+        }
+
+        _privacyTab() {
+            const statistics = this.guildStatistics;
+            const selectedGuildId = this._selectedGuildId();
+            let statisticsDescription = 'Select a server to manage its statistics preference.';
+            if (statistics.loading) statisticsDescription = 'Loading this server\'s statistics preference...';
+            else if (statistics.error) statisticsDescription = 'Statistics preference is unavailable. Try again.';
+            else if (statistics.loaded) statisticsDescription = statistics.disabled
+                ? 'Optional server statistics are paused.'
+                : 'Optional server statistics are currently collected for charts and trends.';
+            const deleteConfirmation = this.deleteConfirmationOpen ? `
+                <div class="sp-delete-confirmation" role="group" aria-labelledby="spDeleteTitle">
+                    <h4 id="spDeleteTitle">Confirm dashboard data deletion</h4>
+                    <p>Type <strong>DELETE</strong> to confirm. This action cannot be undone.</p>
+                    <label class="sp-delete-label" for="spDeleteConfirm">Confirmation</label>
+                    <input class="sp-input" id="spDeleteConfirm" data-delete-confirm autocomplete="off" spellcheck="false">
+                    <div class="sp-inline-actions">
+                        <button class="sp-btn sp-btn-secondary" type="button" data-action="delete-cancel">Cancel</button>
+                        <button class="sp-btn sp-btn-danger" type="button" data-action="delete-confirm" disabled>Permanently delete</button>
+                    </div>
+                    <div class="sp-delete-status" data-delete-status aria-live="polite"></div>
+                </div>` : '';
+
+            return `<div class="sp-tab" data-panel="privacy">
+                ${this._section('Server statistics', 'This preference applies only to the selected server.', `
+                    <div class="sp-row ${statistics.error ? 'sp-row-error' : ''}">
+                        <div>
+                            <div class="sp-label">Do not collect server statistics</div>
+                            <div class="sp-desc" id="spStatisticsStatus">${statisticsDescription}</div>
+                        </div>
+                        <label class="sp-toggle">
+                            <input type="checkbox" data-statistics-disabled
+                                ${statistics.disabled ? 'checked' : ''}
+                                ${!selectedGuildId || !statistics.loaded ? 'disabled' : ''}
+                                aria-label="Do not collect server statistics"
+                                aria-describedby="spStatisticsStatus spStatisticsWarning">
+                            <span aria-hidden="true"></span>
+                        </label>
+                    </div>
+                    <div class="sp-warning ${statistics.disabled ? 'is-visible' : ''}" id="spStatisticsWarning" role="note">
+                        <i class="fas fa-triangle-exclamation" aria-hidden="true"></i>
+                        <span>Turning this on disables optional server statistics and may make charts, trends, and analytics unavailable. Security logs and required moderation records may still be kept for safety and abuse prevention.</span>
+                    </div>
+                `)}
+                ${this._section('Your data', 'Export or delete data using the protected account endpoints.', `
+                    <div class="sp-row"><div><div class="sp-label">Export your data</div><div class="sp-desc">Download account data available to this dashboard.</div></div><a class="sp-btn sp-btn-secondary" href="/api/user/export">Export</a></div>
+                    <div class="sp-row sp-danger-row"><div><div class="sp-label">Delete your data</div><div class="sp-desc">This cannot be undone and signs you out.</div></div><button class="sp-btn sp-btn-danger" type="button" data-action="delete-data" aria-expanded="${this.deleteConfirmationOpen}">Delete data</button></div>
+                    ${deleteConfirmation}
+                `)}
+            </div>`;
+        }
+
+        _bindEvents() {
+            this.modal.querySelectorAll('[data-tab]').forEach(button => button.addEventListener('click', () => this._showTab(button.dataset.tab)));
+            this.modal.querySelectorAll('[data-theme]').forEach(button => button.addEventListener('click', () => {
+                this.draft.theme = button.dataset.theme;
+                this._render();
+            }));
+            this.modal.querySelectorAll('[data-accent]').forEach(button => button.addEventListener('click', () => {
+                this.draft.accentColor = button.dataset.accent;
+                this._render();
+            }));
+            this.modal.querySelectorAll('[data-setting]').forEach(control => control.addEventListener('change', async event => {
+                const key = event.currentTarget.dataset.setting;
+                const value = event.currentTarget.type === 'checkbox' ? event.currentTarget.checked : Number(event.currentTarget.value);
+                if (key === 'desktopNotifications' && value && 'Notification' in window) {
+                    const permission = await Notification.requestPermission();
+                    this.draft[key] = permission === 'granted';
+                    if (permission !== 'granted') this._toast('Browser permission was not granted.', 'error');
+                    this._render();
+                    return;
                 }
-            }
-        } catch(e) {}
-    }
-
-    async _updateProfile() {
-        const dn = document.getElementById('spDisplayName')?.value?.trim();
-        const em = document.getElementById('spEmail')?.value?.trim();
-        try {
-            const res = await fetch('/api/user/profile', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': this._csrf() },
-                credentials: 'include',
-                body: JSON.stringify({ displayName: dn, email: em })
+                this.draft[key] = value;
+            }));
+            this.modal.querySelector('[data-statistics-disabled]')?.addEventListener('change', event => {
+                this.guildStatistics.disabled = event.currentTarget.checked;
+                this.guildStatistics.dirty = this.guildStatistics.disabled !== this.guildStatistics.savedDisabled;
+                this.modal.querySelector('#spStatisticsWarning')?.classList.toggle('is-visible', this.guildStatistics.disabled);
+                const status = this.modal.querySelector('#spStatisticsStatus');
+                if (status) status.textContent = this.guildStatistics.disabled
+                    ? 'Optional server statistics will be paused after you save.'
+                    : 'Optional server statistics will be collected after you save.';
             });
-            this._toast(res.ok ? 'Profile updated!' : 'Update failed', res.ok ? 'success' : 'error');
-        } catch(e) { this._toast('Update failed', 'error'); }
-    }
-
-    /* ─── 2FA ────────────────────────────────────────────────── */
-    async _check2FA() {
-        try {
-            const res = await fetch('/api/2fa/discord/status', { credentials: 'include' });
-            if (!res.ok) return;
-            const data = await res.json();
-            const card = document.getElementById('sp2faStatus');
-            if (!card) return;
-            if (data.enabled) {
-                card.className = 'sp-2fa-card enabled';
-                card.querySelector('.sp-label').textContent = '2FA is enabled';
-                card.querySelector('.sp-desc').textContent = `Your account is protected${data.backupCodesRemaining ? ` — ${data.backupCodesRemaining} backup codes` : ''}`;
-            } else {
-                card.className = 'sp-2fa-card';
-                card.querySelector('.sp-label').textContent = '2FA is disabled';
-                card.querySelector('.sp-desc').textContent = 'Add an extra layer of security';
-            }
-        } catch(e) {}
-    }
-
-    /* ─── Sessions ───────────────────────────────────────────── */
-    async _loadSessions() {
-        try {
-            const res = await fetch('/api/user/sessions', { credentials: 'include' });
-            if (!res.ok) return;
-            const data = await res.json();
-            const list = document.getElementById('spSessionList');
-            if (!list || !data.sessions) return;
-            list.innerHTML = data.sessions.map(s => `
-                <div class="sp-session ${s.current ? 'sp-session-current' : ''}">
-                    <div class="sp-session-icon"><i class="fas ${this._deviceIcon(s.device)}"></i></div>
-                    <div class="sp-session-info">
-                        <div class="sp-label">${s.current ? 'This Device' : (s.device || 'Unknown')}</div>
-                        <div class="sp-desc">${s.browser || 'Unknown'} · ${s.os || 'Unknown'} · ${this._timeAgo(s.lastActive)}</div>
-                    </div>
-                    ${!s.current ? `<button class="sp-btn sp-btn-danger sp-btn-sm" onclick="window.settingsPanel._revokeSession('${s.id}')"><i class="fas fa-times"></i></button>` : '<span class="sp-current-badge">Active</span>'}
-                </div>
-            `).join('');
-        } catch(e) {
-            const list = document.getElementById('spSessionList');
-            if (list) list.innerHTML = '<div class="sp-desc" style="padding:1rem;text-align:center">Unable to load sessions</div>';
-        }
-    }
-
-    async _loadLoginHistory() {
-        const el = document.getElementById('spLoginHistory');
-        if (!el) return;
-        try {
-            const res = await fetch('/api/user/sessions', { credentials: 'include' });
-            if (!res.ok) throw new Error();
-            const data = await res.json();
-            if (!data.sessions?.length) { el.innerHTML = '<div class="sp-desc" style="padding:1rem;text-align:center">No history</div>'; return; }
-            el.innerHTML = data.sessions.map(s => `
-                <div class="sp-session">
-                    <div class="sp-session-icon"><i class="fas ${this._deviceIcon(s.device)}"></i></div>
-                    <div class="sp-session-info">
-                        <div class="sp-label">${s.device || 'Unknown'} ${s.current ? '<span style="color:var(--cyber-accent)">(current)</span>' : ''}</div>
-                        <div class="sp-desc">${s.browser || ''} · ${s.ip_address || s.ip || ''} · ${s.created_at ? new Date(s.created_at).toLocaleString() : ''}</div>
-                    </div>
-                </div>
-            `).join('');
-        } catch(e) { el.innerHTML = '<div class="sp-desc" style="padding:1rem;text-align:center">Unable to load</div>'; }
-    }
-
-    async _revokeSession(id) {
-        if (!confirm('Sign out this session?')) return;
-        try {
-            const res = await fetch(`/api/user/sessions/${id}`, { method: 'DELETE', credentials: 'include' });
-            this._toast(res.ok ? 'Session revoked' : 'Failed', res.ok ? 'success' : 'error');
-            if (res.ok) this._loadSessions();
-        } catch(e) { this._toast('Failed', 'error'); }
-    }
-
-    async _revokeAll() {
-        if (!confirm('Sign out ALL other sessions?')) return;
-        try {
-            const res = await fetch('/api/user/sessions/revoke-all', { method: 'POST', credentials: 'include' });
-            this._toast(res.ok ? 'All other sessions signed out' : 'Failed', res.ok ? 'success' : 'error');
-            if (res.ok) this._loadSessions();
-        } catch(e) { this._toast('Failed', 'error'); }
-    }
-
-    /* ─── Data Methods ───────────────────────────────────────── */
-    async _deleteData() {
-        const msg = 'Type DELETE to permanently erase all your data.';
-        const input = prompt(msg);
-        if (input !== 'DELETE') return;
-        try {
-            const res = await fetch('/api/user/delete', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': this._csrf() },
-                credentials: 'include',
-                body: JSON.stringify({ confirm: 'DELETE' })
+            const deleteInput = this.modal.querySelector('[data-delete-confirm]');
+            const deleteButton = this.modal.querySelector('[data-action="delete-confirm"]');
+            deleteInput?.addEventListener('input', event => {
+                if (deleteButton) deleteButton.disabled = event.currentTarget.value !== 'DELETE';
             });
-            if (res.ok) {
-                this._toast('Data deleted — signing out...', 'success');
-                setTimeout(() => { window.location.href = '/logout'; }, 1500);
-            } else {
-                const err = await res.json().catch(() => ({}));
-                this._toast(err.error || 'Delete failed', 'error');
+            this.modal.querySelectorAll('[data-action]').forEach(button => button.addEventListener('click', () => this._handleAction(button.dataset.action)));
+        }
+
+        _handleAction(action) {
+            if (action === 'close' || action === 'cancel') return this.close();
+            if (action === 'reset') {
+                this.draft = appearance ? appearance.defaults() : { ...DEFAULTS };
+                this.guildStatistics.disabled = this.guildStatistics.savedDisabled;
+                this.guildStatistics.dirty = false;
+                this.deleteConfirmationOpen = false;
+                return this._render();
             }
-        } catch (e) {
-            this._toast('Delete failed', 'error');
+            if (action === 'save') return this.saveSettings();
+            if (action === 'delete-data') {
+                this.deleteConfirmationOpen = true;
+                this._render();
+                return window.requestAnimationFrame(() => this.modal.querySelector('[data-delete-confirm]')?.focus());
+            }
+            if (action === 'delete-cancel') {
+                this.deleteConfirmationOpen = false;
+                return this._render();
+            }
+            if (action === 'delete-confirm') return this._deleteData();
+        }
+
+        _showTab(tab) {
+            this.activeTab = tab;
+            this.modal.querySelectorAll('[data-tab]').forEach(button => {
+                const selected = button.dataset.tab === tab;
+                button.classList.toggle('is-active', selected);
+                button.setAttribute('aria-current', selected ? 'page' : 'false');
+            });
+            this.modal.querySelectorAll('[data-panel]').forEach(panel => panel.classList.toggle('is-active', panel.dataset.panel === tab));
+            if (tab === 'account') this._loadAccount();
+            if (tab === 'privacy') this._loadStatisticsPreference();
+        }
+
+        open(trigger) {
+            this.lastTrigger = trigger || document.activeElement;
+            this.settings = appearance ? appearance.read() : { ...this.settings };
+            this.draft = { ...this.settings };
+            this.guildStatistics = this._emptyStatisticsState();
+            this.deleteConfirmationOpen = false;
+            this.activeTab = 'appearance';
+            this._render();
+            this.modal.classList.add('active');
+            this.modal.setAttribute('aria-hidden', 'false');
+            document.body.classList.add('sp-open');
+            this.modal.querySelector('[data-action="close"]')?.focus();
+        }
+
+        close() {
+            this.modal.classList.remove('active');
+            this.modal.setAttribute('aria-hidden', 'true');
+            document.body.classList.remove('sp-open');
+            if (this.lastTrigger?.focus) this.lastTrigger.focus();
+        }
+
+        async saveSettings() {
+            const button = this.modal.querySelector('[data-action="save"]');
+            const status = this.modal.querySelector('.sp-save-status');
+            const settings = appearance ? appearance.normalize(this.draft) : { ...this.draft };
+            button.disabled = true;
+            status.textContent = 'Saving...';
+            try {
+                const response = await this._protectedFetch('/api/user/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(settings)
+                });
+                const payload = await response.json().catch(() => ({}));
+                if (!response.ok || !payload.success) throw new Error(payload.error || 'Unable to save settings.');
+                if (this.guildStatistics.dirty) await this._saveStatisticsPreference();
+                this.settings = appearance ? appearance.normalize(payload.settings) : settings;
+                this.draft = { ...this.settings };
+                appearance?.write(this.settings);
+                appearance?.apply(this.settings);
+                status.textContent = 'Saved';
+                this._toast('Settings saved.', 'success');
+            } catch (error) {
+                status.textContent = error.message || 'Save failed';
+                this._toast(status.textContent, 'error');
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        _selectedGuildId() {
+            return window.CURRENT_GUILD_ID || localStorage.getItem('selectedGuildId') || '';
+        }
+
+        async _loadStatisticsPreference() {
+            const guildId = this._selectedGuildId();
+            if (!guildId) {
+                if (this.guildStatistics.error && !this.guildStatistics.loading) return;
+                this.guildStatistics = {
+                    ...this._emptyStatisticsState(),
+                    error: 'Select a server before changing statistics collection.'
+                };
+                this._render();
+                return;
+            }
+            if (this.guildStatistics.loading ||
+                (this.guildStatistics.loaded && this.guildStatistics.guildId === guildId)) return;
+
+            this.guildStatistics = {
+                ...this._emptyStatisticsState(),
+                guildId,
+                loading: true
+            };
+            this._render();
+
+            try {
+                const response = await fetch(`/api/guild/${encodeURIComponent(guildId)}/statistics-settings`, {
+                    credentials: 'include'
+                });
+                const payload = await response.json().catch(() => ({}));
+                if (!response.ok || payload.success === false) {
+                    throw new Error(payload.error || 'Could not load statistics settings.');
+                }
+                this.guildStatistics = {
+                    guildId,
+                    loaded: true,
+                    loading: false,
+                    disabled: payload.disabled === true,
+                    savedDisabled: payload.disabled === true,
+                    dirty: false,
+                    error: ''
+                };
+            } catch (error) {
+                this.guildStatistics = {
+                    ...this._emptyStatisticsState(),
+                    guildId,
+                    error: error.message || 'Could not load statistics settings.'
+                };
+            }
+            this._render();
+        }
+
+        async _saveStatisticsPreference() {
+            const state = this.guildStatistics;
+            const guildId = this._selectedGuildId();
+            if (!state.loaded || !guildId || state.guildId !== guildId) {
+                throw new Error('Select a server and reload its statistics preference before saving.');
+            }
+
+            const response = await this._protectedFetch(`/api/guild/${encodeURIComponent(guildId)}/statistics-settings`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ disabled: state.disabled })
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok || payload.success === false) {
+                throw new Error(payload.error || 'Could not save statistics preference.');
+            }
+
+            state.disabled = payload.disabled === true;
+            state.savedDisabled = state.disabled;
+            state.dirty = false;
+        }
+
+        async _loadAccount() {
+            try {
+                const response = await fetch('/api/auth/me', { credentials: 'include' });
+                if (!response.ok) throw new Error('Account request failed.');
+                const user = await response.json();
+                const linked = document.getElementById('spLinkedDiscord');
+                if (linked) linked.textContent = user.globalName || user.username || 'Discord account linked';
+            } catch (_) {
+                const linked = document.getElementById('spLinkedDiscord');
+                if (linked) linked.textContent = 'Account details unavailable';
+                this._toast('Unable to load account details.', 'error');
+            }
+        }
+
+        async _deleteData() {
+            const confirmation = this.modal.querySelector('[data-delete-confirm]')?.value || '';
+            const button = this.modal.querySelector('[data-action="delete-confirm"]');
+            const status = this.modal.querySelector('[data-delete-status]');
+            if (confirmation !== 'DELETE') {
+                if (status) status.textContent = 'Type DELETE exactly to continue.';
+                return;
+            }
+            if (button) button.disabled = true;
+            if (status) status.textContent = 'Deleting dashboard data...';
+            try {
+                const response = await this._protectedFetch('/api/user/delete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ confirm: 'DELETE' })
+                });
+                const payload = await response.json().catch(() => ({}));
+                if (!response.ok || !payload.success) throw new Error(payload.error || 'Delete failed.');
+                window.location.assign('/logout');
+            } catch (error) {
+                const message = error.message || 'Delete failed.';
+                if (status) status.textContent = message;
+                if (button) button.disabled = false;
+                this._toast(message, 'error');
+            }
+        }
+
+        _onKeydown(event) {
+            if (!this.modal?.classList.contains('active')) return;
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                this.close();
+                return;
+            }
+            if (event.key !== 'Tab') return;
+            const focusable = [...this.modal.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled])')];
+            if (!focusable.length) return;
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first.focus();
+            }
+        }
+
+        async _protectedFetch(url, options = {}) {
+            if (window.SecureAuth?.fetch) {
+                return window.SecureAuth.fetch(url, options);
+            }
+
+            const csrfResponse = await fetch('/api/csrf-token', {
+                method: 'GET',
+                credentials: 'include',
+                headers: { Accept: 'application/json' }
+            });
+            if (!csrfResponse.ok) throw new Error('Could not initialize a protected request.');
+            const { csrfToken } = await csrfResponse.json();
+            if (!csrfToken) throw new Error('Could not initialize a protected request.');
+
+            return fetch(url, {
+                ...options,
+                credentials: 'include',
+                headers: {
+                    ...(options.headers || {}),
+                    'X-CSRF-Token': csrfToken
+                }
+            });
+        }
+
+        _toast(message, type) {
+            if (type !== 'error' && this.settings.dashboardAlerts === false) return;
+            const toast = document.createElement('div');
+            toast.className = `sp-toast sp-toast-${type || 'info'}`;
+            toast.setAttribute('role', 'status');
+            toast.textContent = message;
+            document.body.appendChild(toast);
+            window.setTimeout(() => toast.remove(), 3500);
         }
     }
 
-    async _requestNotifPerm(checkbox) {
-        if (checkbox.checked) {
-            const perm = await Notification.requestPermission();
-            if (perm === 'granted') {
-                this.updateSetting('desktopNotifications', true);
-                this._toast('Desktop notifications enabled', 'success');
-            } else { checkbox.checked = false; this._toast('Permission denied', 'error'); }
-        } else {
-            this.updateSetting('desktopNotifications', false);
-        }
-    }
-
-    _resetToDefaults() {
-        if (!confirm('Reset ALL settings to defaults?')) return;
-        this.settings = this._defaults();
-        localStorage.removeItem('dashboardSettings');
-        localStorage.removeItem('settingsBobblePosition');
-        this._applyAll();
-        this.close();
-        // Rebuild modal with fresh defaults
-        this._initialized = false;
-        this._createModal();
-        this._createBobble();
-        this._initialized = true;
-        this._toast('Settings reset', 'success');
-    }
-
-    /* ─── Utilities ──────────────────────────────────────────── */
-    _csrf() { return document.querySelector('meta[name="csrf-token"]')?.content || ''; }
-
-    _deviceIcon(d) {
-        if (!d) return 'fa-desktop';
-        const l = d.toLowerCase();
-        if (l.match(/mobile|phone|android|ios/)) return 'fa-mobile-alt';
-        if (l.match(/tablet|ipad/)) return 'fa-tablet-alt';
-        return 'fa-desktop';
-    }
-
-    _timeAgo(ts) {
-        if (!ts) return 'Unknown';
-        const diff = Date.now() - new Date(ts).getTime();
-        if (diff < 60000) return 'Just now';
-        if (diff < 3600000) return Math.floor(diff / 60000) + 'm ago';
-        if (diff < 86400000) return Math.floor(diff / 3600000) + 'h ago';
-        return Math.floor(diff / 86400000) + 'd ago';
-    }
-
-    _toast(message, type = 'info') {
-        const t = document.createElement('div');
-        t.className = 'sp-toast sp-toast-' + type;
-        const icons = { success: 'fa-check-circle', error: 'fa-exclamation-circle', info: 'fa-info-circle' };
-        t.innerHTML = `<i class="fas ${icons[type] || icons.info}"></i><span>${message}</span>`;
-
-        // Position based on setting
-        const pos = this.settings.notificationPosition || 'bottom-right';
-        t.style.position = 'fixed';
-        t.style.zIndex = '10001';
-        if (pos.includes('top')) t.style.top = '20px'; else t.style.bottom = '20px';
-        if (pos.includes('left')) t.style.left = '20px'; else t.style.right = '20px';
-
-        document.body.appendChild(t);
-        const dur = (this.settings.notificationDuration || 3) * 1000;
-        setTimeout(() => { t.classList.add('sp-toast-out'); setTimeout(() => t.remove(), 350); }, dur);
-    }
-}
-
-/* ─── Single Clean Initialization ────────────────────────────── */
-(function() {
-    function boot() {
+    function init() {
         if (window.settingsPanel) return;
-        try {
-            window.settingsPanel = new SettingsPanel();
-        } catch(e) {
-            console.error('[SettingsPanel] Init failed:', e);
-        }
-    }
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', boot);
-    } else {
-        boot();
+        window.settingsPanel = new SettingsPanel();
     }
 
-    // Keyboard shortcut: Ctrl+, to open settings
-    document.addEventListener('keydown', (e) => {
-        if (e.ctrlKey && e.key === ',') {
-            e.preventDefault();
-            if (window.settingsPanel) window.settingsPanel.open();
-        }
-    });
-})();
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
+    else init();
+}());

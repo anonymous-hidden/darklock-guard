@@ -237,6 +237,7 @@
         .tab-content { display: none; }
         .tab-content.active { display: block; }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="setup-page">
     <nav class="setup-nav">
@@ -1193,7 +1194,9 @@ If you believe this was a mistake, you can submit an appeal.</textarea>
                     exempt_staff_automod: document.getElementById('exemptStaff').checked,
 
                     // Moderator alerts
-                    mod_log_channel: document.getElementById('modLogChannel').value,
+                    // A previously deleted or cross-server channel is not a valid selection.
+                    // Submit only the current option selected in this guild's dropdown.
+                    mod_log_channel: document.getElementById('modLogChannel').selectedOptions[0]?.value || '',
                     dm_on_warn: document.getElementById('dmOnWarn').checked,
                     dm_on_kick: document.getElementById('dmOnKick').checked,
                     dm_on_ban: document.getElementById('dmOnBan').checked,

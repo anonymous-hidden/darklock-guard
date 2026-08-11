@@ -1,6 +1,9 @@
 const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 
 module.exports = {
+    // Duplicate legacy file kept for rollback safety; command is loaded from admin/reactionrole.js
+    deprecated: true,
+    newCommand: '/reactionroles',
     data: new SlashCommandBuilder()
         .setName('reactionroles')
         .setDescription('Manage self-assignable reaction roles')
@@ -132,10 +135,10 @@ module.exports = {
                 .setTimestamp();
 
             await interaction.editReply({ embeds: [embed] });
-            
+
             // Create initial empty panel message
             await this.updatePanelMessage(interaction.client, panelId);
-            
+
         } catch (error) {
             console.error('Error creating panel:', error);
             await interaction.editReply({ content: '❌ Failed to create panel.' });
@@ -155,9 +158,9 @@ module.exports = {
             );
 
             if (!panel) {
-                return await interaction.reply({ 
-                    content: '❌ No reaction role panel found! Create one first with `/reactionroles setup`', 
-                    ephemeral: true 
+                return await interaction.reply({
+                    content: '❌ No reaction role panel found! Create one first with `/reactionroles setup`',
+                    ephemeral: true
                 });
             }
 
@@ -168,7 +171,7 @@ module.exports = {
                 return await interaction.reply({ content: msg, ephemeral: true });
             }
 
-            if (role.permissions.has(PermissionFlagsBits.Administrator) || 
+            if (role.permissions.has(PermissionFlagsBits.Administrator) ||
                 role.permissions.has(PermissionFlagsBits.ManageGuild) ||
                 role.permissions.has(PermissionFlagsBits.ManageRoles)) {
                 return await interaction.reply({ content: '⚠️ Cannot assign roles with dangerous permissions!', ephemeral: true });
@@ -176,7 +179,7 @@ module.exports = {
 
             const botMember = interaction.guild.members.me;
             const botHighestRole = botMember.roles.highest;
-            
+
             if (role.position >= botHighestRole.position) {
                 return await interaction.reply({ content: '❌ Cannot assign roles higher than or equal to my highest role!', ephemeral: true });
             }
@@ -213,7 +216,7 @@ module.exports = {
 
             // Update the panel message
             await this.updatePanelMessage(interaction.client, panel.panel_id);
-            
+
         } catch (error) {
             console.error('Error adding role:', error);
             await interaction.reply({ content: '❌ Failed to add role. Make sure the emoji is valid!', ephemeral: true });
@@ -231,9 +234,9 @@ module.exports = {
             );
 
             if (!panel) {
-                return await interaction.reply({ 
-                    content: '❌ No reaction role panel found in this server!', 
-                    ephemeral: true 
+                return await interaction.reply({
+                    content: '❌ No reaction role panel found in this server!',
+                    ephemeral: true
                 });
             }
 
@@ -252,9 +255,9 @@ module.exports = {
                 await interaction.client.database.run('DELETE FROM reaction_role_mappings WHERE panel_id = ?', [panel.panel_id]);
                 await interaction.client.database.run('DELETE FROM reaction_role_panels WHERE panel_id = ?', [panel.panel_id]);
 
-                return await interaction.reply({ 
-                    content: '✅ Deleted the entire reaction role panel and all its roles.', 
-                    ephemeral: true 
+                return await interaction.reply({
+                    content: '✅ Deleted the entire reaction role panel and all its roles.',
+                    ephemeral: true
                 });
             }
 
@@ -268,14 +271,14 @@ module.exports = {
                 return await interaction.reply({ content: '❌ Role not found in the panel!', ephemeral: true });
             }
 
-            await interaction.reply({ 
-                content: `✅ Removed ${role} from the panel. The panel has been updated automatically!`, 
-                ephemeral: true 
+            await interaction.reply({
+                content: `✅ Removed ${role} from the panel. The panel has been updated automatically!`,
+                ephemeral: true
             });
 
             // Update the panel message
             await this.updatePanelMessage(interaction.client, panel.panel_id);
-            
+
         } catch (error) {
             console.error('Error deleting role:', error);
             await interaction.reply({ content: '❌ Failed to delete role/panel.', ephemeral: true });
@@ -312,9 +315,9 @@ module.exports = {
                 .setTimestamp();
 
             if (roles.length === 0) {
-                embed.addFields({ 
-                    name: '📭 No Roles Yet', 
-                    value: 'Use `/reactionroles add` to add roles to this panel!' 
+                embed.addFields({
+                    name: '📭 No Roles Yet',
+                    value: 'Use `/reactionroles add` to add roles to this panel!'
                 });
             } else {
                 let rolesList = '';
@@ -332,12 +335,12 @@ module.exports = {
             }
 
             let message;
-            
+
             // Try to update existing message
             if (panel.message_id) {
                 try {
                     message = await channel.messages.fetch(panel.message_id);
-                    
+
                     if (panel.type === 'reaction') {
                         await message.edit({ embeds: [embed], components: [] });
                         // Clear old reactions
@@ -354,7 +357,7 @@ module.exports = {
                         // Update buttons
                         const components = [];
                         const buttons = [];
-                        
+
                         roles.forEach(r => {
                             const role = guild.roles.cache.get(r.role_id);
                             if (role) {
@@ -364,17 +367,17 @@ module.exports = {
                                         .setLabel(r.emoji.length > 80 ? r.emoji.substring(0, 80) : r.emoji)
                                         .setStyle(ButtonStyle.Secondary)
                                 );
-                                
+
                                 if (buttons.length === 5) {
                                     components.push(new ActionRowBuilder().addComponents(...buttons.splice(0, 5)));
                                 }
                             }
                         });
-                        
+
                         if (buttons.length > 0) {
                             components.push(new ActionRowBuilder().addComponents(...buttons));
                         }
-                        
+
                         await message.edit({ embeds: [embed], components });
                     }
                     return;
@@ -396,7 +399,7 @@ module.exports = {
             } else {
                 const components = [];
                 const buttons = [];
-                
+
                 roles.forEach(r => {
                     const role = guild.roles.cache.get(r.role_id);
                     if (role) {
@@ -406,17 +409,17 @@ module.exports = {
                                 .setLabel(r.emoji.length > 80 ? r.emoji.substring(0, 80) : r.emoji)
                                 .setStyle(ButtonStyle.Secondary)
                         );
-                        
+
                         if (buttons.length === 5) {
                             components.push(new ActionRowBuilder().addComponents(...buttons.splice(0, 5)));
                         }
                     }
                 });
-                
+
                 if (buttons.length > 0) {
                     components.push(new ActionRowBuilder().addComponents(...buttons));
                 }
-                
+
                 message = await channel.send({ embeds: [embed], components });
             }
 
@@ -425,7 +428,7 @@ module.exports = {
                 'UPDATE reaction_role_panels SET message_id = ?, deployed_at = CURRENT_TIMESTAMP WHERE panel_id = ?',
                 [message.id, panelId]
             );
-            
+
         } catch (error) {
             console.error('Error updating panel message:', error);
         }

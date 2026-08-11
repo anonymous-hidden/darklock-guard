@@ -74,7 +74,7 @@ async function applyAutoroles(member, bot) {
         
         if (!autoroles || autoroles.length === 0) {
             bot.logger?.debug(`[AUTOROLE] No autoroles configured for ${member.guild.name}`);
-            return;
+            return false;
         }
         
         const rolesToAdd = [];
@@ -89,8 +89,10 @@ async function applyAutoroles(member, bot) {
             await member.roles.add(rolesToAdd, 'Autorole assignment');
             bot.logger?.info(`[AUTOROLE] Applied ${rolesToAdd.length} autoroles to ${member.user.username}`);
         }
+        return true;
     } catch (e) {
         bot.logger?.warn(`[AUTOROLE] Failed to apply autoroles to ${member.user.username}:`, e.message);
+        return false;
     }
 }
 

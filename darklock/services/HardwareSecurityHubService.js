@@ -39,7 +39,24 @@ class HardwareSecurityHubService extends EventEmitter {
     }
 
     async createChallenge(payload) {
-        return this.rfid.createChallenge(payload);
+        const challenge = await this.rfid.createChallenge({
+            ...payload,
+            metadata: {
+                ...(payload?.metadata || {}),
+                expectedDeviceId: this.bridge.expectedDeviceId
+            }
+        });
+        const armed = await this.bridge.armChallenge({
+            challengeId: challenge.id,
+            nonce: challenge.deviceNonce,
+            expiresAt: challenge.expiresAt
+        });
+        if (!armed) {
+            await this.rfid.cancelChallenge(challenge.id, 'device_unavailable');
+            throw new Error('RFID device is unavailable');
+        }
+        const { deviceNonce: _deviceNonce, ...publicChallenge } = challenge;
+        return publicChallenge;
     }
 
     async getChallengeStatus(payload) {

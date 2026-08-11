@@ -19,78 +19,111 @@
 'use strict';
 
 const db = require('../../utils/database');
+const AdminSessions = require('../../services/AdminSessionService');
+const {
+  getAdminV4DefaultPermissions,
+  getAdminV4RoleHierarchy,
+} = require('../../../src/core/capabilities');
 
 // ── Role hierarchy ──────────────────────────────────────────────────────────────
-const ROLE_HIERARCHY = {
-  owner:   100,
-  coowner:  90,
-  admin:    70,
-  pr:       60,
-  mod:      50,
-  bug_tester: 45,
-  helper:   30,
-};
+const ROLE_HIERARCHY = getAdminV4RoleHierarchy();
 
 // ── Default permissions per role ────────────────────────────────────────────────
-const DEFAULT_PERMISSIONS = {
-  owner:   { '*': true },
-  coowner: {
-    overview: true,
-    tickets: true,
-    platform_updates: true,
-    polls: true,
-    tasks: true,
-    bug_reports: true,
-    'bug_reports.manage': true,
-    accounts: true,
-    'accounts.server_lookup': true,
-    'accounts.server_premium': true,
-    'accounts.server_block': true,
-    roles: true,
-    'roles.create': true,
-    'roles.edit': true,
-    'roles.remove': true,
-    app_updates: true,
-    system_logs: true,
-    security: true,
-    settings: true,
-  },
-  admin: {
-    overview: true,
-    tickets: true,
-    platform_updates: true,
-    polls: true,
-    tasks: true,
-    bug_reports: true,
-    'bug_reports.manage': true,
-    accounts: true,
-    'accounts.server_lookup': true,
-    app_updates: true,
-    system_logs: true,
-  },
-  pr: {
-    overview: true,
-    platform_updates: true,
-    tasks: true,
-    'tasks.request': true,
-  },
-  mod: {
-    overview: true,
-    tickets: true,
-    tasks: true,
-    bug_reports: true,
-    system_logs: true,
-  },
-  bug_tester: {
-    overview: true,
-    bug_reports: true,
-    tasks: true,
-  },
-  helper: {
-    overview: true,
-    bug_reports: true,
-  },
-};
+const DEFAULT_PERMISSIONS = getAdminV4DefaultPermissions();
+
+const ADMIN_ROLE_IDS = Object.freeze(Object.keys(ROLE_HIERARCHY));
+const ADMIN_ROLE_SQL = ADMIN_ROLE_IDS.map(role => `'${role}'`).join(', ');
+
+async function ensureCanonicalAdminsTable() {
+  const definition = await db.get(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'admins'`);
+  if (!definition?.sql) return;
+
+  const hasLegacyRoleConstraint = /CHECK\s*\(\s*role\s+IN/i.test(definition.sql)
+    && ADMIN_ROLE_IDS.some(role => !definition.sql.includes(`'${role}'`));
+  if (!hasLegacyRoleConstraint) return;
+
+  const columns = await db.all(`PRAGMA table_info(admins)`);
+  const supportedColumns = new Set([
+    'id', 'email', 'rfid_card_name', 'username', 'password_hash', 'role',
+    'created_at', 'updated_at', 'last_login', 'last_login_ip', 'active',
+    'display_name', 'avatar', 'require_2fa', 'auth_epoch'
+  ]);
+  const unknownColumns = columns.map(column => column.name).filter(name => !supportedColumns.has(name));
+  if (unknownColumns.length) {
+    throw new Error(`Cannot safely migrate admins role constraint with unknown columns: ${unknownColumns.join(', ')}`);
+  }
+
+  const existing = new Set(columns.map(column => column.name));
+  const value = (name, fallback) => existing.has(name) ? `"${name}"` : fallback;
+  const roleExpression = `CASE
+    WHEN role IN (${ADMIN_ROLE_SQL}) THEN role
+    WHEN role IN ('co-owner', 'co_owner') THEN 'coowner'
+    WHEN role IN ('editor', 'administrator') THEN 'admin'
+    ELSE 'helper'
+  END`;
+  const foreignKeys = await db.get(`PRAGMA foreign_keys`);
+
+  await db.run(`PRAGMA foreign_keys = OFF`);
+  try {
+    await db.run(`BEGIN IMMEDIATE`);
+    await db.run(`DROP TABLE IF EXISTS admins_capability_migration`);
+    await db.run(`
+      CREATE TABLE admins_capability_migration (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        rfid_card_name TEXT,
+        username TEXT UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN (${ADMIN_ROLE_SQL})),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_login TEXT,
+        last_login_ip TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        display_name TEXT,
+        avatar TEXT,
+        require_2fa INTEGER NOT NULL DEFAULT 0,
+        auth_epoch INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    await db.run(`
+      INSERT INTO admins_capability_migration (
+        id, email, rfid_card_name, username, password_hash, role, created_at,
+        updated_at, last_login, last_login_ip, active, display_name, avatar,
+        require_2fa, auth_epoch
+      )
+      SELECT
+        ${value('id', "lower(hex(randomblob(16)))")},
+        ${value('email', "''")},
+        ${value('rfid_card_name', 'NULL')},
+        ${value('username', 'NULL')},
+        ${value('password_hash', "''")},
+        ${roleExpression},
+        ${value('created_at', "datetime('now')")},
+        ${value('updated_at', "datetime('now')")},
+        ${value('last_login', 'NULL')},
+        ${value('last_login_ip', 'NULL')},
+        COALESCE(${value('active', '1')}, 1),
+        ${value('display_name', 'NULL')},
+        ${value('avatar', 'NULL')},
+        COALESCE(${value('require_2fa', '0')}, 0),
+        COALESCE(${value('auth_epoch', '0')}, 0)
+      FROM admins
+    `);
+    await db.run(`DROP TABLE admins`);
+    await db.run(`ALTER TABLE admins_capability_migration RENAME TO admins`);
+    await db.run(`COMMIT`);
+  } catch (error) {
+    await db.run(`ROLLBACK`).catch(() => {});
+    throw error;
+  } finally {
+    await db.run(`PRAGMA foreign_keys = ${foreignKeys?.foreign_keys ? 'ON' : 'OFF'}`);
+  }
+
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_admins_email ON admins(email)`);
+  await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_username ON admins(username) WHERE username IS NOT NULL`);
+  await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_rfid_card_name ON admins(rfid_card_name) WHERE rfid_card_name IS NOT NULL`);
+}
 
 // ── Schema initializer ──────────────────────────────────────────────────────────
 async function initializeV4Schema() {
@@ -160,6 +193,26 @@ async function initializeV4Schema() {
   await db.run(`ALTER TABLE platform_announcements ADD COLUMN status TEXT NOT NULL DEFAULT 'published'`).catch(() => {});
   await db.run(`ALTER TABLE platform_announcements ADD COLUMN published_at TEXT`).catch(() => {});
 
+  // Durable bridge from an authorized admin publication to the Discord bot.
+  // The bot claims these rows and expands them into guild-scoped deliveries.
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS platform_announcement_outbox (
+      announcement_id TEXT PRIMARY KEY,
+      payload_json    TEXT NOT NULL,
+      status          TEXT NOT NULL DEFAULT 'pending',
+      attempt_count   INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      lease_expires_at INTEGER,
+      last_error      TEXT,
+      created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at      TEXT NOT NULL DEFAULT (datetime('now')),
+      completed_at    TEXT,
+      FOREIGN KEY (announcement_id) REFERENCES platform_announcements(id) ON DELETE CASCADE
+    )
+  `);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_platform_announcement_outbox_ready
+    ON platform_announcement_outbox(status, next_attempt_at, created_at)`);
+
   // app_updates — pushed update records for all Darklock apps
   await db.run(`
     CREATE TABLE IF NOT EXISTS app_updates (
@@ -185,6 +238,39 @@ async function initializeV4Schema() {
   await db.run(`ALTER TABLE app_updates ADD COLUMN file_size TEXT`).catch(() => {});
   // Migrate existing app_updates table to add channel column if missing
   await db.run(`ALTER TABLE app_updates ADD COLUMN channel TEXT NOT NULL DEFAULT 'stable'`).catch(() => {});
+  // Signed Ridgeline release metadata. Existing rows remain legacy-only and are
+  // never returned through the signed updater endpoint.
+  await db.run(`ALTER TABLE app_updates ADD COLUMN release_id TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN metadata_sequence INTEGER`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN key_id TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN metadata_json TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN metadata_signature TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN classification TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN urgency TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN expires_at TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN rollout_percentage INTEGER`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN rollout_paused INTEGER NOT NULL DEFAULT 0`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN source_commit TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN artifact_sha256 TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN artifact_sha512 TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN artifact_size INTEGER`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN architecture TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE app_updates ADD COLUMN installer_type TEXT`).catch(() => {});
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_app_updates_signed_latest ON app_updates(app, channel, published_at DESC)`).catch(() => {});
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS app_update_events (
+      id TEXT PRIMARY KEY,
+      app TEXT NOT NULL,
+      version TEXT NOT NULL,
+      event TEXT NOT NULL,
+      error_code TEXT,
+      platform TEXT,
+      architecture TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_app_update_events_summary ON app_update_events(app, version, event, created_at DESC)`).catch(() => {});
 
   // Polls (shared with /platform/polls)
   await db.run(`
@@ -241,6 +327,9 @@ async function initializeV4Schema() {
   await db.run(`ALTER TABLE admins ADD COLUMN avatar TEXT`).catch(() => {});
   await db.run(`ALTER TABLE admins ADD COLUMN require_2fa INTEGER DEFAULT 0`).catch(() => {});
   await db.run(`ALTER TABLE admins ADD COLUMN rfid_card_name TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE admins ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0`).catch(() => {});
+  await ensureCanonicalAdminsTable();
+  await AdminSessions.initializeSchema();
   // Back-fill display_name from email prefix where NULL
   await db.run(`UPDATE admins SET display_name = SUBSTR(email, 1, INSTR(email, '@') - 1) WHERE display_name IS NULL`).catch(() => {});
 
@@ -250,9 +339,12 @@ async function initializeV4Schema() {
       id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
       description TEXT NOT NULL,
+      task_type TEXT NOT NULL DEFAULT 'task',
+      severity TEXT NOT NULL DEFAULT 'none',
       priority TEXT NOT NULL DEFAULT 'normal',
       status TEXT NOT NULL DEFAULT 'requested',
       category TEXT,
+      links_json TEXT NOT NULL DEFAULT '[]',
       assigned_role TEXT,
       assigned_user_id TEXT,
       requested_by TEXT,
@@ -264,9 +356,14 @@ async function initializeV4Schema() {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     )
   `);
+  await db.run(`ALTER TABLE admin_tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'task'`).catch(() => {});
+  await db.run(`ALTER TABLE admin_tasks ADD COLUMN severity TEXT NOT NULL DEFAULT 'none'`).catch(() => {});
+  await db.run(`ALTER TABLE admin_tasks ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'`).catch(() => {});
   await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_tasks_status ON admin_tasks(status)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_tasks_assigned_role ON admin_tasks(assigned_role)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_tasks_assigned_user ON admin_tasks(assigned_user_id)`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_tasks_type ON admin_tasks(task_type)`);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_tasks_severity ON admin_tasks(severity)`);
 
   await db.run(`
     CREATE TABLE IF NOT EXISTS admin_task_comments (
@@ -315,6 +412,25 @@ async function initializeV4Schema() {
     )
   `);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_user_plans_plan ON admin_user_plans(plan)`);
+  await db.run(`
+    CREATE TRIGGER IF NOT EXISTS revoke_sessions_on_user_plan_insert
+    AFTER INSERT ON admin_user_plans
+    BEGIN
+      UPDATE sessions
+      SET revoked_at = datetime('now')
+      WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+    END
+  `);
+  await db.run(`
+    CREATE TRIGGER IF NOT EXISTS revoke_sessions_on_user_plan_change
+    AFTER UPDATE OF plan ON admin_user_plans
+    WHEN OLD.plan IS NOT NEW.plan
+    BEGIN
+      UPDATE sessions
+      SET revoked_at = datetime('now')
+      WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+    END
+  `);
 
   // bug_reports_v2 — aggregated from site + desktop app
   await db.run(`
@@ -329,6 +445,12 @@ async function initializeV4Schema() {
       status      TEXT NOT NULL DEFAULT 'open',
       app_version TEXT,
       environment TEXT,
+      reproduction_steps TEXT,
+      expected_result TEXT,
+      actual_result TEXT,
+      browser TEXT,
+      device TEXT,
+      attachment_urls_json TEXT NOT NULL DEFAULT '[]',
       logs        TEXT,
       internal_notes TEXT,
       assigned_to TEXT,
@@ -338,8 +460,27 @@ async function initializeV4Schema() {
       updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
     )
   `);
+  await db.run(`ALTER TABLE bug_reports_v2 ADD COLUMN reproduction_steps TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE bug_reports_v2 ADD COLUMN expected_result TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE bug_reports_v2 ADD COLUMN actual_result TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE bug_reports_v2 ADD COLUMN browser TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE bug_reports_v2 ADD COLUMN device TEXT`).catch(() => {});
+  await db.run(`ALTER TABLE bug_reports_v2 ADD COLUMN attachment_urls_json TEXT NOT NULL DEFAULT '[]'`).catch(() => {});
   await db.run(`CREATE INDEX IF NOT EXISTS idx_v4_bugs_status  ON bug_reports_v2(status)`);
   await db.run(`CREATE INDEX IF NOT EXISTS idx_v4_bugs_source  ON bug_reports_v2(source)`);
+
+  await db.run(`
+    CREATE TABLE IF NOT EXISTS admin_bug_comments (
+      id TEXT PRIMARY KEY,
+      bug_report_id INTEGER NOT NULL,
+      admin_id TEXT,
+      admin_email TEXT,
+      comment TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (bug_report_id) REFERENCES bug_reports_v2(id) ON DELETE CASCADE
+    )
+  `);
+  await db.run(`CREATE INDEX IF NOT EXISTS idx_admin_bug_comments_report ON admin_bug_comments(bug_report_id, created_at)`);
 
   // shop_products — admin-managed storefront catalog
   await db.run(`

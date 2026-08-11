@@ -263,6 +263,7 @@
             color: var(--ds-error);
         }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="page">
     <nav class="page-nav">
@@ -325,15 +326,15 @@
                     <div class="form-group">
                         <label class="form-label">Permission Level</label>
                         <div class="permission-selector">
-                            <div class="perm-option viewer active" onclick="selectUserPerm('viewer')">
+                            <div class="perm-option viewer active" onclick="selectUserPerm(event, 'viewer')">
                                 <i class="fas fa-eye"></i>
                                 <div>Viewer</div>
                             </div>
-                            <div class="perm-option moderator" onclick="selectUserPerm('moderator')">
+                            <div class="perm-option moderator" onclick="selectUserPerm(event, 'moderator')">
                                 <i class="fas fa-user-shield"></i>
                                 <div>Moderator</div>
                             </div>
-                            <div class="perm-option admin" onclick="selectUserPerm('admin')">
+                            <div class="perm-option admin" onclick="selectUserPerm(event, 'admin')">
                                 <i class="fas fa-crown"></i>
                                 <div>Admin</div>
                             </div>
@@ -388,15 +389,15 @@
                     <div class="form-group">
                         <label class="form-label">Permission Level</label>
                         <div class="permission-selector">
-                            <div class="perm-option viewer active" onclick="selectRolePerm('viewer')">
+                            <div class="perm-option viewer active" onclick="selectRolePerm(event, 'viewer')">
                                 <i class="fas fa-eye"></i>
                                 <div>Viewer</div>
                             </div>
-                            <div class="perm-option moderator" onclick="selectRolePerm('moderator')">
+                            <div class="perm-option moderator" onclick="selectRolePerm(event, 'moderator')">
                                 <i class="fas fa-user-shield"></i>
                                 <div>Moderator</div>
                             </div>
-                            <div class="perm-option admin" onclick="selectRolePerm('admin')">
+                            <div class="perm-option admin" onclick="selectRolePerm(event, 'admin')">
                                 <i class="fas fa-crown"></i>
                                 <div>Admin</div>
                             </div>
@@ -653,13 +654,13 @@
         }
 
         // Permission selection
-        function selectUserPerm(perm) {
+        function selectUserPerm(event, perm) {
             document.querySelectorAll('#usersTab .perm-option').forEach(o => o.classList.remove('active'));
             event.target.closest('.perm-option').classList.add('active');
             document.getElementById('userPermLevel').value = perm;
         }
         
-        function selectRolePerm(perm) {
+        function selectRolePerm(event, perm) {
             document.querySelectorAll('#rolesTab .perm-option').forEach(o => o.classList.remove('active'));
             event.target.closest('.perm-option').classList.add('active');
             document.getElementById('rolePermLevel').value = perm;
@@ -778,6 +779,7 @@
                         <div class="access-info">
                             <div class="access-name">${escapeHtml(u.username || u.user_id)}</div>
                             <div class="access-meta">
+                                <span class="access-badge badge-${escapeHtml(u.permission_level || 'viewer')}">${escapeHtml(u.permission_level || 'viewer')}</span>
                                 <span>ID: ${escapeHtml(u.user_id)}</span>
                                 <span>•</span>
                                 <span>Granted by ${escapeHtml(u.granted_by_username || 'Unknown')}</span>
@@ -817,6 +819,7 @@
                         <div class="access-info">
                             <div class="access-name">${escapeHtml(r.role_name || r.role_id)}</div>
                             <div class="access-meta">
+                                <span class="access-badge badge-${escapeHtml(r.permission_level || 'viewer')}">${escapeHtml(r.permission_level || 'viewer')}</span>
                                 <span>ID: ${escapeHtml(r.role_id)}</span>
                                 <span>•</span>
                                 <span>All members with this role</span>

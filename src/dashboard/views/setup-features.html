@@ -251,6 +251,7 @@
             margin-top: 10px;
         }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body>
     <div class="setup-container" x-data="featuresSetup()">
@@ -369,30 +370,11 @@
             </div>
 
             <div class="form-group">
-                <div class="toggle-group">
-                    <div class="toggle-info">
-                        <h4>Enable Verification System</h4>
-                        <p>Require new members to verify before accessing server</p>
-                    </div>
-                    <div class="toggle-switch-container">
-                        <label class="toggle-switch">
-                            <input type="checkbox" x-model="settings.verification.enabled">
-                            <span class="toggle-slider"></span>
-                        </label>
-                        <span class="toggle-status" x-text="settings.verification.enabled ? 'ON' : 'OFF'">OFF</span>
-                    </div>
-                </div>
-            </div>
-
-            <div class="form-group" x-show="settings.verification.enabled">
-                <label class="form-label">Verified Role</label>
-                <span class="form-description">Role given to users after verification</span>
-                <select class="form-input" x-model="settings.verification.role">
-                    <option value="">Select a role...</option>
-                    <template x-for="role in roles" :key="role.id">
-                        <option :value="role.id" x-text="role.name"></option>
-                    </template>
-                </select>
+                <p class="form-description">Verification roles, methods, abuse controls, and panel messages are managed in one dedicated setup page.</p>
+                <a class="save-button" :href="'/setup/verification?guild=' + guildId">
+                    <i class="fas fa-arrow-right"></i>
+                    <span>Open Verification Settings</span>
+                </a>
             </div>
         </div>
 
@@ -429,10 +411,6 @@
                         enabled: false,
                         channel: '',
                         message: 'Welcome {user} to {server}! 🎉'
-                    },
-                    verification: {
-                        enabled: false,
-                        role: ''
                     }
                 },
                 channels: [],

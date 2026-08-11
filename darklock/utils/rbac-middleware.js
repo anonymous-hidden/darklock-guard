@@ -13,6 +13,10 @@ const rateLimit = require('express-rate-limit');
 const rbacSchema = require('./rbac-schema');
 const db = require('./database');
 const crypto = require('crypto');
+const {
+    fingerprintAuditValue,
+    sanitizeForLog
+} = require('../../src/security/LogSanitizer');
 
 /**
  * Get client IP
@@ -45,20 +49,20 @@ async function logAuditAction(req, action, details = {}) {
         `, [
             crypto.randomUUID(),
             adminUser?.id || null,
-            adminUser?.email || null,
+            null,
             action,
             details.scope || null,
             details.targetType || null,
             details.targetId || null,
-            details.before ? JSON.stringify(details.before) : null,
-            details.after ? JSON.stringify(details.after) : null,
-            getClientIP(req),
-            req.headers['user-agent'] || 'unknown',
+            details.before ? JSON.stringify(sanitizeForLog(details.before)) : null,
+            details.after ? JSON.stringify(sanitizeForLog(details.after)) : null,
+            fingerprintAuditValue(getClientIP(req), process.env.ADMIN_JWT_SECRET),
+            fingerprintAuditValue(req.headers['user-agent'], process.env.ADMIN_JWT_SECRET),
             req.requestId || generateRequestId(),
             details.severity || 'info'
         ]);
     } catch (err) {
-        console.error('[RBAC Middleware] Audit log error:', err.message);
+        console.error('[RBAC Middleware] Audit log error:', sanitizeForLog(err));
     }
 }
 
@@ -74,13 +78,13 @@ async function logSecurityEvent(eventType, severity, ip, userAgent, adminId, det
             crypto.randomUUID(),
             eventType,
             severity,
-            ip,
-            userAgent,
+            fingerprintAuditValue(ip, process.env.ADMIN_JWT_SECRET),
+            fingerprintAuditValue(userAgent, process.env.ADMIN_JWT_SECRET),
             adminId,
-            JSON.stringify(details)
+            JSON.stringify(sanitizeForLog(details))
         ]);
     } catch (err) {
-        console.error('[RBAC Middleware] Security event log error:', err.message);
+        console.error('[RBAC Middleware] Security event log error:', sanitizeForLog(err));
     }
 }
 

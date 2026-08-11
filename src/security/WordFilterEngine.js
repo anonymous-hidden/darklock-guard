@@ -16,6 +16,7 @@
  */
 
 const { EmbedBuilder, PermissionsBitField } = require('discord.js');
+const { getRuntimeGuildConfig } = require('../services/runtime-guild-config');
 
 class WordFilterEngine {
     constructor(bot) {
@@ -237,7 +238,7 @@ class WordFilterEngine {
         }
         
         // Fetch from database
-        const config = await this.bot.database.getGuildConfig(guildId);
+        const config = await getRuntimeGuildConfig(this.bot, guildId);
         if (!config) return null;
         
         // Build compiled config
@@ -380,6 +381,13 @@ class WordFilterEngine {
      */
     async handleViolation(message, config, matchedTerm, matchType) {
         const action = config.action || 'delete';
+        if (action !== 'log_only') {
+            this.bot.discordLogger?.markMessageRemoval(message, {
+                event: 'word_filter_message_deleted',
+                title: 'Word Filter Message Removed',
+                module: 'Word Filter'
+            });
+        }
         
         // Check user cooldown to prevent action spam
         const cooldownKey = `${message.guild.id}:${message.author.id}`;
@@ -514,19 +522,32 @@ class WordFilterEngine {
     }
 
     async sendModLog(message, config, matchedTerm, matchType, action) {
+        const actionLabels = {
+            'delete': 'Message Deleted',
+            'warn': 'Warned + Deleted',
+            'mute': 'Muted + Deleted',
+            'kick': 'Kicked + Deleted',
+            'log_only': 'Logged Only'
+        };
+
+        if (this.bot.discordLogger) {
+            return this.bot.discordLogger.logSecurity(message.guild, {
+                event: 'word_filter_triggered',
+                title: 'Word Filter Triggered',
+                user: message.author,
+                channel: message.channel,
+                severity: 'Medium',
+                action: actionLabels[action] || action,
+                reason: `Configured ${matchType} filter matched`,
+                module: 'Word Filter',
+                details: { mode: config.mode }
+            });
+        }
         if (!config.modLogChannel) return;
-        
+
         try {
             const channel = await message.guild.channels.fetch(config.modLogChannel).catch(() => null);
             if (!channel) return;
-            
-            const actionLabels = {
-                'delete': 'Message Deleted',
-                'warn': 'Warned + Deleted',
-                'mute': 'Muted + Deleted',
-                'kick': 'Kicked + Deleted',
-                'log_only': 'Logged Only'
-            };
             
             const embed = new EmbedBuilder()
                 .setColor(0xFFA500)

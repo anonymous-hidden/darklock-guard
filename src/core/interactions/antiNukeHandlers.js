@@ -26,6 +26,8 @@
 
 'use strict';
 
+const { getRuntimeGuildConfig } = require('../../services/runtime-guild-config');
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // SECTION 1: IN-MEMORY DATA STRUCTURES (zero allocation hot path)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -44,7 +46,7 @@ const ringBuffer = Object.create(null);
  */
 const dangerScores = Object.create(null);
 
-/** Enabled state cache: Map<guildId, {enabled, expiresAt}> */
+/** Effective runtime config cache: Map<guildId, {enabled, config, expiresAt}> */
 const enabledCache = new Map();
 const ENABLED_CACHE_TTL = 5000;
 
@@ -123,16 +125,48 @@ const CANARY_PATTERNS = [
 // SECTION 3: HELPERS
 // ═══════════════════════════════════════════════════════════════════════════════
 
+function parseObject(value, fallback = {}) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    if (typeof value !== 'string') return fallback;
+    try {
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+function parseArray(value) {
+    if (Array.isArray(value)) return value.map(String);
+    if (typeof value !== 'string') return [];
+    try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+        return [];
+    }
+}
+
+async function getAntiNukeConfig(guildId, bot, forceRefresh = false) {
+    const cached = enabledCache.get(guildId);
+    if (!forceRefresh && cached && Date.now() < cached.expiresAt) return cached.config;
+    try {
+        const config = await getRuntimeGuildConfig(bot, guildId);
+        enabledCache.set(guildId, {
+            enabled: !!config?.antinuke_enabled,
+            config: config || {},
+            expiresAt: Date.now() + ENABLED_CACHE_TTL
+        });
+        return config || {};
+    } catch {
+        return {};
+    }
+}
+
 /** Check if anti-nuke is enabled for a guild, with short-lived cache. */
 async function checkEnabled(guildId, bot) {
-    const cached = enabledCache.get(guildId);
-    if (cached && Date.now() < cached.expiresAt) return cached.enabled;
-    try {
-        const config = await bot.database.getGuildConfig(guildId);
-        const enabled = config?.antinuke_enabled ? true : false;
-        enabledCache.set(guildId, { enabled, expiresAt: Date.now() + ENABLED_CACHE_TTL });
-        return enabled;
-    } catch { return false; }
+    const config = await getAntiNukeConfig(guildId, bot);
+    return !!config.antinuke_enabled;
 }
 
 /** Invalidate enabled cache (called from dashboard settings save). */
@@ -148,6 +182,50 @@ function isImmune(guild, userId, bot) {
     if (bot.antiNuke?.whitelistedUsers?.get(guild.id)?.has(userId)) return true;
     if (bot.antiNuke?.blockedUsers?.get(guild.id)?.has(userId)) return true;
     return false;
+}
+
+const PROTECTION_KEYS = {
+    channelDelete: 'channel_delete',
+    channelCreate: 'channel_create',
+    roleDelete: 'role_delete',
+    roleCreate: 'role_create',
+    banAdd: 'ban',
+    memberKick: 'kick',
+    webhookCreate: 'webhook'
+};
+
+function isActionProtected(actionType, config) {
+    const key = PROTECTION_KEYS[actionType];
+    if (!key) return true;
+    const protections = parseObject(config?.antinuke_protections, {});
+    return protections[key] !== false;
+}
+
+function getConfiguredThreshold(actionType, config) {
+    const base = THRESHOLDS[actionType];
+    if (!base) return null;
+
+    const configuredLimit = ['channelCreate', 'channelDelete'].includes(actionType)
+        ? config?.antinuke_channel_limit
+        : ['banAdd', 'memberKick'].includes(actionType)
+            ? config?.antinuke_ban_limit
+            : config?.antinuke_role_limit;
+    const limit = Number(configuredLimit);
+    const windowSeconds = Number(config?.antinuke_window);
+
+    return {
+        count: Number.isInteger(limit) && limit >= 1 && limit <= 50 ? limit : base.count,
+        windowMs: Number.isInteger(windowSeconds) && windowSeconds >= 5 && windowSeconds <= 120
+            ? windowSeconds * 1000
+            : base.windowMs
+    };
+}
+
+async function hasWhitelistedRole(guild, userId, config) {
+    const roleIds = new Set(parseArray(config?.antinuke_whitelist));
+    if (!userId || roleIds.size === 0) return false;
+    const member = guild.members.cache.get(userId) || await guild.members.fetch(userId).catch(() => null);
+    return !!member?.roles?.cache?.some(role => roleIds.has(String(role.id)));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -250,7 +328,7 @@ function resetDangerScore(guildId, userId) {
 }
 
 // Score decay cleanup (runs every 30s)
-setInterval(() => {
+const scoreDecayTimer = setInterval(() => {
     const now = Date.now();
     for (const guildId in dangerScores) {
         for (const userId in dangerScores[guildId]) {
@@ -265,6 +343,7 @@ setInterval(() => {
         }
     }
 }, 30000);
+scoreDecayTimer.unref?.();
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // SECTION 6: CANARY TRAP DETECTION
@@ -446,12 +525,13 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 // SECTION 9: AUDIT LOG RESOLUTION (called ONCE post-detection)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-async function resolveExecutor(guild, auditLogType, windowMs = 10000) {
+async function resolveExecutor(guild, auditLogType, windowMs = 10000, targetId = null) {
     try {
         const logs = await guild.fetchAuditLogs({ type: auditLogType, limit: 5 });
         const cutoff = Date.now() - windowMs;
         for (const entry of logs.entries.values()) {
-            if (entry.createdTimestamp >= cutoff && entry.executor) {
+            const targetMatches = !targetId || String(entry.target?.id || '') === String(targetId);
+            if (entry.createdTimestamp >= cutoff && entry.executor && targetMatches) {
                 return entry.executor;
             }
         }
@@ -478,8 +558,8 @@ async function detectAndRespond(guild, actionType, details, bot, extraContext) {
     if (!bot.antiNuke || !guild) return;
 
     const guildId = guild.id;
-    const enabled = await checkEnabled(guildId, bot);
-    if (!enabled) {
+    const config = await getAntiNukeConfig(guildId, bot);
+    if (!config.antinuke_enabled) {
         const cnt = (disabledLogCounter.get(guildId) || 0) + 1;
         disabledLogCounter.set(guildId, cnt);
         if (cnt === 1 || cnt % 10 === 0) {
@@ -488,6 +568,8 @@ async function detectAndRespond(guild, actionType, details, bot, extraContext) {
         return;
     }
     disabledLogCounter.delete(guildId);
+
+    if (!isActionProtected(actionType, config)) return;
 
     // ── [1] CANARY TRAP CHECK ───────────────────────────────────────────
     const targetName = details.channelName || details.roleName || null;
@@ -501,8 +583,12 @@ async function detectAndRespond(guild, actionType, details, bot, extraContext) {
         await activateLockdown(guild, `Canary trap: ${targetName} was deleted`, bot);
 
         // Try to resolve who did it and punish them
-        const executor = await resolveExecutor(guild, AUDIT_TYPES[actionType], 10000);
+        const executor = await resolveExecutor(guild, AUDIT_TYPES[actionType], 10000, targetId);
         if (executor && !isImmune(guild, executor.id, bot)) {
+            if (await hasWhitelistedRole(guild, executor.id, config)) {
+                await deactivateLockdown(guild, bot);
+                return;
+            }
             await executeKillSwitch(guild, executor.id, `Canary trap: ${targetName}`, bot);
 
             // Build violation for full recovery
@@ -536,7 +622,7 @@ async function detectAndRespond(guild, actionType, details, bot, extraContext) {
     const scoreTriggered = currentScore >= SCORE_THRESHOLDS.killSwitch;
 
     // ── [5] COUNT THRESHOLD CHECK (legacy backup) ──────────────────────
-    const threshold = THRESHOLDS[actionType];
+    const threshold = getConfiguredThreshold(actionType, config);
     const recentCount = threshold
         ? bufferRecent(guildId, provisional, actionType, threshold.windowMs).length
         : 0;
@@ -562,14 +648,15 @@ async function detectAndRespond(guild, actionType, details, bot, extraContext) {
         // ── PRE-EMPTIVE LOCKDOWN ────────────────────────────────────────
         // Fire IMMEDIATELY — don't wait for audit log. A nuke bot can create
         // 100 channels in the time we wait for the audit API. Lock now, identify later.
-        activateLockdown(guild, `Pre-emptive lockdown: ${triggerReason}`, bot).catch(e =>
+        const lockdownPromise = activateLockdown(guild, `Pre-emptive lockdown: ${triggerReason}`, bot).catch(e =>
             bot.logger.warn(`[AntiNuke] Pre-emptive lockdown failed: ${e.message}`)
         );
 
         // ── [6] RESOLVE EXECUTOR via audit log ─────────────────────────
         // Shorter timeout for create events (the real damage is already happening).
         const auditTimeout = ['channelCreate', 'roleCreate'].includes(actionType) ? 3000 : 8000;
-        const executor = await resolveExecutor(guild, AUDIT_TYPES[actionType], auditTimeout);
+        const auditTargetId = details.targetId || details.channelId || details.roleId || details.botId || null;
+        const executor = await resolveExecutor(guild, AUDIT_TYPES[actionType], auditTimeout, auditTargetId);
         if (!executor) {
             bot.logger.warn(`[AntiNuke] ⚠️ Could not resolve executor for ${actionType} — running anonymous cleanup`);
             // bufferPush fires BEFORE the dedup check, so __pending__ has ALL events
@@ -605,8 +692,17 @@ async function detectAndRespond(guild, actionType, details, bot, extraContext) {
             return;
         }
 
+        if (await hasWhitelistedRole(guild, userId, config)) {
+            await lockdownPromise;
+            await deactivateLockdown(guild, bot);
+            if (ringBuffer[guildId]?.[provisional]) delete ringBuffer[guildId][provisional];
+            resetDangerScore(guildId, provisional);
+            handlingViolation.delete(dedupKey);
+            return;
+        }
+
         // Re-check enabled live
-        const liveConfig = await bot.database.getGuildConfig(guildId);
+        const liveConfig = await getAntiNukeConfig(guildId, bot, true);
         if (!liveConfig?.antinuke_enabled) { handlingViolation.delete(dedupKey); return; }
 
         // ── IMMEDIATE RESPONSE: Kill switch ────────────────────────────
@@ -763,8 +859,10 @@ async function handleRoleUpdate(oldRole, newRole, bot) {
     if (!(await checkEnabled(guild.id, bot))) return;
 
     // For dangerous perm grants, we DO fetch audit log immediately (low frequency event)
-    const executor = await resolveExecutor(guild, AUDIT_TYPES.roleUpdate, 6000);
+    const executor = await resolveExecutor(guild, AUDIT_TYPES.roleUpdate, 6000, newRole.id);
     if (!executor || isImmune(guild, executor.id, bot)) return;
+    const config = await getAntiNukeConfig(guild.id, bot);
+    if (await hasWhitelistedRole(guild, executor.id, config)) return;
 
     // Feed into danger score + ring buffer under the REAL userId
     bufferPush(guild.id, executor.id, 'roleUpdate', {
@@ -831,41 +929,10 @@ async function handleMemberRemove(member, bot) {
     if (!bot.antiNuke) return;
     const guild = member.guild;
 
-    if (!(await checkEnabled(guild.id, bot))) return;
-
-    try {
-        const logs = await guild.fetchAuditLogs({ type: AUDIT_TYPES.memberKick, limit: 1 }).catch(() => null);
-        if (!logs) return;
-        const entry = logs.entries.first();
-        if (!entry?.executor) return;
-        if (Date.now() - entry.createdTimestamp > 6000) return;
-        if (entry.target?.id !== member.id) return;
-
-        const userId = entry.executor.id;
-        if (isImmune(guild, userId, bot)) return;
-
-        bufferPush(guild.id, userId, 'memberKick', {
-            targetId: member.id, targetTag: member.user?.username
-        });
-        const score = addDangerScore(guild.id, userId, 'memberKick');
-
-        if (score >= SCORE_THRESHOLDS.killSwitch) {
-            await executeKillSwitch(guild, userId, `Mass kicks (score ${Math.round(score)})`, bot);
-        }
-        if (score >= SCORE_THRESHOLDS.quarantine) {
-            const allActions = allEventsForUser(guild.id, userId);
-            const violation = {
-                violated: true, actionType: 'memberKick',
-                count: allActions.length, limit: 0, window: 0,
-                actions: allActions, detectedAt: Date.now(),
-                violationType: 'danger_score', executor: entry.executor,
-                dangerScore: Math.round(score),
-                triggerReason: `Mass kicks score ${Math.round(score)}`,
-            };
-            await bot.antiNuke.handleViolation(guild, userId, violation);
-            resetDangerScore(guild.id, userId);
-        }
-    } catch { /* ignore */ }
+    await detectAndRespond(guild, 'memberKick', {
+        targetId: member.id,
+        targetTag: member.user?.username
+    }, bot);
 }
 
 async function handleBotAdd(member, bot) {
@@ -879,7 +946,7 @@ async function handleBotAdd(member, bot) {
 
     if (!(await checkEnabled(guild.id, bot))) return;
 
-    const executor = await resolveExecutor(guild, AUDIT_TYPES.botAdd, 12000);
+    const executor = await resolveExecutor(guild, AUDIT_TYPES.botAdd, 12000, member.id);
 
     // ── PRE-EMPTIVE BOT PROTECTION ─────────────────────────────────────
     // If the bot has dangerous permissions, quarantine it immediately
@@ -923,7 +990,8 @@ async function handleBotAdd(member, bot) {
     }
 
     // Score the person who added the bot
-    if (executor && !isImmune(guild, executor.id, bot)) {
+    const config = await getAntiNukeConfig(guild.id, bot);
+    if (executor && !isImmune(guild, executor.id, bot) && !(await hasWhitelistedRole(guild, executor.id, config))) {
         bufferPush(guild.id, executor.id, 'botAdd', {
             botId: member.id, botTag: member.user.username
         });
@@ -1037,4 +1105,6 @@ module.exports = {
     // Testing/debug
     getDangerScores: () => dangerScores,
     getRingBuffer: () => ringBuffer,
+    getConfiguredThreshold,
+    isActionProtected,
 };

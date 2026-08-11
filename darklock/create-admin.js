@@ -1,123 +1,176 @@
 #!/usr/bin/env node
 /**
  * Darklock Admin CLI - Create Admin Account
- * 
+ *
  * Usage:
- *   node create-admin.js <email> <password> [role]
- * 
- * Arguments:
- *   email     - Admin email address
- *   password  - Password (min 12 characters)
- *   role      - owner|coowner|admin|mod|helper|bug_tester|pr (default: admin)
- * 
- * Example:
- *   node create-admin.js admin@example.com MySecurePass123! owner
- * 
- * SECURITY NOTES:
- * - Password will be hashed with bcrypt (12 rounds)
- * - Never store or log plaintext passwords
- * - Use a strong, unique password
+ *   node create-admin.js <email> [role]
+ *
+ * The password is read without terminal echo. Non-interactive automation may
+ * provide ADMIN_CREATE_PASSWORD; it is removed from this process immediately.
  */
 
 const path = require('path');
 
-// Load environment variables
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const db = require('./utils/database');
-const { createAdmin, initializeAdminTables, BCRYPT_ROUNDS } = require('./routes/admin-auth');
+const { createAdmin, initializeAdminTables, PASSWORD_HASH_ALGORITHM } = require('./routes/admin-auth');
+
+const VALID_ROLES = Object.freeze([
+    'owner',
+    'coowner',
+    'admin',
+    'mod',
+    'helper',
+    'bug_tester',
+    'pr'
+]);
+
+function readHiddenSecret(promptText) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY || typeof process.stdin.setRawMode !== 'function') {
+        return Promise.reject(new Error(
+            'A secure interactive terminal is required. For automation, set ADMIN_CREATE_PASSWORD.'
+        ));
+    }
+
+    return new Promise((resolve, reject) => {
+        let secret = '';
+        const wasRaw = Boolean(process.stdin.isRaw);
+
+        const cleanup = () => {
+            process.stdin.off('data', onData);
+            process.stdin.setRawMode(wasRaw);
+            process.stdin.pause();
+        };
+
+        const finish = () => {
+            cleanup();
+            process.stdout.write('\n');
+            resolve(secret);
+        };
+
+        const cancel = () => {
+            cleanup();
+            process.stdout.write('\n');
+            reject(new Error('Password entry cancelled'));
+        };
+
+        const onData = (chunk) => {
+            for (const character of chunk.toString('utf8')) {
+                if (character === '\u0003') {
+                    cancel();
+                    return;
+                }
+
+                if (character === '\r' || character === '\n') {
+                    finish();
+                    return;
+                }
+
+                if (character === '\u007f' || character === '\b') {
+                    secret = secret.slice(0, -1);
+                    continue;
+                }
+
+                if (character >= ' ' && secret.length < 1024) {
+                    secret += character;
+                }
+            }
+        };
+
+        process.stdout.write(promptText);
+        process.stdin.setEncoding('utf8');
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        process.stdin.on('data', onData);
+    });
+}
+
+async function readAdminPassword() {
+    const injectedPassword = process.env.ADMIN_CREATE_PASSWORD;
+    delete process.env.ADMIN_CREATE_PASSWORD;
+
+    if (injectedPassword !== undefined) {
+        return injectedPassword;
+    }
+
+    const password = await readHiddenSecret('Password: ');
+    const confirmation = await readHiddenSecret('Confirm password: ');
+
+    if (password !== confirmation) {
+        throw new Error('Passwords do not match');
+    }
+
+    return password;
+}
+
+function printHelp() {
+    console.log(`
+Darklock Admin CLI - Create Admin Account
+
+Usage:
+  node create-admin.js <email> [role]
+
+Arguments:
+  email  - Admin email address (required)
+  role   - owner|coowner|admin|mod|helper|bug_tester|pr (default: admin)
+
+Security:
+  - Password is entered through a hidden prompt
+  - Non-interactive use may set ADMIN_CREATE_PASSWORD
+  - Password is hashed with ${PASSWORD_HASH_ALGORITHM}
+`);
+}
 
 async function main() {
     const args = process.argv.slice(2);
 
-    // Display help if requested
     if (args.includes('--help') || args.includes('-h')) {
-        console.log(`
-Darklock Admin CLI - Create Admin Account
-
-Usage:
-  node create-admin.js <email> <password> [role]
-
-Arguments:
-  email     - Admin email address (required)
-  password  - Password, min 12 characters (required)
-    role      - owner|coowner|admin|mod|helper|bug_tester|pr (default: admin)
-
-Examples:
-  node create-admin.js admin@example.com MySecurePass123!
-  node create-admin.js owner@example.com SuperSecure456! owner
-
-Security:
-  - Password hashed with bcrypt (${BCRYPT_ROUNDS} rounds)
-  - Passwords are never stored in plaintext
-  - Use a strong, unique password
-`);
-        process.exit(0);
+        printHelp();
+        return;
     }
 
-    // Parse arguments
-    const [email, password, role = 'admin'] = args;
+    const [email, role = 'admin', ...unexpected] = args;
 
-    // Validate arguments
-    if (!email || !password) {
-        console.error('❌ Error: Email and password are required');
-        console.error('');
-        console.error('Usage: node create-admin.js <email> <password> [role]');
-        console.error('Run with --help for more information');
-        process.exit(1);
+    if (!email || unexpected.length > 0) {
+        throw new Error('Usage: node create-admin.js <email> [role]');
     }
 
-    // Validate email format
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(email)) {
-        console.error('❌ Error: Invalid email format');
-        process.exit(1);
+        throw new Error('Invalid email format');
     }
 
-    // Validate password strength
-    if (password.length < 12) {
-        console.error('❌ Error: Password must be at least 12 characters');
-        process.exit(1);
+    if (!VALID_ROLES.includes(role)) {
+        throw new Error(`Role must be one of: ${VALID_ROLES.join(', ')}`);
     }
 
-    // Validate role
-    const validRoles = ['owner', 'coowner', 'admin', 'mod', 'helper', 'bug_tester', 'pr'];
-    if (!validRoles.includes(role)) {
-        console.error('❌ Error: Role must be one of: ' + validRoles.join(', '));
-        process.exit(1);
+    const password = await readAdminPassword();
+    if (typeof password !== 'string' || password.length < 12 || password.length > 1024) {
+        throw new Error('Password must be between 12 and 1024 characters');
     }
 
-    try {
-        console.log('🔄 Initializing database...');
-        await db.initialize();
+    await db.initialize();
+    await initializeAdminTables();
 
-        console.log('🔄 Setting up admin tables...');
-        await initializeAdminTables();
-
-        console.log('🔄 Creating admin account...');
-        const admin = await createAdmin(email, password, role);
-
-        console.log('');
-        console.log('✅ Admin account created successfully!');
-        console.log('');
-        console.log('   Email:', admin.email);
-        console.log('   Role:', admin.role);
-        console.log('   ID:', admin.id);
-        console.log('');
-        console.log('🔐 You can now sign in at /signin');
-        console.log('');
-
-        // Close database connection
-        process.exit(0);
-
-    } catch (err) {
-        if (err.message?.includes('UNIQUE constraint failed') || err.message?.includes('already exists')) {
-            console.error('❌ Error: An admin with this email already exists');
-        } else {
-            console.error('❌ Error:', err.message);
-        }
-        process.exit(1);
-    }
+    const admin = await createAdmin(email, password, role);
+    console.log(`Admin account created successfully (role: ${admin.role}, id: ${admin.id}).`);
 }
 
-main();
+if (require.main === module) {
+    main().catch((error) => {
+        const message = error?.message?.includes('UNIQUE constraint failed') ||
+            error?.message?.includes('already exists')
+            ? 'An admin with this email already exists'
+            : error?.message || 'Admin account creation failed';
+        console.error(`Error: ${message}`);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = {
+    VALID_ROLES,
+    readHiddenSecret,
+    readAdminPassword,
+    main
+};

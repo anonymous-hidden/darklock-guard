@@ -1,4 +1,5 @@
 const { Events } = require('discord.js');
+const { getEntitlementService } = require('../services/entitlements');
 
 module.exports = {
     name: Events.MessageReactionAdd,
@@ -35,6 +36,15 @@ module.exports = {
             );
 
             if (verificationChallenge) {
+                await client.database.run(
+                    'UPDATE captcha_challenges SET failed = 1 WHERE id = ?',
+                    [verificationChallenge.id]
+                ).catch(() => {});
+                await user.send(
+                    'This legacy reaction verification challenge has expired. Use the current verification panel.'
+                ).catch(() => {});
+                return;
+                /* Legacy implementation retained below for migration reference only. */
                 try {
                     const data = JSON.parse(verificationChallenge.challenge_data || '{}');
                     
@@ -125,6 +135,16 @@ module.exports = {
             }
 
             // ========== REACTION ROLE HANDLER ==========
+            const plan = await getEntitlementService(client.bot)
+                .guildHasTier(guild.id, 'pro')
+                .catch(() => ({ allowed: false, state: 'unavailable' }));
+            if (plan?.state !== 'current' || plan.allowed !== true) return;
+
+            const reactionConfig = client.bot?.configService
+                ? await client.bot.configService.resolveEffective(guild.id)
+                : await client.database.getGuildConfig(guild.id);
+            if (!(reactionConfig?.reaction_roles_enabled || reactionConfig?.reactionroles_enabled)) return;
+
             // Check if this is a reaction role message
             const panel = await client.database.get(
                 'SELECT * FROM reaction_role_panels WHERE message_id = ? AND guild_id = ? AND type = ?',

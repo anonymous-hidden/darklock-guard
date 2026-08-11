@@ -1,10 +1,10 @@
 /**
  * Darklock Platform - Authentication Routes
  * Handles user registration, login, logout, and session management
- * Uses bcrypt for password hashing and JWT for session tokens
- * 
+ * Uses Argon2id with an external pepper and JWT session tokens
+ *
  * UPDATED: Now uses SQLite database instead of JSON files for persistence
- * 
+ *
  * Security Features:
  * - JWT with jti (JWT ID) for session invalidation
  * - Persistent SQLite storage on /data volume
@@ -16,7 +16,6 @@
 
 const express = require('express');
 const router = express.Router();
-const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const path = require('path');
@@ -37,6 +36,7 @@ const db = require('../utils/database');
 
 // Email service
 const emailService = require('../utils/email');
+const { hashPassword, verifyPassword } = require('../services/PasswordHasher');
 
 // Security utilities
 const {
@@ -73,7 +73,7 @@ function generateToken(user, secret, jti, twoFactorVerified = false, expiresIn =
 async function createSessionRecord(userId, jti, req) {
     // Generate session ID
     const sessionId = crypto.randomBytes(16).toString('hex');
-    
+
     // Database automatically cleans up expired sessions
     const session = await db.createSession({
         id: sessionId,
@@ -102,14 +102,14 @@ function getClientIP(req) {
  */
 function parseUserAgent(ua) {
     if (!ua) return 'Unknown Device';
-    
+
     // Browser detection
     let browser = 'Unknown Browser';
     if (ua.includes('Firefox/')) browser = 'Firefox';
     else if (ua.includes('Edg/')) browser = 'Edge';
     else if (ua.includes('Chrome/')) browser = 'Chrome';
     else if (ua.includes('Safari/') && !ua.includes('Chrome')) browser = 'Safari';
-    
+
     // OS detection
     if (ua.includes('Windows NT 10')) return `Windows • ${browser}`;
     if (ua.includes('Windows')) return `Windows • ${browser}`;
@@ -118,7 +118,7 @@ function parseUserAgent(ua) {
     if (ua.includes('iPhone')) return 'iPhone • Safari';
     if (ua.includes('iPad')) return 'iPad • Safari';
     if (ua.includes('Android')) return `Android • ${browser}`;
-    
+
     return `Unknown Device • ${browser}`;
 }
 
@@ -127,7 +127,7 @@ function parseUserAgent(ua) {
  */
 function validatePassword(password) {
     const errors = [];
-    
+
     if (password.length < 8) {
         errors.push('Password must be at least 8 characters long');
     }
@@ -143,7 +143,7 @@ function validatePassword(password) {
     if (!/[^A-Za-z0-9]/.test(password)) {
         errors.push('Password must contain at least one special character');
     }
-    
+
     return errors;
 }
 
@@ -160,7 +160,7 @@ function validateEmail(email) {
  */
 function validateUsername(username) {
     const errors = [];
-    
+
     if (username.length < 3) {
         errors.push('Username must be at least 3 characters long');
     }
@@ -170,7 +170,7 @@ function validateUsername(username) {
     if (!/^[a-zA-Z0-9_-]+$/.test(username)) {
         errors.push('Username can only contain letters, numbers, underscores, and hyphens');
     }
-    
+
     return errors;
 }
 
@@ -180,13 +180,13 @@ function validateUsername(username) {
 async function verifyTokenSilent(token, secret) {
     try {
         const decoded = jwt.verify(token, secret);
-        
+
         // Check if session is still valid (not revoked) in database
         const session = await db.getSessionByJti(decoded.jti);
         if (!session || session.revokedAt) {
             return null; // Session was revoked
         }
-        
+
         return decoded;
     } catch (err) {
         return null;
@@ -206,7 +206,11 @@ async function verifyToken(token, secret) {
 // ============================================================================
 
 const PASSKEY_CEREMONY_TTL_MS = 5 * 60 * 1000;
-const passkeyCeremonies = new Map();
+const PASSKEY_REGISTRATION_AUTH_MAX_AGE_SECONDS = 10 * 60;
+const PASSKEY_KEY_BYTES = 32;
+const PASSKEY_FLOW_COOKIE = 'darklock_passkey_flow';
+const PASSKEY_FLOW_PATH = '/platform/auth/passkeys';
+let cachedPasskeyEncryptionKey = null;
 
 function toBase64Url(value) {
     return Buffer.from(value).toString('base64url');
@@ -217,9 +221,34 @@ function fromBase64Url(value) {
 }
 
 function getPasskeyEncryptionKey() {
-    // Keep passkey credential material encrypted at rest even if no dedicated key is set.
-    const source = process.env.PASSKEY_ENCRYPTION_KEY || getJwtSecret();
-    return crypto.createHash('sha256').update(String(source)).digest();
+    if (cachedPasskeyEncryptionKey) return cachedPasskeyEncryptionKey;
+
+    const source = String(process.env.PASSKEY_ENCRYPTION_KEY || '').trim();
+    if (!source) throw new Error('PASSKEY_ENCRYPTION_KEY is required for passkey operations');
+
+    let key;
+    if (/^[a-f0-9]{64}$/i.test(source)) {
+        key = Buffer.from(source, 'hex');
+    } else if (/^[A-Za-z0-9+/]+={0,2}$/.test(source)) {
+        key = Buffer.from(source, 'base64');
+        const canonical = key.toString('base64').replace(/=+$/, '');
+        if (canonical !== source.replace(/=+$/, '')) key = null;
+    }
+
+    if (!key || key.length !== PASSKEY_KEY_BYTES) {
+        if (key) key.fill(0);
+        throw new Error('PASSKEY_ENCRYPTION_KEY must be a dedicated 32-byte hex or base64 key');
+    }
+
+    const jwtKeyHash = crypto.createHash('sha256').update(getJwtSecret(), 'utf8').digest();
+    const passkeySourceHash = crypto.createHash('sha256').update(source, 'utf8').digest();
+    if (crypto.timingSafeEqual(jwtKeyHash, passkeySourceHash)) {
+        key.fill(0);
+        throw new Error('PASSKEY_ENCRYPTION_KEY must not reuse JWT_SECRET');
+    }
+
+    cachedPasskeyEncryptionKey = key;
+    return cachedPasskeyEncryptionKey;
 }
 
 function encryptPasskeyField(value) {
@@ -326,7 +355,7 @@ function buildAuthCookieOptions(req, overrides = {}) {
     const options = {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax',
+        sameSite: 'strict',
         maxAge: 7 * 24 * 60 * 60 * 1000,
         ...overrides
     };
@@ -347,7 +376,7 @@ function clearAuthCookie(res, req) {
     const options = {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax'
+        sameSite: 'strict'
     };
 
     const domain = getAuthCookieDomain(req);
@@ -473,69 +502,132 @@ function getPasskeyRpId(req) {
         .map(v => v.trim())
         .filter(Boolean);
 
-    if (configured.length > 0) {
-        return configured[0];
+    if (configured.length > 1) {
+        throw new Error('PASSKEY_RP_ID must contain exactly one relying-party ID');
+    }
+
+    if (configured.length === 1) {
+        const rpID = configured[0].toLowerCase();
+        if (!/^[a-z0-9.-]+$/.test(rpID) || rpID.includes('..') || rpID.startsWith('.') || rpID.endsWith('.')) {
+            throw new Error('PASSKEY_RP_ID is invalid');
+        }
+        return rpID;
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error('PASSKEY_RP_ID is required in production');
     }
 
     const host = getPasskeyHost(req).toLowerCase();
-    return host.includes(':') ? host.split(':')[0] : host;
+    const rpID = host.includes(':') ? host.split(':')[0] : host;
+    if (!isTrustedAuthHost(rpID)) {
+        throw new Error('Passkey relying-party host is not trusted');
+    }
+    return rpID;
 }
 
-function getPasskeyExpectedOrigin(req) {
+function normalizePasskeyOrigin(value, rpID) {
+    const parsed = new URL(value);
+    const hostname = parsed.hostname.toLowerCase();
+    const isLocalDevelopment = process.env.NODE_ENV !== 'production'
+        && (hostname === 'localhost' || hostname === '127.0.0.1');
+
+    if ((!isLocalDevelopment && parsed.protocol !== 'https:')
+        || parsed.username
+        || parsed.password
+        || parsed.pathname !== '/'
+        || parsed.search
+        || parsed.hash
+        || (hostname !== rpID && !hostname.endsWith(`.${rpID}`))) {
+        throw new Error('PASSKEY_ORIGIN is invalid for the configured relying party');
+    }
+
+    return parsed.origin;
+}
+
+function getPasskeyExpectedOrigin(req, rpID) {
     const configuredOrigins = (process.env.PASSKEY_ORIGIN || '')
         .split(',')
         .map(v => v.trim())
         .filter(Boolean);
 
-    if (configuredOrigins.length === 1) {
-        return configuredOrigins[0];
+    if (configuredOrigins.length > 0) {
+        const normalized = configuredOrigins.map(origin => normalizePasskeyOrigin(origin, rpID));
+        return normalized.length === 1 ? normalized[0] : normalized;
     }
-    if (configuredOrigins.length > 1) {
-        return configuredOrigins;
+
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error('PASSKEY_ORIGIN is required in production');
     }
 
     const proto = getForwardedValue(req.headers['x-forwarded-proto']) || req.protocol || 'https';
     const host = getPasskeyHost(req);
-    return `${proto}://${host}`;
+    return normalizePasskeyOrigin(`${proto}://${host}`, rpID);
 }
 
-function createPasskeyCeremony(payload) {
-    const now = Date.now();
+function hashPasskeyFlowToken(token) {
+    return crypto.createHash('sha256').update(String(token), 'utf8').digest('hex');
+}
 
-    // Opportunistic cleanup to avoid unbounded ceremony growth.
-    for (const [id, ceremony] of passkeyCeremonies.entries()) {
-        if (!ceremony || ceremony.expiresAt <= now) {
-            passkeyCeremonies.delete(id);
-        }
-    }
-
-    const ceremonyId = crypto.randomUUID();
-    passkeyCeremonies.set(ceremonyId, {
-        ...payload,
-        createdAt: now,
-        expiresAt: now + PASSKEY_CEREMONY_TTL_MS
+function setPasskeyFlowCookie(res, token) {
+    res.cookie(PASSKEY_FLOW_COOKIE, token, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
+        path: PASSKEY_FLOW_PATH,
+        maxAge: PASSKEY_CEREMONY_TTL_MS
     });
+}
 
+function clearPasskeyFlowCookie(res) {
+    res.clearCookie(PASSKEY_FLOW_COOKIE, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
+        path: PASSKEY_FLOW_PATH
+    });
+}
+
+async function createPasskeyCeremony(res, payload) {
+    const ceremonyId = crypto.randomUUID();
+    const browserToken = crypto.randomBytes(32).toString('base64url');
+    await db.createPasskeyCeremony({
+        id: ceremonyId,
+        ...payload,
+        browserTokenHash: hashPasskeyFlowToken(browserToken),
+        expiresAt: new Date(Date.now() + PASSKEY_CEREMONY_TTL_MS).toISOString()
+    });
+    setPasskeyFlowCookie(res, browserToken);
     return ceremonyId;
 }
 
-function consumePasskeyCeremony(ceremonyId, expectedType) {
-    const ceremony = passkeyCeremonies.get(ceremonyId);
-    passkeyCeremonies.delete(ceremonyId);
+async function consumePasskeyCeremony(req, res, ceremonyId, expectedType, binding = {}) {
+    const browserToken = req.cookies?.[PASSKEY_FLOW_COOKIE];
+    clearPasskeyFlowCookie(res);
+    if (!browserToken || !ceremonyId) return null;
 
-    if (!ceremony) {
-        return null;
-    }
+    return db.consumePasskeyCeremony({
+        id: String(ceremonyId),
+        type: expectedType,
+        browserTokenHash: hashPasskeyFlowToken(browserToken),
+        userId: binding.userId || null,
+        sessionJti: binding.sessionJti || null
+    });
+}
 
-    if (ceremony.expiresAt <= Date.now()) {
-        return null;
-    }
+function getDecoyCredentialId(identifier) {
+    return crypto
+        .createHmac('sha256', getPasskeyEncryptionKey())
+        .update(`darklock-passkey-decoy:${String(identifier).trim().toLowerCase()}`, 'utf8')
+        .digest('base64url');
+}
 
-    if (expectedType && ceremony.type !== expectedType) {
-        return null;
-    }
-
-    return ceremony;
+function rejectPasskeyAuthentication(req, res, status = 401) {
+    req.recordAttempt(false);
+    return res.status(status).json({
+        success: false,
+        error: 'Passkey authentication could not be completed'
+    });
 }
 
 async function getAuthenticatedUser(req, res) {
@@ -558,6 +650,27 @@ async function getAuthenticatedUser(req, res) {
     }
 
     return { decoded, user };
+}
+
+function hasRecentPrimaryAuthentication(decoded, nowSeconds = Math.floor(Date.now() / 1000)) {
+    const issuedAt = Number(decoded?.iat);
+    return Number.isFinite(issuedAt)
+        && issuedAt > 0
+        && nowSeconds - issuedAt >= 0
+        && nowSeconds - issuedAt <= PASSKEY_REGISTRATION_AUTH_MAX_AGE_SECONDS;
+}
+
+async function rotateAuthenticatedSession(req, res, user, previousClaims = {}) {
+    const jti = generateJti();
+    const token = generateToken(
+        user,
+        getJwtSecret(),
+        jti,
+        previousClaims.twoFactorVerified === true
+    );
+
+    await createSessionRecord(user.id, jti, req);
+    setAuthCookie(res, req, token);
 }
 
 // ============================================================================
@@ -621,7 +734,7 @@ router.get('/signup', async (req, res) => {
 router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
     try {
         const { username, email, password, confirmPassword, emailUpdatesOptIn } = req.body;
-        
+
         // Validate all fields present
         if (!username || !email || !password || !confirmPassword) {
             req.recordAttempt(false);
@@ -630,7 +743,7 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 error: 'All fields are required'
             });
         }
-        
+
         // Validate username
         const usernameErrors = validateUsername(username);
         if (usernameErrors.length > 0) {
@@ -640,7 +753,7 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 error: usernameErrors[0]
             });
         }
-        
+
         // Validate email
         if (!validateEmail(email)) {
             req.recordAttempt(false);
@@ -649,7 +762,7 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 error: 'Please enter a valid email address'
             });
         }
-        
+
         // Validate password
         const passwordErrors = validatePassword(password);
         if (passwordErrors.length > 0) {
@@ -659,7 +772,7 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 error: passwordErrors[0]
             });
         }
-        
+
         // Check password confirmation
         if (password !== confirmPassword) {
             req.recordAttempt(false);
@@ -668,7 +781,7 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 error: 'Passwords do not match'
             });
         }
-        
+
         // Check for existing username (case-insensitive)
         const existingUsername = await db.getUserByUsername(username);
         const existingEmail = await db.getUserByEmail(email);
@@ -679,13 +792,12 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 error: 'Account creation failed. An account with this email or username may already exist.'
             });
         }
-        
-        // Hash password with bcrypt (cost factor 12)
-        const hashedPassword = await bcrypt.hash(password, 12);
-        
+
+        const hashedPassword = await hashPassword(password);
+
         // Generate user ID
         const userId = crypto.randomBytes(16).toString('hex');
-        
+
         // Create new user in database
         const newUser = await db.createUser({
             id: userId,
@@ -698,47 +810,47 @@ router.post('/signup', rateLimitMiddleware('signup'), async (req, res) => {
                 emailUpdatesOptIn: emailUpdatesOptIn === true || emailUpdatesOptIn === 'true'
             }
         });
-        
+
         // Also update the email_updates_opt_in field directly
         if (emailUpdatesOptIn === true || emailUpdatesOptIn === 'true') {
             await db.run(`
-                UPDATE users 
-                SET email_updates_opt_in = 1 
+                UPDATE users
+                SET email_updates_opt_in = 1
                 WHERE id = ?
             `, [userId]);
         }
-        
+
         if (!newUser) {
             return res.status(500).json({
                 success: false,
                 error: 'Failed to create account. Please try again.'
             });
         }
-        
+
         // Generate JWT with jti (new users have no 2FA, so twoFactorVerified = false)
         const secret = getJwtSecret();
         const jti = generateJti();
         const token = generateToken(newUser, secret, jti, false);
-        
+
         // Create session record
         await createSessionRecord(newUser.id, jti, req);
-        
+
         // Set secure cookie
         setAuthCookie(res, req, token);
-        
+
         req.recordAttempt(true);
         console.log(`[Darklock Auth] New user registered: ${username}`);
-        
+
         // Send welcome email (non-blocking)
         emailService.sendWelcomeEmail(newUser.email, newUser.username)
             .catch(err => console.error('[Email] Failed to send welcome email:', err));
-        
+
         res.json({
             success: true,
             message: 'Account created successfully',
             redirect: consumePostAuthRedirect(req, res)
         });
-        
+
     } catch (err) {
         console.error('[Darklock Auth] Signup error:', err);
         res.status(500).json({
@@ -756,7 +868,7 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
     try {
         const { username, email, identifier, password, totpCode } = req.body || {};
         const loginIdentifier = String(identifier || username || email || '').trim();
-        
+
         // Validate required fields
         if (!loginIdentifier || !password) {
             req.recordAttempt(false);
@@ -765,13 +877,13 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
                 error: 'Username/email and password are required'
             });
         }
-        
+
         // Find user by username or email (case-insensitive)
         let user = await db.getUserByUsername(loginIdentifier);
         if (!user) {
             user = await db.getUserByEmail(loginIdentifier.toLowerCase());
         }
-        
+
         if (!user) {
             req.recordAttempt(false);
             return res.status(401).json({
@@ -779,21 +891,21 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
                 error: 'Invalid credentials'
             });
         }
-        
+
         // Verify password
-        const validPassword = await bcrypt.compare(password, user.password);
-        if (!validPassword) {
+        const passwordVerification = await verifyPassword(password, user.password);
+        if (!passwordVerification.valid) {
             req.recordAttempt(false);
             return res.status(401).json({
                 success: false,
                 error: 'Invalid credentials'
             });
         }
-        
+
         // Track 2FA verification status for this login session
         // CRITICAL: This determines if device linking is allowed
         let twoFactorVerified = false;
-        
+
         // Check 2FA if enabled
         if (user.twoFactorEnabled) {
             if (!totpCode) {
@@ -803,7 +915,7 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
                     message: 'Two-factor authentication code required'
                 });
             }
-            
+
             // Verify TOTP code
             const verified = speakeasy.totp.verify({
                 secret: user.twoFactorSecret,
@@ -811,7 +923,7 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
                 token: totpCode.toString().replace(/\s/g, ''),
                 window: 1
             });
-            
+
             if (!verified) {
                 req.recordAttempt(false);
                 return res.status(401).json({
@@ -819,37 +931,41 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
                     error: 'Invalid authentication code'
                 });
             }
-            
+
             // 2FA was successfully verified
             twoFactorVerified = true;
         } else {
             // User doesn't have 2FA enabled, so they're "verified" by default
             twoFactorVerified = true;
         }
-        
+
+        if (passwordVerification.needsRehash) {
+            await db.updateUser(user.id, { password: await hashPassword(password) });
+        }
+
         // Generate JWT with jti and 2FA verification status
         const secret = getJwtSecret();
         const jti = generateJti();
         const token = generateToken(user, secret, jti, twoFactorVerified);
-        
+
         // Create session record
         await createSessionRecord(user.id, jti, req);
-        
+
         // Update last login info in database
         await db.updateUserLastLogin(user.id, getClientIP(req));
-        
+
         // Set secure cookie
         setAuthCookie(res, req, token);
-        
+
         req.recordAttempt(true);
         console.log(`[Darklock Auth] User logged in: ${user.username}`);
-        
+
         res.json({
             success: true,
             message: 'Login successful',
             redirect: consumePostAuthRedirect(req, res)
         });
-        
+
     } catch (err) {
         console.error('[Darklock Auth] Login error:', err);
         res.status(500).json({
@@ -866,7 +982,7 @@ router.post('/login', rateLimitMiddleware('login'), async (req, res) => {
 router.post('/api/login', rateLimitMiddleware('login'), async (req, res) => {
     try {
         const { email, password } = req.body;
-        
+
         // Validate required fields
         if (!email || !password) {
             return res.status(400).json({
@@ -874,26 +990,26 @@ router.post('/api/login', rateLimitMiddleware('login'), async (req, res) => {
                 error: 'Email and password are required'
             });
         }
-        
+
         // Find user by email
         const user = await db.getUserByEmail(email);
-        
+
         if (!user) {
             return res.status(401).json({
                 success: false,
                 error: 'Invalid email or password'
             });
         }
-        
+
         // Verify password
-        const validPassword = await bcrypt.compare(password, user.password);
-        if (!validPassword) {
+        const passwordVerification = await verifyPassword(password, user.password);
+        if (!passwordVerification.valid) {
             return res.status(401).json({
                 success: false,
                 error: 'Invalid email or password'
             });
         }
-        
+
         // Check if 2FA is enabled — require TOTP code for desktop app login
         if (user.twoFactorEnabled) {
             const { totpCode } = req.body;
@@ -917,20 +1033,24 @@ router.post('/api/login', rateLimitMiddleware('login'), async (req, res) => {
                 });
             }
         }
-        
+
+        if (passwordVerification.needsRehash) {
+            await db.updateUser(user.id, { password: await hashPassword(password) });
+        }
+
         // Generate JWT with jti
         const secret = getJwtSecret();
         const jti = generateJti();
         const token = generateToken(user, secret, jti, true);
-        
+
         // Create session record
         await createSessionRecord(user.id, jti, req);
-        
+
         // Update last login
         await db.updateUserLastLogin(user.id, getClientIP(req));
-        
+
         console.log(`[Darklock Auth] Desktop app login: ${user.username}`);
-        
+
         // Set token as httpOnly cookie instead of exposing in response body
         setAuthCookie(res, req, token, { sameSite: 'strict' });
 
@@ -942,7 +1062,7 @@ router.post('/api/login', rateLimitMiddleware('login'), async (req, res) => {
                 role: user.role || 'user'
             }
         });
-        
+
     } catch (err) {
         console.error('[Darklock Auth] API login error:', err);
         res.status(500).json({
@@ -1080,17 +1200,17 @@ router.get('/me', async (req, res) => {
 router.get('/sessions', async (req, res) => {
     try {
         const token = req.cookies?.darklock_token;
-        
+
         if (!token) {
             return res.status(401).json({
                 success: false,
                 error: 'Not authenticated'
             });
         }
-        
+
         const secret = getJwtSecret();
         const decoded = await verifyToken(token, secret);
-        
+
         if (!decoded) {
             clearAuthCookie(res, req);
             return res.status(401).json({
@@ -1098,10 +1218,10 @@ router.get('/sessions', async (req, res) => {
                 error: 'Session expired'
             });
         }
-        
+
         // Get user's active sessions from database
         const userSessions = await db.getUserSessions(decoded.userId);
-        
+
         // Format sessions for response
         const formattedSessions = userSessions.map(s => ({
             id: s.id,
@@ -1111,12 +1231,12 @@ router.get('/sessions', async (req, res) => {
             createdAt: s.createdAt || s.created_at,
             current: s.jti === decoded.jti
         })).sort((a, b) => new Date(b.lastActive) - new Date(a.lastActive));
-        
+
         res.json({
             success: true,
             sessions: formattedSessions
         });
-        
+
     } catch (err) {
         console.error('[Darklock Auth] Get sessions error:', err);
         res.status(500).json({
@@ -1132,46 +1252,46 @@ router.get('/sessions', async (req, res) => {
 router.delete('/sessions/:sessionId', async (req, res) => {
     try {
         const token = req.cookies?.darklock_token;
-        
+
         if (!token) {
             return res.status(401).json({
                 success: false,
                 error: 'Not authenticated'
             });
         }
-        
+
         const secret = getJwtSecret();
         const decoded = await verifyToken(token, secret);
-        
+
         if (!decoded) {
             return res.status(401).json({
                 success: false,
                 error: 'Session expired'
             });
         }
-        
+
         const { sessionId } = req.params;
-        
+
         // Get the session from database (only if it belongs to the user)
         const session = await db.getSessionById(sessionId);
         const sessionUserId = session?.userId || session?.user_id;
         const sessionRevokedAt = session?.revokedAt || session?.revoked_at;
-        
+
         if (!session || sessionUserId !== decoded.userId || sessionRevokedAt) {
             return res.status(404).json({
                 success: false,
                 error: 'Session not found'
             });
         }
-        
+
         // Revoke the session in database
         await db.revokeSessionById(sessionId);
-        
+
         res.json({
             success: true,
             message: 'Session revoked successfully'
         });
-        
+
     } catch (err) {
         console.error('[Darklock Auth] Revoke session error:', err);
         res.status(500).json({
@@ -1187,32 +1307,32 @@ router.delete('/sessions/:sessionId', async (req, res) => {
 router.post('/sessions/revoke-all', async (req, res) => {
     try {
         const token = req.cookies?.darklock_token;
-        
+
         if (!token) {
             return res.status(401).json({
                 success: false,
                 error: 'Not authenticated'
             });
         }
-        
+
         const secret = getJwtSecret();
         const decoded = await verifyToken(token, secret);
-        
+
         if (!decoded) {
             return res.status(401).json({
                 success: false,
                 error: 'Session expired'
             });
         }
-        
+
         // Revoke all sessions except current in database
         await db.revokeUserSessionsExcept(decoded.userId, decoded.jti);
-        
+
         res.json({
             success: true,
             message: 'All other sessions revoked'
         });
-        
+
     } catch (err) {
         console.error('[Darklock Auth] Revoke all sessions error:', err);
         res.status(500).json({
@@ -1228,6 +1348,7 @@ router.post('/sessions/revoke-all', async (req, res) => {
 
 router.post('/passkeys/register/options', async (req, res) => {
     try {
+        clearPasskeyFlowCookie(res);
         const auth = await getAuthenticatedUser(req, res);
         if (!auth) {
             return res.status(401).json({
@@ -1235,9 +1356,15 @@ router.post('/passkeys/register/options', async (req, res) => {
                 error: 'Not authenticated'
             });
         }
+        if (!hasRecentPrimaryAuthentication(auth.decoded)) {
+            return res.status(403).json({
+                success: false,
+                error: 'Please sign in again before adding a passkey'
+            });
+        }
 
         const rpID = getPasskeyRpId(req);
-        const expectedOrigin = getPasskeyExpectedOrigin(req);
+        const expectedOrigin = getPasskeyExpectedOrigin(req, rpID);
 
         const existingCredentials = await db.getPasskeyCredentialsByUser(auth.user.id);
         const excludeCredentials = [];
@@ -1274,9 +1401,10 @@ router.post('/passkeys/register/options', async (req, res) => {
             supportedAlgorithmIDs: [-7, -257]
         });
 
-        const ceremonyId = createPasskeyCeremony({
+        const ceremonyId = await createPasskeyCeremony(res, {
             type: 'registration',
             userId: auth.user.id,
+            sessionJti: auth.decoded.jti,
             challenge: options.challenge,
             rpID,
             expectedOrigin
@@ -1301,6 +1429,7 @@ router.post('/passkeys/register/verify', async (req, res) => {
         const { ceremonyId, response, deviceLabel } = req.body || {};
 
         if (!ceremonyId || !response) {
+            clearPasskeyFlowCookie(res);
             return res.status(400).json({
                 success: false,
                 error: 'Missing passkey registration payload'
@@ -1309,14 +1438,18 @@ router.post('/passkeys/register/verify', async (req, res) => {
 
         const auth = await getAuthenticatedUser(req, res);
         if (!auth) {
+            clearPasskeyFlowCookie(res);
             return res.status(401).json({
                 success: false,
                 error: 'Not authenticated'
             });
         }
 
-        const ceremony = consumePasskeyCeremony(ceremonyId, 'registration');
-        if (!ceremony || ceremony.userId !== auth.user.id) {
+        const ceremony = await consumePasskeyCeremony(req, res, ceremonyId, 'registration', {
+            userId: auth.user.id,
+            sessionJti: auth.decoded.jti
+        });
+        if (!ceremony) {
             return res.status(400).json({
                 success: false,
                 error: 'Passkey registration session expired. Please try again.'
@@ -1363,6 +1496,10 @@ router.post('/passkeys/register/verify', async (req, res) => {
             }))
         });
 
+        // The credential-insert trigger revokes every existing session. Issue a
+        // fresh session only after the verified credential is durably stored.
+        await rotateAuthenticatedSession(req, res, auth.user, auth.decoded);
+
         res.json({
             success: true,
             message: 'Passkey registered successfully'
@@ -1378,14 +1515,16 @@ router.post('/passkeys/register/verify', async (req, res) => {
 
 router.post('/passkeys/login/options', rateLimitMiddleware('login'), async (req, res) => {
     try {
+        clearPasskeyFlowCookie(res);
         const identifier = String(
             req.body?.identifier || req.body?.username || req.body?.email || ''
         ).trim();
 
         const rpID = getPasskeyRpId(req);
-        const expectedOrigin = getPasskeyExpectedOrigin(req);
+        const expectedOrigin = getPasskeyExpectedOrigin(req, rpID);
 
         let targetUser = null;
+        let selectedUserId = null;
         let allowCredentials;
 
         if (identifier) {
@@ -1394,24 +1533,11 @@ router.post('/passkeys/login/options', rateLimitMiddleware('login'), async (req,
                 targetUser = await db.getUserByEmail(identifier);
             }
 
-            if (!targetUser) {
-                req.recordAttempt(false);
-                return res.status(404).json({
-                    success: false,
-                    error: 'No account found for that identifier'
-                });
-            }
+            const storedCredentials = targetUser
+                ? await db.getPasskeyCredentialsByUser(targetUser.id)
+                : [];
 
-            const storedCredentials = await db.getPasskeyCredentialsByUser(targetUser.id);
-            if (!storedCredentials || storedCredentials.length === 0) {
-                req.recordAttempt(false);
-                return res.status(404).json({
-                    success: false,
-                    error: 'No passkeys are registered for this account'
-                });
-            }
-
-            allowCredentials = storedCredentials
+            const validCredentials = storedCredentials
                 .map(stored => {
                     try {
                         const credentialId = decryptPasskeyField(stored.credentialIdEnc);
@@ -1431,12 +1557,14 @@ router.post('/passkeys/login/options', rateLimitMiddleware('login'), async (req,
                 })
                 .filter(Boolean);
 
-            if (allowCredentials.length === 0) {
-                req.recordAttempt(false);
-                return res.status(404).json({
-                    success: false,
-                    error: 'No valid passkeys are available for this account'
-                });
+            if (validCredentials.length > 0) {
+                allowCredentials = validCredentials;
+                selectedUserId = targetUser.id;
+            } else {
+                allowCredentials = [{
+                    id: getDecoyCredentialId(identifier),
+                    type: 'public-key'
+                }];
             }
         }
 
@@ -1447,9 +1575,9 @@ router.post('/passkeys/login/options', rateLimitMiddleware('login'), async (req,
             timeout: 60000
         });
 
-        const ceremonyId = createPasskeyCeremony({
+        const ceremonyId = await createPasskeyCeremony(res, {
             type: 'authentication',
-            userId: targetUser?.id || null,
+            userId: selectedUserId,
             challenge: options.challenge,
             rpID,
             expectedOrigin
@@ -1474,60 +1602,45 @@ router.post('/passkeys/login/verify', rateLimitMiddleware('login'), async (req, 
         const { ceremonyId, response } = req.body || {};
 
         if (!ceremonyId || !response) {
-            req.recordAttempt(false);
-            return res.status(400).json({
-                success: false,
-                error: 'Missing passkey authentication payload'
-            });
+            clearPasskeyFlowCookie(res);
+            return rejectPasskeyAuthentication(req, res, 400);
         }
 
-        const ceremony = consumePasskeyCeremony(ceremonyId, 'authentication');
+        const ceremony = await consumePasskeyCeremony(req, res, ceremonyId, 'authentication');
         if (!ceremony) {
-            req.recordAttempt(false);
-            return res.status(400).json({
-                success: false,
-                error: 'Passkey authentication session expired. Please try again.'
-            });
+            return rejectPasskeyAuthentication(req, res, 400);
         }
 
         const credentialId = String(response.id || response.rawId || '');
         if (!credentialId) {
-            req.recordAttempt(false);
-            return res.status(400).json({
-                success: false,
-                error: 'Missing credential identifier'
-            });
+            return rejectPasskeyAuthentication(req, res, 400);
         }
 
         const credentialIdHash = hashCredentialId(credentialId);
         const storedCredential = await db.getPasskeyCredentialByHash(credentialIdHash);
         if (!storedCredential || storedCredential.revokedAt) {
-            req.recordAttempt(false);
-            return res.status(401).json({
-                success: false,
-                error: 'Passkey not recognized'
-            });
+            return rejectPasskeyAuthentication(req, res);
         }
 
         if (ceremony.userId && ceremony.userId !== storedCredential.userId) {
-            req.recordAttempt(false);
-            return res.status(401).json({
-                success: false,
-                error: 'Passkey does not match the selected account'
-            });
+            return rejectPasskeyAuthentication(req, res);
         }
 
-        const storedCredentialId = decryptPasskeyField(storedCredential.credentialIdEnc);
-        const storedPublicKey = decryptPasskeyField(storedCredential.publicKeyEnc);
-        const storedCounterRaw = decryptPasskeyField(storedCredential.counterEnc);
-        const storedTransports = parseJson(decryptPasskeyField(storedCredential.transportsEnc), undefined);
+        let storedCredentialId;
+        let storedPublicKey;
+        let storedCounterRaw;
+        let storedTransports;
+        try {
+            storedCredentialId = decryptPasskeyField(storedCredential.credentialIdEnc);
+            storedPublicKey = decryptPasskeyField(storedCredential.publicKeyEnc);
+            storedCounterRaw = decryptPasskeyField(storedCredential.counterEnc);
+            storedTransports = parseJson(decryptPasskeyField(storedCredential.transportsEnc), undefined);
+        } catch {
+            return rejectPasskeyAuthentication(req, res);
+        }
 
         if (!storedCredentialId || !storedPublicKey) {
-            req.recordAttempt(false);
-            return res.status(401).json({
-                success: false,
-                error: 'Stored passkey material is invalid'
-            });
+            return rejectPasskeyAuthentication(req, res);
         }
 
         const authenticator = {
@@ -1537,30 +1650,27 @@ router.post('/passkeys/login/verify', rateLimitMiddleware('login'), async (req, 
             transports: Array.isArray(storedTransports) ? storedTransports : undefined
         };
 
-        const verification = await verifyAuthenticationResponse({
-            response,
-            expectedChallenge: ceremony.challenge,
-            expectedOrigin: ceremony.expectedOrigin,
-            expectedRPID: ceremony.rpID,
-            credential: authenticator,
-            requireUserVerification: true
-        });
+        let verification;
+        try {
+            verification = await verifyAuthenticationResponse({
+                response,
+                expectedChallenge: ceremony.challenge,
+                expectedOrigin: ceremony.expectedOrigin,
+                expectedRPID: ceremony.rpID,
+                credential: authenticator,
+                requireUserVerification: true
+            });
+        } catch {
+            return rejectPasskeyAuthentication(req, res);
+        }
 
         if (!verification.verified) {
-            req.recordAttempt(false);
-            return res.status(401).json({
-                success: false,
-                error: 'Passkey authentication failed'
-            });
+            return rejectPasskeyAuthentication(req, res);
         }
 
         const user = await db.getUserById(storedCredential.userId);
         if (!user) {
-            req.recordAttempt(false);
-            return res.status(401).json({
-                success: false,
-                error: 'Account no longer exists'
-            });
+            return rejectPasskeyAuthentication(req, res);
         }
 
         await db.updatePasskeyCredentialUsage(
@@ -1579,7 +1689,7 @@ router.post('/passkeys/login/verify', rateLimitMiddleware('login'), async (req, 
         setAuthCookie(res, req, token);
 
         req.recordAttempt(true);
-        console.log(`[Darklock Auth] Passkey login: ${user.username}`);
+        console.log('[Darklock Auth] Passkey login succeeded');
 
         res.json({
             success: true,
@@ -1943,3 +2053,4 @@ router.get('/google/callback', async (req, res) => {
 module.exports = router;
 module.exports.verifyToken = verifyToken;
 module.exports.getClientIP = getClientIP;
+module.exports.clearAuthCookie = clearAuthCookie;

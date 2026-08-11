@@ -1,0 +1,8 @@
+{
+  "disabled": [
+    "invites",
+    "serversetup",
+    "voicemonitor",
+    "ticket-manage"
+  ]
+}

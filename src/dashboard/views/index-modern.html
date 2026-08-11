@@ -28,310 +28,22 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="stylesheet" href="/css/dashboard-modern.css">
     <link rel="stylesheet" href="/css/premium-gating.css">
-    <link rel="stylesheet" href="/css/widget-system.css?v=3">
+    <link rel="stylesheet" href="/css/widget-system.css?v=4">
     <link rel="stylesheet" href="/css/chart-builder.css?v=1">
     <link rel="stylesheet" href="/css/settings-panel.css">
-    <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
-    <script>
-        // Auto-reload theme every 5 minutes
-        setInterval(() => {
-            const link = document.getElementById('dynamic-theme-stylesheet');
-            if (link) {
-                link.href = '/api/v4/admin/theme/css?' + new Date().getTime();
-            }
-        }, 300000);
-    </script>
     <script src="/js/global-theme.js"></script>
-    <script src="/js/theme-effects.js"></script>
-    <link rel="stylesheet" href="/css/darklock-fx.css">
-    <link rel="stylesheet" href="/css/dashboard-v2.css?v=1">
-    <script src="/js/darklock-fx.js" defer></script>
     <script src="/js/dashboard-live.js?v=1" defer></script>
     <script src="/js/settings-panel.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
     <script src="/js/chart-manager.js"></script>
     <script src="/js/chart-builder.js"></script>
-    <script id="widget-system-inline">
-/**
- * DarkLock Widget System v3 — with debug logging
- */
-console.log('%c[WS-FILE-LOADED] widget-system.js v3 executing', 'background:#00d4ff;color:#000;font-weight:bold;padding:2px 6px;border-radius:3px');
-class WidgetSystem {
-    constructor(opts) {
-        this.storageKey   = opts.storageKey   || 'dl_widget_layout';
-        this.gridSelector = opts.gridSelector || '.widget-grid';
-        this.allWidgets   = opts.widgets      || [];
-        this.renderFn     = opts.renderWidget;
-        this.layout       = [];
-        this.grid         = null;
-        this._dragSrc     = null;
-        this._openSwitcher = null;
-        console.log('[WS] WidgetSystem created | storageKey:', this.storageKey, '| gridSelector:', this.gridSelector, '| widgets:', this.allWidgets.length);
-    }
-
-    init() {
-        console.log('[WS] init() called for', this.gridSelector);
-        this.grid = document.querySelector(this.gridSelector);
-        if (!this.grid) {
-            console.error('[WS] ❌ GRID NOT FOUND for selector:', this.gridSelector, '— available elements with class widget-grid:', document.querySelectorAll('.widget-grid').length);
-            return;
-        }
-        console.log('[WS] ✅ Grid found:', this.grid);
-        this.layout = this._load();
-        console.log('[WS] Layout loaded:', JSON.stringify(this.layout));
-        this._build();
-        document.addEventListener('click', e => {
-            if (this._openSwitcher && !e.target.closest('.ws-sw-menu') && !e.target.closest('.ws-switch-btn')) {
-                this._closeSw();
-            }
-        });
-    }
-
-    refresh() {
-        console.log('[WS] refresh() called');
-        this._build();
-    }
-
-    toggleEditMode() { /* no-op for compat */ }
-
-    resetLayout() {
-        console.log('[WS] resetLayout() called');
-        localStorage.removeItem(this.storageKey);
-        this.layout = this.allWidgets.map(w => this._def(w));
-        this._save();
-        this._build();
-    }
-
-    _def(w) {
-        return { id: w.id, viewId: w.defaultView || w.views?.[0]?.id || 'default', colSpan: w.colSpan || 1, visible: true };
-    }
-
-    _load() {
-        try {
-            const raw = localStorage.getItem(this.storageKey);
-            if (raw) {
-                const saved = JSON.parse(raw);
-                console.log('[WS] Loaded saved layout from localStorage:', saved);
-                const ids = new Set(this.allWidgets.map(w => w.id));
-                const layout = saved.filter(l => ids.has(l.id));
-                for (const w of this.allWidgets)
-                    if (!layout.find(l => l.id === w.id)) layout.push(this._def(w));
-                return layout;
-            }
-        } catch(e) { console.error('[WS] _load error:', e); }
-        console.log('[WS] No saved layout, using defaults');
-        return this.allWidgets.map(w => this._def(w));
-    }
-
-    _save() {
-        try { localStorage.setItem(this.storageKey, JSON.stringify(this.layout)); } catch(e) {}
-    }
-
-    _build() {
-        if (!this.grid) { console.error('[WS] _build: grid is null'); return; }
-        this.grid.innerHTML = '';
-
-        const visible = this.layout.filter(l => l.visible);
-        const hidden  = this.layout.filter(l => !l.visible);
-        console.log('[WS] _build() — visible:', visible.length, 'hidden:', hidden.length);
-
-        for (const item of visible) {
-            const def = this.allWidgets.find(w => w.id === item.id);
-            if (def) {
-                console.log('[WS] Building cell for:', item.id, '| def found:', !!def);
-                this.grid.appendChild(this._cell(item, def));
-            } else {
-                console.warn('[WS] No def found for widget id:', item.id);
-            }
-        }
-
-        // Always show add/create button so users can access chart builder
-        const addBtn = document.createElement('div');
-        addBtn.className = 'ws-add-btn';
-        addBtn.innerHTML = hidden.length > 0
-            ? '<i class="fas fa-plus-circle"></i><br><small>Add Widget</small>'
-            : '<i class="fas fa-palette"></i><br><small>Create Chart</small>';
-        addBtn.onclick = () => this._picker();
-        this.grid.appendChild(addBtn);
-        console.log('[WS] Added add/create button. Hidden widgets:', hidden.length);
-
-        // Render content into ws-body elements
-        console.log('[WS] Rendering widget content. renderFn present:', typeof this.renderFn);
-        for (const item of visible) {
-            const body = this.grid.querySelector('[data-wid="' + item.id + '"] .ws-body');
-            console.log('[WS] Rendering', item.id, '| body found:', !!body);
-            if (body && this.renderFn) {
-                try { this.renderFn(item.id, item.viewId, body); }
-                catch(e) {
-                    console.error('[WS] renderFn error for', item.id, ':', e);
-                    body.innerHTML = '<p style="padding:1rem;color:#ef4444">Error rendering widget</p>';
-                }
-            }
-        }
-
-        console.log('[WS] _build() complete. Grid children:', this.grid.children.length);
-        console.log('[WS] Grid innerHTML length:', this.grid.innerHTML.length);
-    }
-
-    _cell(item, def) {
-        console.log('[WS] _cell() building:', item.id, '| colSpan:', item.colSpan);
-        const cell = document.createElement('div');
-        cell.className = 'ws-cell';
-        cell.dataset.wid = item.id;
-        if (item.colSpan > 1) cell.style.gridColumn = 'span 2';
-
-        const card = document.createElement('div');
-        card.className = 'chart-container';
-        card.style.cssText = 'margin-bottom:0;height:100%;display:flex;flex-direction:column;box-sizing:border-box;';
-
-        // Header
-        const hdr = document.createElement('div');
-        hdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;gap:0.5rem;flex-wrap:nowrap;';
-
-        const curView = def.views?.find(v => v.id === item.viewId) || def.views?.[0] || {};
-        const title = document.createElement('div');
-        title.className = 'chart-title';
-        title.style.cssText = 'display:flex;align-items:center;gap:0.5rem;flex:1;min-width:0;';
-        title.innerHTML = '<i class="fas fa-' + (curView.icon || def.icon || 'chart-bar') + '"></i><span>' + (curView.label || def.title) + '</span>';
-        hdr.appendChild(title);
-
-        // Controls — always visible via inline styles
-        const ctrl = document.createElement('div');
-        ctrl.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0;z-index:10;';
-        console.log('[WS] Creating controls for', item.id, '| views:', def.views?.length || 0);
-
-        // Drag handle
-        const drag = document.createElement('button');
-        drag.className = 'ws-btn';
-        drag.title = 'Drag to reorder';
-        drag.innerHTML = '<i class="fas fa-grip-vertical"></i>';
-        drag.style.cursor = 'grab';
-        drag.addEventListener('mousedown', () => { cell.draggable = true; });
-        ctrl.appendChild(drag);
-
-        // Switch view
-        if (def.views && def.views.length > 1) {
-            const sw = document.createElement('button');
-            sw.className = 'ws-btn ws-switch-btn';
-            sw.title = 'Switch chart view';
-            sw.innerHTML = '<i class="fas fa-layer-group"></i>';
-            sw.addEventListener('click', e => { e.stopPropagation(); this._openSwitcher ? this._closeSw() : this._openSw(sw, item, def); });
-            ctrl.appendChild(sw);
-        }
-
-        // Remove
-        const rm = document.createElement('button');
-        rm.className = 'ws-btn ws-remove-btn';
-        rm.title = 'Remove widget';
-        rm.innerHTML = '<i class="fas fa-times"></i>';
-        rm.addEventListener('click', e => {
-            e.stopPropagation();
-            console.log('[WS] Removing widget:', item.id);
-            item.visible = false;
-            this._save();
-            this._build();
-        });
-        ctrl.appendChild(rm);
-
-        console.log('[WS] ctrl has', ctrl.children.length, 'buttons for', item.id);
-        hdr.appendChild(ctrl);
-        card.appendChild(hdr);
-
-        // Body
-        const body = document.createElement('div');
-        body.className = 'ws-body chart-wrapper';
-        body.style.cssText = 'flex:1;min-height:200px;height:auto;';
-        card.appendChild(body);
-
-        cell.appendChild(card);
-
-        // Drag events
-        cell.draggable = false;
-        cell.addEventListener('dragstart', e => { this._dragSrc = cell; e.dataTransfer.setData('text/plain', item.id); cell.classList.add('ws-dragging'); });
-        cell.addEventListener('dragend',   () => { this._dragSrc = null; cell.draggable = false; cell.classList.remove('ws-dragging'); this.grid && this.grid.querySelectorAll('.ws-over').forEach(c => c.classList.remove('ws-over')); });
-        cell.addEventListener('dragover',  e => { e.preventDefault(); if (cell !== this._dragSrc) cell.classList.add('ws-over'); });
-        cell.addEventListener('dragleave', e => { if (!cell.contains(e.relatedTarget)) cell.classList.remove('ws-over'); });
-        cell.addEventListener('drop',      e => { e.preventDefault(); e.stopPropagation(); cell.classList.remove('ws-over'); if (this._dragSrc && this._dragSrc !== cell) { const si = this.layout.findIndex(l => l.id === this._dragSrc.dataset.wid); const ti = this.layout.findIndex(l => l.id === item.id); if (si !== -1 && ti !== -1) { [this.layout[si], this.layout[ti]] = [this.layout[ti], this.layout[si]]; this._save(); this._build(); } } });
-
-        return cell;
-    }
-
-    _openSw(anchorBtn, item, def) {
-        console.log('[WS] _openSw() for', item.id, '| views:', def.views.map(v=>v.id));
-        this._closeSw();
-        const menu = document.createElement('div');
-        menu.className = 'ws-sw-menu';
-
-        for (const v of def.views) {
-            const opt = document.createElement('button');
-            opt.className = 'ws-sw-opt' + (v.id === item.viewId ? ' active' : '');
-            opt.innerHTML = '<i class="fas fa-' + (v.icon || 'chart-bar') + '"></i> ' + v.label;
-            opt.addEventListener('click', e => { e.stopPropagation(); item.viewId = v.id; this._save(); this._closeSw(); this._build(); });
-            menu.appendChild(opt);
-        }
-
-        anchorBtn.style.position = 'relative';
-        anchorBtn.appendChild(menu);
-        this._openSwitcher = menu;
-        requestAnimationFrame(() => menu.classList.add('open'));
-    }
-
-    _closeSw() {
-        if (this._openSwitcher) { this._openSwitcher.remove(); this._openSwitcher = null; }
-    }
-
-    _picker() {
-        console.log('[WS] _picker() called');
-        const hidden = this.layout.filter(l => !l.visible);
-
-        const overlay = document.createElement('div');
-        overlay.className = 'ws-picker-overlay';
-        overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-
-        const box = document.createElement('div');
-        box.className = 'ws-picker-box';
-        box.innerHTML = '<div class="ws-picker-title"><i class="fas fa-th-large"></i> Add Widget</div>';
-
-        const closeBtn = document.createElement('button');
-        closeBtn.className = 'ws-btn';
-        closeBtn.style.cssText = 'position:absolute;top:1rem;right:1rem;';
-        closeBtn.innerHTML = '<i class="fas fa-times"></i>';
-        closeBtn.addEventListener('click', () => overlay.remove());
-        box.appendChild(closeBtn);
-
-        const grid = document.createElement('div');
-        grid.className = 'ws-picker-grid';
-
-        for (const item of hidden) {
-            const def = this.allWidgets.find(w => w.id === item.id);
-            if (!def) continue;
-            const tile = document.createElement('div');
-            tile.className = 'ws-picker-tile';
-            tile.innerHTML = '<div style="font-size:1.8rem;color:#00d4ff;margin-bottom:0.4rem;"><i class="fas fa-' + (def.icon || 'chart-bar') + '"></i></div><strong>' + def.title + '</strong><small>' + (def.description || '') + '</small>';
-            tile.addEventListener('click', () => { item.visible = true; this._save(); overlay.remove(); this._build(); });
-            grid.appendChild(tile);
-        }
-
-        box.appendChild(grid);
-
-        // "Create Custom Chart" tile — always visible
-        const createTile = document.createElement('div');
-        createTile.className = 'ws-picker-create';
-        createTile.innerHTML = '<i class="fas fa-palette"></i><strong>Create Custom Chart</strong><small>Build a chart with custom data, type &amp; colors</small>';
-        createTile.addEventListener('click', () => { overlay.remove(); if (window._dlChartBuilder) window._dlChartBuilder.open(); });
-        box.appendChild(createTile);
-
-        overlay.appendChild(box);
-        document.body.appendChild(overlay);
-        requestAnimationFrame(() => overlay.classList.add('open'));
-    }
-}
-
-    </script>
+    <script src="/js/widget-system.js?v=4"></script>
     <script src="/js/premium-gating.js"></script>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 
 <body class="solid-black-theme">
+    <a class="dashboard-skip-link" href="#dashboardMain">Skip to dashboard content</a>
     <!-- Animated Background -->
     <div class="bg-animation">
         <div class="orb orb-1"></div>
@@ -357,24 +69,25 @@ class WidgetSystem {
 
             <!-- Server Selector -->
             <div class="server-selector">
-                <div class="server-current" id="serverSelector" onclick="toggleServerDropdown(event)">
+                <button type="button" class="server-current" id="serverSelector" aria-haspopup="menu"
+                    aria-expanded="false" aria-controls="serverDropdown">
                     <img src="" alt="Server" class="server-icon" id="currentServerIcon"
                         onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">
                     <div class="server-info">
                         <div class="server-name" id="currentServerName">Loading...</div>
                         <div class="server-members" id="currentServerMembers">-- members</div>
                     </div>
-                    <i class="fas fa-chevron-down server-dropdown-icon" id="serverDropdownIcon"></i>
-                </div>
-                <div class="server-dropdown" id="serverDropdown">
+                    <i class="fas fa-chevron-down server-dropdown-icon" id="serverDropdownIcon" aria-hidden="true"></i>
+                </button>
+                <div class="server-dropdown" id="serverDropdown" role="menu" aria-label="Available servers">
                     <div class="server-dropdown-header">Select Server</div>
                     <div class="server-dropdown-list" id="serverList">
                         <div class="server-dropdown-loading">Loading servers...</div>
                     </div>
-                    <div class="server-dropdown-add-btn" onclick="event.stopPropagation(); openAccessCodeModal()">
-                        <i class="fas fa-plus-circle"></i>
+                    <button type="button" class="server-dropdown-add-btn" id="openAccessCodeButton" role="menuitem">
+                        <i class="fas fa-plus-circle" aria-hidden="true"></i>
                         <span>Add Server with Access Code</span>
-                    </div>
+                    </button>
                 </div>
             </div>
 
@@ -495,11 +208,13 @@ class WidgetSystem {
                         <div class="user-role" id="userRole">User</div>
                     </div>
                     <div class="user-actions">
-                        <button class="user-action-btn" onclick="if(window.settingsPanel)window.settingsPanel.open()" title="Settings">
-                            <i class="fas fa-cog"></i>
+                        <button type="button" class="user-action-btn" onclick="if(window.settingsPanel)window.settingsPanel.open()"
+                            title="Settings" aria-label="Open dashboard settings">
+                            <i class="fas fa-cog" aria-hidden="true"></i>
                         </button>
-                        <button class="user-action-btn" onclick="logout()" title="Logout">
-                            <i class="fas fa-sign-out-alt"></i>
+                        <button type="button" class="user-action-btn" onclick="logout()" title="Logout"
+                            aria-label="Sign out of DarkLock">
+                            <i class="fas fa-sign-out-alt" aria-hidden="true"></i>
                         </button>
                     </div>
                 </div>
@@ -507,11 +222,12 @@ class WidgetSystem {
         </aside>
 
         <!-- Access Code Modal -->
-        <div class="modal" id="accessCodeModal" style="display: none;">
-            <div class="modal-content" style="max-width: 500px;">
+        <div class="modal" id="accessCodeModal" style="display: none;" role="dialog" aria-modal="true"
+            aria-labelledby="accessCodeModalTitle" aria-hidden="true">
+            <div class="modal-content" style="max-width: 500px;" tabindex="-1">
                 <div class="modal-header">
-                    <h2><i class="fas fa-key"></i> Enter Access Code</h2>
-                    <button class="modal-close" onclick="closeAccessCodeModal()\">&times;</button>
+                    <h2 id="accessCodeModalTitle"><i class="fas fa-key" aria-hidden="true"></i> Enter Access Code</h2>
+                    <button type="button" class="modal-close" onclick="closeAccessCodeModal()" aria-label="Close access code dialog">&times;</button>
                 </div>
                 <div class="modal-body">
                     <p style="margin-bottom: 20px; color: #b9bbbe;">Enter the access code provided by a server administrator to gain dashboard access.</p>
@@ -520,39 +236,40 @@ class WidgetSystem {
                         <input type="text" id="accessCodeInput" class="form-control" placeholder="XXXX-XXXX-XXXX-XXXX" maxlength="19" style="text-transform: uppercase;">
                         <small style="color: #72767d; margin-top: 8px; display: block;">Access codes are provided by server administrators</small>
                     </div>
-                    <div id="accessCodeError" style="color: #ed4245; margin-top: 10px; display: none;"></div>
-                    <div id="accessCodeSuccess" style="color: #3ba55d; margin-top: 10px; display: none;"></div>
+                    <div id="accessCodeError" role="alert" style="color: #ed4245; margin-top: 10px; display: none;"></div>
+                    <div id="accessCodeSuccess" role="status" aria-live="polite" style="color: #3ba55d; margin-top: 10px; display: none;"></div>
                 </div>
                 <div class="modal-footer">
-                    <button class="btn-secondary" onclick="closeAccessCodeModal()">Cancel</button>
-                    <button class="btn-primary" onclick="redeemAccessCode()" id="redeemCodeBtn">
-                        <i class="fas fa-check"></i> Redeem Code
+                    <button type="button" class="btn-secondary" onclick="closeAccessCodeModal()">Cancel</button>
+                    <button type="button" class="btn-primary" onclick="redeemAccessCode()" id="redeemCodeBtn">
+                        <i class="fas fa-check" aria-hidden="true"></i> Redeem Code
                     </button>
                 </div>
             </div>
         </div>
 
         <!-- Main Content -->
-        <main class="main-content">
+        <main class="main-content" id="dashboardMain" tabindex="-1">
             <!-- Header -->
             <header class="dashboard-header">
                 <div class="header-title">
-                    <button class="btn btn-ghost" id="menuToggle" onclick="toggleSidebar()">
-                        <i class="fas fa-bars"></i>
+                    <button type="button" class="btn btn-ghost" id="menuToggle" onclick="toggleSidebar()"
+                        aria-label="Toggle dashboard navigation">
+                        <i class="fas fa-bars" aria-hidden="true"></i>
                     </button>
                     <h1 class="dl-gradient-text">Security Dashboard <span id="server-plan-badge" class="server-plan-badge" style="display:none;margin-left:8px"></span></h1>
                 </div>
 
                 <div class="header-actions">
-                    <button class="cb-header-btn" id="createChartBtn" onclick="if(window._dlChartBuilder)window._dlChartBuilder.open()">
+                    <button type="button" class="cb-header-btn" id="createChartBtn" onclick="if(window._dlChartBuilder)window._dlChartBuilder.open()">
                         <i class="fas fa-palette"></i>
                         Create Chart
                     </button>
-                    <button class="btn btn-secondary" id="customizeLayoutBtn" onclick="if(dashboardWidgetSystem)dashboardWidgetSystem.resetLayout()">
+                    <button type="button" class="btn btn-secondary" id="customizeLayoutBtn" onclick="if(dashboardWidgetSystem)dashboardWidgetSystem.resetLayout()">
                         <i class="fas fa-undo"></i>
                         Reset Layout
                     </button>
-                    <button class="btn btn-secondary" onclick="refreshDashboard()">
+                    <button type="button" class="btn btn-secondary" onclick="refreshDashboard()">
                         <i class="fas fa-sync-alt"></i>
                         Refresh
                     </button>
@@ -565,7 +282,7 @@ class WidgetSystem {
 
             <!-- Page Content -->
             <div class="page-content" id="dashboardContent">
-                <div class="loading">
+                <div class="loading" role="status" aria-live="polite">
                     <div class="spinner"></div>
                     <div>Loading dashboard...</div>
                 </div>
@@ -584,7 +301,39 @@ class WidgetSystem {
         let serverDropdownOpen = false;
         let currentUserRole = 'viewer'; // Default role
         let currentFeaturePermissions = {};
-        let debugMode = false; // Debug mode from admin settings
+        let accessCodeReturnFocus = null;
+        let accessCodeKeyHandler = null;
+
+        function getDialogFocusables(dialog) {
+            return [...dialog.querySelectorAll(
+                'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+            )].filter(element => !element.hidden
+                && !element.closest('[hidden]')
+                && element.getAttribute('aria-hidden') !== 'true');
+        }
+
+        function createDialogKeyHandler(dialog, closeDialog) {
+            return (event) => {
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    closeDialog();
+                    return;
+                }
+                if (event.key !== 'Tab') return;
+
+                const focusables = getDialogFocusables(dialog);
+                if (!focusables.length) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (event.shiftKey && document.activeElement === first) {
+                    event.preventDefault();
+                    last.focus();
+                } else if (!event.shiftKey && document.activeElement === last) {
+                    event.preventDefault();
+                    first.focus();
+                }
+            };
+        }
 
         function normalizeDashboardRole(rawRole) {
             const role = String(rawRole || '').trim().toLowerCase();
@@ -598,19 +347,6 @@ class WidgetSystem {
                 return !!currentFeaturePermissions[name];
             }
             return fallback;
-        }
-
-        // Fetch debug mode setting from admin panel
-        async function fetchDebugMode() {
-            // Bot dashboard does not require admin-v4 settings.
-            debugMode = false;
-        }
-
-        // Debug-aware console.log wrapper
-        function debugLog(...args) {
-            if (debugMode) {
-                console.log(...args);
-            }
         }
 
         // Role-based access control helpers
@@ -646,10 +382,6 @@ class WidgetSystem {
                 el.style.display = canManageUsers() ? '' : 'none';
             });
 
-            // Show viewer-only notice if needed
-            if (currentUserRole === 'viewer') {
-                debugLog('Dashboard loaded in read-only mode (viewer role)');
-            }
         }
 
         // Server plan badge updater
@@ -689,7 +421,7 @@ class WidgetSystem {
                 } else {
                     // default appearance for other tiers
                 }
-            } catch (e) { console.error('updateServerPlanBadge error', e); }
+            } catch (_) { /* A missing plan badge must not block the dashboard. */ }
         }
 
         // Try to initialize badge once servers are loaded
@@ -725,9 +457,6 @@ class WidgetSystem {
 
         // Initialize
         document.addEventListener('DOMContentLoaded', async () => {
-            // Initialize debug mode first
-            await fetchDebugMode();
-            
             await loadUserData();
             await loadDashboard();
             await loadPremiumStatus();
@@ -844,21 +573,21 @@ class WidgetSystem {
                 // Fetch user's servers
                 await loadUserServers();
             } catch (error) {
-                console.error('Error loading user data:', error);
+                const userName = document.getElementById('userName');
+                const userRole = document.getElementById('userRole');
+                if (userName) userName.textContent = 'Account unavailable';
+                if (userRole) userRole.textContent = 'Reconnect to continue';
             }
         }
 
         // Load user's servers from API
         async function loadUserServers() {
             try {
-                debugLog('[Dashboard] Fetching server list...');
                 const response = await apiFetch('/api/servers/list');
                 const data = await response.json();
-                debugLog('[Dashboard] Server list response:', data);
 
-                if (data.servers) {
+                if (Array.isArray(data.servers)) {
                     userGuilds = data.servers;
-                    debugLog('[Dashboard] userGuilds populated with', userGuilds.length, 'servers:', userGuilds);
 
                     // Set current guild
                     const storedGuildId = localStorage.getItem('selectedGuildId');
@@ -868,19 +597,21 @@ class WidgetSystem {
                         currentGuildId = userGuilds[0].id;
                         localStorage.setItem('selectedGuildId', currentGuildId);
                     }
-                    debugLog('[Dashboard] currentGuildId set to:', currentGuildId);
 
                     // Update current server display
                     updateCurrentServerDisplay();
 
                     // Render server dropdown
-                    debugLog('[Dashboard] Calling renderServerDropdown()...');
                     renderServerDropdown();
                 } else {
-                    console.warn('[Dashboard] No servers in response data');
+                    userGuilds = [];
+                    currentGuildId = null;
+                    renderServerDropdown();
                 }
-            } catch (error) {
-                console.error('Error loading user servers:', error);
+            } catch (_) {
+                userGuilds = [];
+                currentGuildId = null;
+                renderServerDropdown('Servers could not be loaded. Try refreshing the dashboard.');
             }
         }
 
@@ -906,54 +637,105 @@ class WidgetSystem {
         }
 
         // Render server dropdown
-        function renderServerDropdown() {
-            debugLog('[Dashboard] renderServerDropdown() called with', userGuilds.length, 'guilds');
+        function renderServerDropdown(emptyMessage = 'No servers available') {
             const list = document.getElementById('serverList');
-            
-            if (!list) {
-                console.error('[Dashboard] serverList element not found!');
-                return;
-            }
+            if (!list) return;
 
             if (userGuilds.length === 0) {
-                debugLog('[Dashboard] No servers, showing empty message');
-                list.innerHTML = '<div class="server-dropdown-empty">No servers available</div>';
+                const empty = document.createElement('div');
+                empty.className = 'server-dropdown-empty';
+                empty.textContent = emptyMessage;
+                list.replaceChildren(empty);
                 return;
             }
 
-            debugLog('[Dashboard] Rendering', userGuilds.length, 'servers to dropdown');
-            list.innerHTML = userGuilds.map(guild => {
-                // Use icon URL from API if available, otherwise construct it
-                const iconUrl = guild.icon 
-                    ? (guild.icon.startsWith('http') ? guild.icon : `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=64`)
-                    : 'https://cdn.discordapp.com/embed/avatars/0.png';
-                const isActive = guild.id === currentGuildId;
+            const options = userGuilds.map(guild => {
+                const fallbackIcon = 'https://cdn.discordapp.com/embed/avatars/0.png';
+                const guildId = String(guild.id || '');
+                const iconValue = typeof guild.icon === 'string' ? guild.icon : '';
+                let iconUrl = fallbackIcon;
+                if (/^\d+$/.test(guildId) && /^[a-zA-Z0-9_]+$/.test(iconValue)) {
+                    iconUrl = `https://cdn.discordapp.com/icons/${guildId}/${iconValue}.png?size=64`;
+                } else if (iconValue.startsWith('https://')) {
+                    try {
+                        const parsedIconUrl = new URL(iconValue);
+                        if (['cdn.discordapp.com', 'media.discordapp.net'].includes(parsedIconUrl.hostname)) {
+                            iconUrl = parsedIconUrl.toString();
+                        }
+                    } catch (_) { /* Invalid remote icon URLs use the fallback image. */ }
+                }
+                const isActive = guildId === String(currentGuildId || '');
 
-                return `
-                    <div class="server-dropdown-item ${isActive ? 'active' : ''}" onclick="event.stopPropagation(); selectServer('${guild.id}')">
-                        <img src="${iconUrl}" alt="${guild.name}" class="server-dropdown-icon" onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">
-                        <div class="server-dropdown-info">
-                            <div class="server-dropdown-name">${guild.name}</div>
-                            <div class="server-dropdown-members">${formatNumber(guild.memberCount || 0)} members</div>
-                        </div>
-                        ${isActive ? '<i class="fas fa-check server-dropdown-check"></i>' : ''}
-                    </div>
-                `;
-            }).join('');
-            debugLog('[Dashboard] Dropdown rendered successfully');
+                const option = document.createElement('button');
+                option.type = 'button';
+                option.disabled = !guildId;
+                option.className = `server-dropdown-item${isActive ? ' active' : ''}`;
+                option.setAttribute('role', 'menuitemradio');
+                option.setAttribute('aria-checked', String(isActive));
+
+                const icon = document.createElement('img');
+                icon.src = iconUrl;
+                icon.alt = '';
+                icon.className = 'server-dropdown-icon';
+                icon.addEventListener('error', () => {
+                    icon.src = fallbackIcon;
+                }, { once: true });
+
+                const info = document.createElement('span');
+                info.className = 'server-dropdown-info';
+                const name = document.createElement('span');
+                name.className = 'server-dropdown-name';
+                name.textContent = guild.name || 'Unnamed server';
+                const members = document.createElement('span');
+                members.className = 'server-dropdown-members';
+                members.textContent = `${formatNumber(guild.memberCount || 0)} members`;
+                info.append(name, members);
+                option.append(icon, info);
+
+                if (isActive) {
+                    const check = document.createElement('i');
+                    check.className = 'fas fa-check server-dropdown-check';
+                    check.setAttribute('aria-hidden', 'true');
+                    option.appendChild(check);
+                }
+
+                option.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    selectServer(guildId);
+                });
+                return option;
+            });
+            list.replaceChildren(...options);
         }
 
         // Access Code Modal Functions
         function openAccessCodeModal() {
-            document.getElementById('accessCodeModal').style.display = 'flex';
-            document.getElementById('accessCodeInput').value = '';
+            const modal = document.getElementById('accessCodeModal');
+            const input = document.getElementById('accessCodeInput');
+            if (!modal || !input) return;
+
+            accessCodeReturnFocus = document.activeElement;
+            modal.style.display = 'flex';
+            modal.setAttribute('aria-hidden', 'false');
+            input.value = '';
             document.getElementById('accessCodeError').style.display = 'none';
             document.getElementById('accessCodeSuccess').style.display = 'none';
-            document.getElementById('accessCodeInput').focus();
+            accessCodeKeyHandler = createDialogKeyHandler(modal, closeAccessCodeModal);
+            document.addEventListener('keydown', accessCodeKeyHandler);
+            input.focus();
         }
 
         function closeAccessCodeModal() {
-            document.getElementById('accessCodeModal').style.display = 'none';
+            const modal = document.getElementById('accessCodeModal');
+            if (!modal) return;
+            modal.style.display = 'none';
+            modal.setAttribute('aria-hidden', 'true');
+            if (accessCodeKeyHandler) {
+                document.removeEventListener('keydown', accessCodeKeyHandler);
+                accessCodeKeyHandler = null;
+            }
+            if (accessCodeReturnFocus instanceof HTMLElement) accessCodeReturnFocus.focus();
+            accessCodeReturnFocus = null;
         }
 
         async function redeemAccessCode() {
@@ -1011,8 +793,7 @@ class WidgetSystem {
                     errorDiv.textContent = data.error || 'Invalid or expired access code';
                     errorDiv.style.display = 'block';
                 }
-            } catch (error) {
-                console.error('Error redeeming access code:', error);
+            } catch (_) {
                 errorDiv.textContent = 'Failed to redeem code. Please try again.';
                 errorDiv.style.display = 'block';
             } finally {
@@ -1023,6 +804,19 @@ class WidgetSystem {
 
         // Format access code input with dashes
         document.addEventListener('DOMContentLoaded', () => {
+            document.getElementById('serverSelector')?.addEventListener('click', toggleServerDropdown);
+            document.getElementById('openAccessCodeButton')?.addEventListener('click', (event) => {
+                event.stopPropagation();
+                closeServerDropdown();
+                openAccessCodeModal();
+            });
+            document.getElementById('serverDropdown')?.addEventListener('keydown', (event) => {
+                if (event.key !== 'Escape') return;
+                event.preventDefault();
+                closeServerDropdown();
+                document.getElementById('serverSelector')?.focus();
+            });
+
             const codeInput = document.getElementById('accessCodeInput');
             if (codeInput) {
                 codeInput.addEventListener('input', (e) => {
@@ -1050,125 +844,8 @@ class WidgetSystem {
             });
         });
 
-        // Access Code Modal Functions
-        function openAccessCodeModal() {
-            const modal = document.getElementById('accessCodeModal');
-            if (modal) {
-                modal.style.display = 'flex';
-                document.getElementById('accessCodeInput').value = '';
-                document.getElementById('accessCodeError').style.display = 'none';
-                document.getElementById('accessCodeSuccess').style.display = 'none';
-                document.getElementById('accessCodeInput').focus();
-            }
-        }
-
-        function closeAccessCodeModal() {
-            const modal = document.getElementById('accessCodeModal');
-            if (modal) {
-                modal.style.display = 'none';
-            }
-        }
-
-        async function redeemAccessCode() {
-            const codeInput = document.getElementById('accessCodeInput');
-            const code = codeInput.value.trim().toUpperCase();
-            const errorDiv = document.getElementById('accessCodeError');
-            const successDiv = document.getElementById('accessCodeSuccess');
-            const redeemBtn = document.getElementById('redeemCodeBtn');
-
-            // Reset messages
-            errorDiv.style.display = 'none';
-            successDiv.style.display = 'none';
-
-            // Validate code format
-            if (!code) {
-                errorDiv.textContent = 'Please enter an access code';
-                errorDiv.style.display = 'block';
-                return;
-            }
-
-            if (!/^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
-                errorDiv.textContent = 'Invalid code format. Use format: XXXX-XXXX-XXXX-XXXX';
-                errorDiv.style.display = 'block';
-                return;
-            }
-
-            // Disable button and show loading
-            redeemBtn.disabled = true;
-            redeemBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Redeeming...';
-
-            try {
-                const response = await apiFetch('/api/access-codes/redeem', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ code })
-                });
-
-                const data = await response.json();
-
-                if (response.ok && data.success) {
-                    successDiv.textContent = `Success! You now have access to ${data.serverName}`;
-                    successDiv.style.display = 'block';
-                    codeInput.value = '';
-
-                    // Reload servers after 1.5 seconds
-                    setTimeout(async () => {
-                        await loadUserServers();
-                        closeAccessCodeModal();
-                        // Select the newly added server
-                        if (data.guildId) {
-                            selectServer(data.guildId);
-                        }
-                    }, 1500);
-                } else {
-                    errorDiv.textContent = data.error || 'Invalid or expired access code';
-                    errorDiv.style.display = 'block';
-                }
-            } catch (error) {
-                console.error('Error redeeming access code:', error);
-                errorDiv.textContent = 'Failed to redeem code. Please try again.';
-                errorDiv.style.display = 'block';
-            } finally {
-                redeemBtn.disabled = false;
-                redeemBtn.innerHTML = '<i class="fas fa-check"></i> Redeem Code';
-            }
-        }
-
-        // Format access code input with dashes
-        document.addEventListener('DOMContentLoaded', () => {
-            const codeInput = document.getElementById('accessCodeInput');
-            if (codeInput) {
-                codeInput.addEventListener('input', (e) => {
-                    let value = e.target.value.replace(/[^A-Z0-9]/gi, '').toUpperCase();
-                    let formatted = '';
-                    for (let i = 0; i < value.length && i < 16; i++) {
-                        if (i > 0 && i % 4 === 0) formatted += '-';
-                        formatted += value[i];
-                    }
-                    e.target.value = formatted;
-                });
-
-                codeInput.addEventListener('keypress', (e) => {
-                    if (e.key === 'Enter') {
-                        redeemAccessCode();
-                    }
-                });
-            }
-
-            // Close modal on background click
-            const modal = document.getElementById('accessCodeModal');
-            if (modal) {
-                modal.addEventListener('click', (e) => {
-                    if (e.target.id === 'accessCodeModal') {
-                        closeAccessCodeModal();
-                    }
-                });
-            }
-        });
-
         // Toggle server dropdown
         function toggleServerDropdown(event) {
-            debugLog('[ServerSelector] toggleServerDropdown called, current state:', serverDropdownOpen);
             // Stop event from bubbling to document click listener
             if (event) {
                 event.stopPropagation();
@@ -1179,46 +856,38 @@ class WidgetSystem {
             const dropdown = document.getElementById('serverDropdown');
             const list = document.getElementById('serverList');
             const icon = document.getElementById('serverDropdownIcon');
-
-            debugLog('[ServerSelector] Dropdown element:', dropdown);
-            debugLog('[ServerSelector] List element:', list);
-            debugLog('[ServerSelector] List HTML length:', list?.innerHTML?.length);
-            debugLog('[ServerSelector] List children count:', list?.children?.length);
+            const trigger = document.getElementById('serverSelector');
+            if (!dropdown || !icon || !trigger) return;
 
             if (serverDropdownOpen) {
                 dropdown.classList.add('open');
                 icon.classList.add('rotated');
-                debugLog('[ServerSelector] Dropdown opened - classes:', dropdown.className);
-                debugLog('[ServerSelector] Dropdown computed display:', window.getComputedStyle(dropdown).display);
-                debugLog('[ServerSelector] Dropdown computed visibility:', window.getComputedStyle(dropdown).visibility);
-                debugLog('[ServerSelector] Dropdown computed opacity:', window.getComputedStyle(dropdown).opacity);
+                trigger.setAttribute('aria-expanded', 'true');
+                requestAnimationFrame(() => list?.querySelector('button')?.focus());
             } else {
                 dropdown.classList.remove('open');
                 icon.classList.remove('rotated');
-                debugLog('[ServerSelector] Dropdown closed');
+                trigger.setAttribute('aria-expanded', 'false');
             }
         }
 
         // Close server dropdown
         function closeServerDropdown() {
             serverDropdownOpen = false;
-            document.getElementById('serverDropdown').classList.remove('open');
-            document.getElementById('serverDropdownIcon').classList.remove('rotated');
+            document.getElementById('serverDropdown')?.classList.remove('open');
+            document.getElementById('serverDropdownIcon')?.classList.remove('rotated');
+            document.getElementById('serverSelector')?.setAttribute('aria-expanded', 'false');
         }
 
         // Select a server
         async function selectServer(guildId) {
-            debugLog('[Dashboard] Selecting server:', guildId);
-            
             if (guildId === currentGuildId) {
-                debugLog('[Dashboard] Already selected, closing dropdown');
                 closeServerDropdown();
                 return;
             }
 
             currentGuildId = guildId;
             localStorage.setItem('selectedGuildId', guildId);
-            debugLog('[Dashboard] Updated currentGuildId to:', currentGuildId);
             closeServerDropdown();
 
             // Update current server display
@@ -1228,7 +897,6 @@ class WidgetSystem {
             renderServerDropdown();
 
             // Reload the dashboard with the new server
-            debugLog('[Dashboard] Calling refreshDashboard()');
             refreshDashboard();
         }
 
@@ -1238,8 +906,6 @@ class WidgetSystem {
                 // Use the in-memory currentGuildId for immediate updates
                 const guildId = currentGuildId || localStorage.getItem('selectedGuildId');
                 const params = guildId ? `?guildId=${guildId}` : '';
-                
-                debugLog('[Dashboard] Loading with guildId:', guildId);
 
                 // Load multiple endpoints
                 const [overviewRes, serverRes] = await Promise.all([
@@ -1260,17 +926,45 @@ class WidgetSystem {
                 }
 
                 renderDashboard(overview, serverInfo);
-            } catch (error) {
-                console.error('Error loading dashboard:', error);
-                document.getElementById('dashboardContent').innerHTML = `
-                    <div class="error-state">
-                        <div style="font-size: 3rem; margin-bottom: 1rem;">❌</div>
-                        <div style="font-size: 1.25rem; margin-bottom: 0.5rem;">Failed to load dashboard</div>
-                        <div style="color: var(--text-muted); margin-bottom: 1.5rem;">${error.message}</div>
-                        <button onclick="refreshDashboard()" class="btn btn-primary">Try Again</button>
-                    </div>
-                `;
+            } catch (_) {
+                renderDashboardLoadError();
             }
+        }
+
+        function renderDashboardLoadError() {
+            const content = document.getElementById('dashboardContent');
+            if (!content) return;
+
+            const state = document.createElement('section');
+            state.className = 'error-state dashboard-service-state';
+            state.setAttribute('role', 'alert');
+
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-triangle-exclamation dashboard-service-state-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            const title = document.createElement('h2');
+            title.textContent = 'Dashboard data is unavailable';
+            const message = document.createElement('p');
+            message.textContent = 'Your settings were not changed. Check your connection and try again.';
+
+            const actions = document.createElement('div');
+            actions.className = 'dashboard-service-state-actions';
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'btn btn-primary';
+            retry.textContent = 'Try again';
+            retry.addEventListener('click', refreshDashboard);
+            const support = document.createElement('a');
+            support.className = 'btn btn-secondary';
+            support.href = 'https://discord.gg/Vsq9PUTrgb';
+            support.target = '_blank';
+            support.rel = 'noopener noreferrer';
+            support.textContent = 'Get support';
+            actions.append(retry, support);
+
+            state.append(icon, title, message, actions);
+            content.replaceChildren(state);
+            retry.focus();
         }
 
         // Widget definitions for the dashboard page
@@ -1386,6 +1080,8 @@ class WidgetSystem {
         let _cachedOverview = {};
         let _cachedServerInfo = {};
         let _cachedAnalyticsData = {};
+        window.getDarklockAnalyticsData = () => _cachedAnalyticsData || {};
+        window.DARKLOCK_ANALYTICS_DATA = _cachedAnalyticsData;
 
         function toggleCustomizeMode() {
             if (dashboardWidgetSystem) {
@@ -1408,7 +1104,7 @@ class WidgetSystem {
             _cachedServerInfo = serverInfo || {};
 
             // Set up widget grid
-            content.innerHTML = '<div class="widget-grid" id="dashboardWidgetGrid"></div>';
+            content.innerHTML = '<div id="dashboardStatisticsNotice"></div><div class="widget-grid" id="dashboardWidgetGrid"></div>';
 
             // Merge built-in + custom chart widget definitions
             const _allWidgetDefs = [...dashboardWidgetDefs, ...(window._dlChartBuilder ? window._dlChartBuilder.getWidgetDefs() : [])];
@@ -1433,10 +1129,12 @@ class WidgetSystem {
                 const params = guildId ? `?guildId=${guildId}&days=7` : '?days=7';
                 const response = await apiFetch(`/api/analytics/full${params}`);
                 _cachedAnalyticsData = await response.json();
-            } catch (e) {
-                console.error('Error loading chart data:', e);
+                window.DARKLOCK_ANALYTICS_DATA = _cachedAnalyticsData;
+            } catch (_) {
                 _cachedAnalyticsData = {};
+                window.DARKLOCK_ANALYTICS_DATA = _cachedAnalyticsData;
             }
+            renderDashboardStatisticsNotice(_cachedAnalyticsData);
             // Re-render all widget contents with data
             if (dashboardWidgetSystem) dashboardWidgetSystem.refresh();
         }
@@ -1448,7 +1146,7 @@ class WidgetSystem {
 
             switch (widgetId) {
                 case 'stats-overview':
-                    renderStatsWidget(viewId, container, stats);
+                    renderStatsWidget(viewId, container, stats, data);
                     break;
                 case 'activity-chart':
                     renderActivityWidget(viewId, container, data);
@@ -1482,7 +1180,9 @@ class WidgetSystem {
             }
         }
 
-        function renderStatsWidget(viewId, container, stats) {
+        function renderStatsWidget(viewId, container, stats, data) {
+            const optionalUnavailable = dashboardStatisticsDisabled(data);
+            const optionalValue = value => optionalUnavailable ? 'Unavailable' : formatNumber(value || 0);
             if (viewId === 'compact') {
                 container.innerHTML = `
                     <div style="display:flex;gap:2rem;flex-wrap:wrap;padding:0.5rem 0;align-items:center;">
@@ -1493,12 +1193,12 @@ class WidgetSystem {
                         </div>
                         <div style="display:flex;align-items:center;gap:0.5rem;">
                             <span style="font-size:1.2rem;">💬</span>
-                            <strong style="font-size:1.1rem;color:#fff;">${formatNumber(stats.totalMessages || 0)}</strong>
+                            <strong style="font-size:1.1rem;color:#fff;">${optionalValue(stats.totalMessages)}</strong>
                             <span style="color:var(--text-muted);font-size:0.8rem;">Messages</span>
                         </div>
                         <div style="display:flex;align-items:center;gap:0.5rem;">
                             <span style="font-size:1.2rem;">⚡</span>
-                            <strong style="font-size:1.1rem;color:#fff;">${formatNumber(stats.totalCommands || 0)}</strong>
+                            <strong style="font-size:1.1rem;color:#fff;">${optionalValue(stats.totalCommands)}</strong>
                             <span style="color:var(--text-muted);font-size:0.8rem;">Commands</span>
                         </div>
                         <div style="display:flex;align-items:center;gap:0.5rem;">
@@ -1518,25 +1218,25 @@ class WidgetSystem {
                             <div class="stat-label">Total Members</div>
                             <div class="stat-change ${(stats.joinsToday || 0) >= 0 ? 'positive' : 'negative'}">
                                 <i class="fas fa-arrow-${(stats.joinsToday || 0) >= 0 ? 'up' : 'down'}"></i>
-                                ${Math.abs(stats.joinsToday || 0)} today
+                                ${optionalUnavailable ? 'Collection disabled' : `${Math.abs(stats.joinsToday || 0)} today`}
                             </div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-icon">💬</div>
-                            <div class="stat-value">${formatNumber(stats.totalMessages || 0)}</div>
+                            <div class="stat-value">${optionalValue(stats.totalMessages)}</div>
                             <div class="stat-label">Messages</div>
                             <div class="stat-change positive">
                                 <i class="fas fa-arrow-up"></i>
-                                ${formatNumber(stats.messagesToday || 0)} today
+                                ${optionalUnavailable ? 'Collection disabled' : `${formatNumber(stats.messagesToday || 0)} today`}
                             </div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-icon">⚡</div>
-                            <div class="stat-value">${formatNumber(stats.totalCommands || 0)}</div>
+                            <div class="stat-value">${optionalValue(stats.totalCommands)}</div>
                             <div class="stat-label">Commands Used</div>
                             <div class="stat-change positive">
                                 <i class="fas fa-arrow-up"></i>
-                                ${formatNumber(stats.commandsToday || 0)} today
+                                ${optionalUnavailable ? 'Collection disabled' : `${formatNumber(stats.commandsToday || 0)} today`}
                             </div>
                         </div>
                         <div class="stat-card">
@@ -1554,6 +1254,10 @@ class WidgetSystem {
         }
 
         function renderActivityWidget(viewId, container, data) {
+            if (dashboardStatisticsDisabled(data)) {
+                container.innerHTML = renderDashboardStatisticsDisabled();
+                return;
+            }
             const memberActivity = data.memberActivity || [];
             const commandUsage  = data.commandUsage  || [];
             let labels = memberActivity.map(d => formatChartDate(d.date));
@@ -1685,6 +1389,10 @@ class WidgetSystem {
         }
 
         function renderMessagesWidget(viewId, container, data) {
+            if (dashboardStatisticsDisabled(data)) {
+                container.innerHTML = renderDashboardStatisticsDisabled();
+                return;
+            }
             const msgActivity = data.memberActivity || [];
             let labels    = msgActivity.map(d => formatChartDate(d.date));
             if (labels.length === 0) labels = getLast7Days();
@@ -1711,6 +1419,10 @@ class WidgetSystem {
         }
 
         function renderMemberGrowthWidget(viewId, container, data) {
+            if (dashboardStatisticsDisabled(data)) {
+                container.innerHTML = renderDashboardStatisticsDisabled();
+                return;
+            }
             const activity = data.memberActivity || [];
             let labels     = activity.map(d => formatChartDate(d.date));
             if (labels.length === 0) labels = getLast7Days();
@@ -1771,6 +1483,35 @@ class WidgetSystem {
                     { label: 'Timeouts', data: timeoutData, borderColor: '#7c3aed', backgroundColor: chartType === 'bar' ? 'rgba(124,58,237,0.6)'  : 'rgba(124,58,237,0.12)',  tension: 0.4, fill: false, pointRadius: 3, borderRadius: 3, ...(stacked ? { stack: 's' } : {}) }
                 ]},
                 options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { position: 'bottom', labels: { padding: 20, usePointStyle: true } } }, scales: stacked ? { y: { stacked: true, beginAtZero: true, grid: { color: 'rgba(255,255,255,0.05)' } }, x: { stacked: true, grid: { display: false } } } : { y: { beginAtZero: true, grid: { color: 'rgba(255,255,255,0.05)' } }, x: { grid: { display: false } } } }
+            });
+        }
+
+        function dashboardStatisticsDisabled(data) {
+            return data?.collection?.optionalStatsDisabled === true;
+        }
+
+        function renderDashboardStatisticsDisabled() {
+            return `<div class="statistics-disabled-state" role="status">
+                <i class="fas fa-chart-line" aria-hidden="true"></i>
+                <strong>Statistics unavailable</strong>
+                <span>Server statistics collection is disabled in settings, so this chart may be unavailable or incomplete.</span>
+            </div>`;
+        }
+
+        function renderDashboardStatisticsNotice(data) {
+            const notice = document.getElementById('dashboardStatisticsNotice');
+            if (!notice) return;
+            if (!dashboardStatisticsDisabled(data)) {
+                notice.replaceChildren();
+                return;
+            }
+            notice.innerHTML = `<div class="analytics-collection-notice" role="status">
+                <i class="fas fa-chart-line" aria-hidden="true"></i>
+                <div><strong>Optional statistics are disabled</strong><span>Server statistics collection is disabled in settings, so this chart may be unavailable or incomplete.</span></div>
+                <button class="btn btn-secondary" type="button" data-open-statistics-settings>Open settings</button>
+            </div>`;
+            notice.querySelector('[data-open-statistics-settings]')?.addEventListener('click', event => {
+                window.settingsPanel?.open(event.currentTarget);
             });
         }
 
@@ -2198,21 +1939,32 @@ class WidgetSystem {
 
         // Note: userPremiumStatus is declared in premium-gating.js
         // Note: loadPremiumStatus is defined above before DOMContentLoaded
+        let quickActionsReturnFocus = null;
+        let quickActionsKeyHandler = null;
 
         function loadQuickActions() {
-            const saved = localStorage.getItem('quickActions');
-            if (saved) {
-                try {
-                    return JSON.parse(saved);
-                } catch (e) {
-                    console.error('Failed to load quick actions:', e);
-                }
+            const defaults = ['tickets', 'analytics', 'security'];
+            try {
+                const saved = localStorage.getItem('quickActions');
+                if (!saved) return defaults;
+                const parsed = JSON.parse(saved);
+                if (!Array.isArray(parsed)) return defaults;
+                const allowed = new Set(availableActions.map(action => action.id));
+                return [...new Set(parsed.filter(id => typeof id === 'string' && allowed.has(id)))].slice(0, 6);
+            } catch (_) {
+                return defaults;
             }
-            return ['tickets', 'analytics', 'security']; // Default actions
         }
 
         function saveQuickActions(actions) {
-            localStorage.setItem('quickActions', JSON.stringify(actions));
+            const allowed = new Set(availableActions.map(action => action.id));
+            const source = Array.isArray(actions) ? actions : [];
+            const normalized = [...new Set(source.filter(id => allowed.has(id)))].slice(0, 6);
+            try {
+                localStorage.setItem('quickActions', JSON.stringify(normalized));
+            } catch (_) {
+                showToast('Quick actions could not be saved in this browser.', 'warning');
+            }
             renderQuickActions();
         }
 
@@ -2274,47 +2026,68 @@ class WidgetSystem {
         function showPremiumModal(message) {
             const modal = document.createElement('div');
             modal.className = 'modal-overlay';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.setAttribute('aria-labelledby', 'premiumDialogTitle');
             modal.innerHTML = `
                 <div class="modal-content" style="max-width: 500px; text-align: center;">
                     <div class="modal-header">
-                        <h2><i class="fas fa-crown" style="color: #ffc107;"></i> Premium Required</h2>
-                        <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">
-                            <i class="fas fa-times"></i>
+                        <h2 id="premiumDialogTitle"><i class="fas fa-crown" style="color: #ffc107;" aria-hidden="true"></i> Premium Required</h2>
+                        <button type="button" class="modal-close" data-premium-close aria-label="Close premium dialog">
+                            <i class="fas fa-times" aria-hidden="true"></i>
                         </button>
                     </div>
                     <div class="modal-body">
-                        <p>${message}</p>
+                        <p data-premium-message></p>
                         <p style="margin-top: 1rem; color: rgba(255,255,255,0.7);">Upgrade to premium to unlock this feature and many more!</p>
                     </div>
                     <div class="modal-footer">
-                        <button class="btn btn-secondary" onclick="this.closest('.modal-overlay').remove()">Close</button>
-                        <button class="btn btn-primary" onclick="window.location.href='/premium'">
-                            <i class="fas fa-crown"></i> Upgrade Now
-                        </button>
+                        <button type="button" class="btn btn-secondary" data-premium-close>Close</button>
+                        <a class="btn btn-primary" href="/premium">
+                            <i class="fas fa-crown" aria-hidden="true"></i> Upgrade Now
+                        </a>
                     </div>
                 </div>
             `;
+            modal.querySelector('[data-premium-message]').textContent = String(message || 'This feature requires a premium subscription.');
+            const returnFocus = document.activeElement;
+            const close = () => {
+                document.removeEventListener('keydown', keyHandler);
+                modal.remove();
+                if (returnFocus instanceof HTMLElement) returnFocus.focus();
+            };
+            const keyHandler = createDialogKeyHandler(modal, close);
+            modal.querySelectorAll('[data-premium-close]').forEach(button => button.addEventListener('click', close));
+            modal.addEventListener('click', event => {
+                if (event.target === modal) close();
+            });
             document.body.appendChild(modal);
-            setTimeout(() => modal.classList.add('active'), 10);
+            document.addEventListener('keydown', keyHandler);
+            requestAnimationFrame(() => {
+                modal.classList.add('active');
+                modal.querySelector('[data-premium-close]')?.focus();
+            });
         }
 
         function openQuickActionsSettings() {
+            if (document.getElementById('quickActionsModal')) return;
             const activeActions = loadQuickActions();
+            quickActionsReturnFocus = document.activeElement;
             const modalHTML = `
-                <div class="modal-overlay" id="quickActionsModal" onclick="closeQuickActionsSettings(event)">
-                    <div class="modal-content quick-actions-modal" onclick="event.stopPropagation()">
+                <div class="modal-overlay" id="quickActionsModal" role="dialog" aria-modal="true" aria-labelledby="quickActionsModalTitle">
+                    <div class="modal-content quick-actions-modal">
                         <div class="modal-header">
                             <div class="modal-title-group">
                                 <div class="modal-icon">
-                                    <i class="fas fa-bolt"></i>
+                                    <i class="fas fa-bolt" aria-hidden="true"></i>
                                 </div>
                                 <div>
-                                    <h2>Customize Quick Actions</h2>
+                                    <h2 id="quickActionsModalTitle">Customize Quick Actions</h2>
                                     <p class="modal-subtitle">Select up to 6 actions for quick access</p>
                                 </div>
                             </div>
-                            <button class="modal-close" onclick="closeQuickActionsSettings()">
-                                <i class="fas fa-times"></i>
+                            <button type="button" class="modal-close" data-quick-actions-close aria-label="Close quick actions dialog">
+                                <i class="fas fa-times" aria-hidden="true"></i>
                             </button>
                         </div>
                         <div class="modal-body">
@@ -2324,16 +2097,23 @@ class WidgetSystem {
                                         <input type="checkbox" 
                                                value="${action.id}" 
                                                ${activeActions.includes(action.id) ? 'checked' : ''}
-                                               onchange="toggleQuickAction(this)">
+                                               data-quick-action-input>
                                         <div class="quick-action-select-icon" style="background: ${action.iconBg};">
                                             <i class="fas fa-${action.icon}" style="background: ${action.gradient}; -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;"></i>
                                         </div>
                                         <span class="quick-action-select-name">${action.name}</span>
                                         <div class="quick-action-check">
-                                            <i class="fas fa-check"></i>
+                                            <i class="fas fa-check" aria-hidden="true"></i>
                                         </div>
                                     </label>
                                 `).join('')}
+                            </div>
+                        </div>
+                        <div class="quick-actions-reset-confirm" id="quickActionsResetConfirm" role="status" hidden>
+                            <span>Reset quick actions to the default set?</span>
+                            <div>
+                                <button type="button" class="btn btn-ghost" id="cancelQuickActionsReset">Keep current</button>
+                                <button type="button" class="btn btn-danger" id="confirmQuickActionsReset">Reset actions</button>
                             </div>
                         </div>
                         <div class="modal-footer">
@@ -2341,11 +2121,11 @@ class WidgetSystem {
                                 <span class="actions-count"><span id="selectedCount">${activeActions.length}</span>/6 selected</span>
                             </div>
                             <div class="modal-footer-buttons">
-                                <button class="btn btn-ghost" onclick="resetQuickActions()">
-                                    <i class="fas fa-undo"></i> Reset
+                                <button type="button" class="btn btn-ghost" id="resetQuickActionsButton">
+                                    <i class="fas fa-undo" aria-hidden="true"></i> Reset
                                 </button>
-                                <button class="btn btn-primary" onclick="closeQuickActionsSettings()">
-                                    <i class="fas fa-check"></i> Done
+                                <button type="button" class="btn btn-primary" data-quick-actions-close>
+                                    <i class="fas fa-check" aria-hidden="true"></i> Done
                                 </button>
                             </div>
                         </div>
@@ -2354,19 +2134,40 @@ class WidgetSystem {
             `;
 
             document.body.insertAdjacentHTML('beforeend', modalHTML);
-            setTimeout(() => {
-                document.getElementById('quickActionsModal').classList.add('active');
-            }, 10);
+            const modal = document.getElementById('quickActionsModal');
+            modal.querySelectorAll('[data-quick-actions-close]').forEach(button => {
+                button.addEventListener('click', closeQuickActionsSettings);
+            });
+            modal.querySelectorAll('[data-quick-action-input]').forEach(checkbox => {
+                checkbox.addEventListener('change', () => toggleQuickAction(checkbox));
+            });
+            modal.querySelector('#resetQuickActionsButton').addEventListener('click', showQuickActionsResetConfirmation);
+            modal.querySelector('#cancelQuickActionsReset').addEventListener('click', hideQuickActionsResetConfirmation);
+            modal.querySelector('#confirmQuickActionsReset').addEventListener('click', confirmQuickActionsReset);
+            modal.addEventListener('click', event => {
+                if (event.target === modal) closeQuickActionsSettings();
+            });
+            quickActionsKeyHandler = createDialogKeyHandler(modal, closeQuickActionsSettings);
+            document.addEventListener('keydown', quickActionsKeyHandler);
+            requestAnimationFrame(() => {
+                modal.classList.add('active');
+                modal.querySelector('[data-quick-actions-close]')?.focus();
+            });
         }
 
-        function closeQuickActionsSettings(event) {
-            if (event && event.target.closest('.modal-content') && event.target !== event.currentTarget) {
-                return;
-            }
+        function closeQuickActionsSettings() {
             const modal = document.getElementById('quickActionsModal');
             if (modal) {
+                if (quickActionsKeyHandler) {
+                    document.removeEventListener('keydown', quickActionsKeyHandler);
+                    quickActionsKeyHandler = null;
+                }
                 modal.classList.remove('active');
-                setTimeout(() => modal.remove(), 300);
+                setTimeout(() => {
+                    modal.remove();
+                    if (quickActionsReturnFocus instanceof HTMLElement) quickActionsReturnFocus.focus();
+                    quickActionsReturnFocus = null;
+                }, 300);
             }
         }
 
@@ -2400,10 +2201,14 @@ class WidgetSystem {
             
             const toast = document.createElement('div');
             toast.className = `toast-notification toast-${type}`;
-            toast.innerHTML = `
-                <i class="fas fa-${type === 'warning' ? 'exclamation-triangle' : 'info-circle'}"></i>
-                <span>${message}</span>
-            `;
+            toast.setAttribute('role', type === 'warning' ? 'alert' : 'status');
+            toast.setAttribute('aria-live', type === 'warning' ? 'assertive' : 'polite');
+            const icon = document.createElement('i');
+            icon.className = `fas fa-${type === 'warning' ? 'exclamation-triangle' : 'info-circle'}`;
+            icon.setAttribute('aria-hidden', 'true');
+            const text = document.createElement('span');
+            text.textContent = String(message || 'Dashboard updated.');
+            toast.append(icon, text);
             document.body.appendChild(toast);
             
             setTimeout(() => toast.classList.add('show'), 10);
@@ -2413,12 +2218,31 @@ class WidgetSystem {
             }, 3000);
         }
 
-        function resetQuickActions() {
-            if (confirm('Reset quick actions to default?')) {
-                saveQuickActions(['tickets', 'analytics', 'security']);
-                closeQuickActionsSettings();
-                setTimeout(() => openQuickActionsSettings(), 100);
-            }
+        function showQuickActionsResetConfirmation() {
+            const confirmation = document.getElementById('quickActionsResetConfirm');
+            if (!confirmation) return;
+            confirmation.hidden = false;
+            document.getElementById('confirmQuickActionsReset')?.focus();
+        }
+
+        function hideQuickActionsResetConfirmation() {
+            const confirmation = document.getElementById('quickActionsResetConfirm');
+            if (!confirmation) return;
+            confirmation.hidden = true;
+            document.getElementById('resetQuickActionsButton')?.focus();
+        }
+
+        function confirmQuickActionsReset() {
+            const defaults = ['tickets', 'analytics', 'security'];
+            saveQuickActions(defaults);
+            document.querySelectorAll('[data-quick-action-input]').forEach(checkbox => {
+                checkbox.checked = defaults.includes(checkbox.value);
+                checkbox.closest('.quick-action-select-card')?.classList.toggle('selected', checkbox.checked);
+            });
+            const count = document.getElementById('selectedCount');
+            if (count) count.textContent = String(defaults.length);
+            hideQuickActionsResetConfirmation();
+            showToast('Quick actions reset to defaults.');
         }
 
         // Initialize quick actions on page load
@@ -2822,6 +2646,28 @@ class WidgetSystem {
             display: flex;
             gap: 0.75rem;
         }
+
+        .quick-actions-reset-confirm {
+            margin: 0 2rem;
+            padding: 0.85rem 1rem;
+            border: 1px solid rgba(239, 68, 68, 0.35);
+            border-radius: 10px;
+            background: rgba(239, 68, 68, 0.1);
+            color: rgba(255, 255, 255, 0.88);
+        }
+
+        .quick-actions-reset-confirm:not([hidden]) {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+        }
+
+        .quick-actions-reset-confirm > div {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+        }
         
         .btn-ghost {
             background: transparent;
@@ -2898,6 +2744,15 @@ class WidgetSystem {
             .modal-header, .modal-body, .modal-footer {
                 padding-left: 1.25rem;
                 padding-right: 1.25rem;
+            }
+
+            .quick-actions-reset-confirm {
+                margin: 0 1.25rem;
+            }
+
+            .quick-actions-reset-confirm:not([hidden]) {
+                align-items: stretch;
+                flex-direction: column;
             }
             
             .quick-actions-customize-btn span {

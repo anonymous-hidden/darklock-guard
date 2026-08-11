@@ -1,6 +1,6 @@
 /**
  * Advanced Anti-Nuke System v2.1
- * 
+ *
  * Features:
  * - Real-time channel/role snapshot for instant restoration
  * - Immediate quarantine mode (strips all dangerous permissions server-wide)
@@ -10,7 +10,7 @@
  * - Bot addition protection
  * - Role permission modification tracking
  * - Multi-layer response system
- * 
+ *
  * v2.1 Safety Features:
  * - Backup freshness validation
  * - Restore integrity checks
@@ -20,55 +20,78 @@
  */
 
 const { PermissionFlagsBits, AuditLogEvent, ChannelType } = require('discord.js');
+const { getRuntimeGuildConfig } = require('../services/runtime-guild-config');
+
+function parseJsonArray(value) {
+    if (Array.isArray(value)) return value.map(String);
+    if (typeof value !== 'string') return [];
+    try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+        return [];
+    }
+}
+
+function parseJsonObject(value) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    if (typeof value !== 'string') return {};
+    try {
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
 
 class AntiNuke {
     constructor(bot) {
         this.bot = bot;
-        
+
         // Action tracking (for detection)
         this.actionTracking = new Map(); // guildId -> Map(userId -> actions[])
         this.punishedUsers = new Map();  // guildId -> Map(userId -> timestamp)
         this.blockedUsers = new Map();   // guildId -> Set(userId)
         this.whitelistedUsers = new Map(); // guildId -> Set(userId)
-        
+
         // CUMULATIVE QUOTA TRACKING - Prevents slow-burn attacks
         this.hourlyQuotas = new Map(); // guildId -> Map(userId -> { channelDelete, roleDelete, bans, kicks, timestamp })
         this.dailyQuotas = new Map();  // guildId -> Map(userId -> { channelDelete, roleDelete, bans, kicks, timestamp })
-        
+
         // LIVE SNAPSHOTS - Updated in real-time for instant restoration
         this.channelSnapshots = new Map(); // guildId -> Map(channelId -> channelData)
         this.roleSnapshots = new Map();    // guildId -> Map(roleId -> roleData)
         this.webhookSnapshots = new Map(); // guildId -> Map(webhookId -> webhookData)
-        
+
         // Quarantine state
         this.quarantineMode = new Map(); // guildId -> { active, triggeredBy, triggeredAt }
         this.originalPermissions = new Map(); // guildId -> Map(roleId -> permissions)
-        
+
         // REPAIR LOCK - Prevents self-triggering during restoration
         this.repairMode = new Map(); // guildId -> { active, incidentId, startedAt }
         this.repairActions = new Map(); // guildId -> Set of action IDs we're performing
-        
+
         // CANARY TRAPS - Hidden sentinel channels/roles (v4.0)
         this.canaryChannels = new Map(); // guildId -> Set(channelId)
         this.canaryRoles = new Map();    // guildId -> Set(roleId)
-        
+
         // LOCKDOWN STATE (v4.0)
         this.lockdownActive = new Map();        // guildId -> { active, reason, timestamp }
         this.lockdownOriginalPerms = new Map(); // guildId -> Map(roleId -> originalBits)
-        
+
         // KILL SWITCH: stripped roles cache (v4.0)
         this._strippedRoles = new Map(); // `${guildId}:${userId}` -> { roleIds, timestamp }
-        
+
         // INCIDENT TRACKING - For provenance and auditing
         this.activeIncidents = new Map(); // incidentId -> incident data
-        
+
         // BACKUP FRESHNESS CONFIG
         this.backupFreshnessConfig = {
             maxAgeHours: 24,           // Warn if backup older than this
             staleAgeHours: 72,         // Consider backup stale after this
             requireOwnerApproval: true // Require owner approval for stale backups
         };
-        
+
         // Detection thresholds (aggressive - detect fast)
         this.thresholds = {
             channelDelete: { limit: 2, window: 8000 },  // 2 channels in 8 seconds
@@ -81,7 +104,7 @@ class AntiNuke {
             roleUpdate: { limit: 3, window: 8000 },     // 3 dangerous permission grants in 8 seconds
             botAdd: { limit: 2, window: 30000 }         // 2 bot additions in 30 seconds
         };
-        
+
         // CUMULATIVE QUOTA THRESHOLDS - Prevents slow-burn attacks
         // These limits apply over longer time windows to catch attackers
         // who space out their actions to evade burst detection
@@ -99,7 +122,7 @@ class AntiNuke {
                 memberKick: 30      // Max 30 kicks per day per user
             }
         };
-        
+
         // Dangerous permissions to watch
         this.dangerousPerms = [
             PermissionFlagsBits.Administrator,
@@ -110,13 +133,16 @@ class AntiNuke {
             PermissionFlagsBits.KickMembers,
             PermissionFlagsBits.ManageWebhooks
         ];
-        
+
         this.punishmentCooldown = 600000; // 10 minutes
         this.cleanupInterval = 15000; // Faster cleanup
-        
-        setInterval(() => this.cleanupOldEntries(), this.cleanupInterval);
-        setInterval(() => this.refreshAllSnapshots(), 300000); // Refresh every 5 minutes
-        setInterval(() => this.cleanupCumulativeQuotas(), 3600000); // Cleanup quotas every hour
+
+        this.maintenanceTimers = [
+            setInterval(() => this.cleanupOldEntries(), this.cleanupInterval),
+            setInterval(() => this.refreshAllSnapshots(), 300000),
+            setInterval(() => this.cleanupCumulativeQuotas(), 3600000)
+        ];
+        this.maintenanceTimers.forEach(timer => timer.unref?.());
     }
 
     // ========================================
@@ -130,7 +156,7 @@ class AntiNuke {
         const now = Date.now();
         const hourAgo = now - 3600000;
         const dayAgo = now - 86400000;
-        
+
         // Initialize maps if needed
         if (!this.hourlyQuotas.has(guildId)) {
             this.hourlyQuotas.set(guildId, new Map());
@@ -138,10 +164,10 @@ class AntiNuke {
         if (!this.dailyQuotas.has(guildId)) {
             this.dailyQuotas.set(guildId, new Map());
         }
-        
+
         const hourlyGuild = this.hourlyQuotas.get(guildId);
         const dailyGuild = this.dailyQuotas.get(guildId);
-        
+
         // Initialize user quota if needed
         if (!hourlyGuild.has(userId)) {
             hourlyGuild.set(userId, { channelDelete: [], roleDelete: [], banAdd: [], memberKick: [] });
@@ -149,26 +175,26 @@ class AntiNuke {
         if (!dailyGuild.has(userId)) {
             dailyGuild.set(userId, { channelDelete: [], roleDelete: [], banAdd: [], memberKick: [] });
         }
-        
+
         const hourlyUser = hourlyGuild.get(userId);
         const dailyUser = dailyGuild.get(userId);
-        
+
         // Only track actions that have cumulative limits
         if (!['channelDelete', 'roleDelete', 'banAdd', 'memberKick'].includes(actionType)) {
             return { violated: false };
         }
-        
+
         // Add timestamp for this action
         hourlyUser[actionType] = hourlyUser[actionType] || [];
         dailyUser[actionType] = dailyUser[actionType] || [];
-        
+
         // Clean old entries and add new one
         hourlyUser[actionType] = hourlyUser[actionType].filter(t => t > hourAgo);
         dailyUser[actionType] = dailyUser[actionType].filter(t => t > dayAgo);
-        
+
         hourlyUser[actionType].push(now);
         dailyUser[actionType].push(now);
-        
+
         // Check hourly quota
         const hourlyLimit = this.cumulativeThresholds.hourly[actionType];
         if (hourlyUser[actionType].length > hourlyLimit) {
@@ -181,7 +207,7 @@ class AntiNuke {
                 message: `Exceeded hourly ${actionType} quota (${hourlyUser[actionType].length}/${hourlyLimit})`
             };
         }
-        
+
         // Check daily quota
         const dailyLimit = this.cumulativeThresholds.daily[actionType];
         if (dailyUser[actionType].length > dailyLimit) {
@@ -194,8 +220,8 @@ class AntiNuke {
                 message: `Exceeded daily ${actionType} quota (${dailyUser[actionType].length}/${dailyLimit})`
             };
         }
-        
-        return { 
+
+        return {
             violated: false,
             hourlyCount: hourlyUser[actionType].length,
             dailyCount: dailyUser[actionType].length
@@ -209,7 +235,7 @@ class AntiNuke {
         const now = Date.now();
         const hourAgo = now - 3600000;
         const dayAgo = now - 86400000;
-        
+
         // Clean hourly quotas
         for (const [guildId, users] of this.hourlyQuotas) {
             for (const [userId, actions] of users) {
@@ -222,7 +248,7 @@ class AntiNuke {
             }
             if (users.size === 0) this.hourlyQuotas.delete(guildId);
         }
-        
+
         // Clean daily quotas
         for (const [guildId, users] of this.dailyQuotas) {
             for (const [userId, actions] of users) {
@@ -275,7 +301,7 @@ class AntiNuke {
     isInRepairMode(guildId) {
         const repair = this.repairMode.get(guildId);
         if (!repair?.active) return false;
-        
+
         // Auto-exit repair mode after 5 minutes (safety)
         if (Date.now() - repair.startedAt > 5 * 60 * 1000) {
             this.exitRepairMode(guildId);
@@ -290,10 +316,10 @@ class AntiNuke {
     shouldIgnoreAction(guildId, executorId) {
         // Always ignore bot's own actions
         if (executorId === this.bot.client.user.id) return true;
-        
+
         // Ignore during repair mode
         if (this.isInRepairMode(guildId)) return true;
-        
+
         return false;
     }
 
@@ -330,7 +356,7 @@ class AntiNuke {
             completedAt: null,
             responseTimeMs: null
         };
-        
+
         this.activeIncidents.set(incidentId, incident);
         return incident;
     }
@@ -367,18 +393,18 @@ class AntiNuke {
         incident.status = 'completed';
         incident.completedAt = Date.now();
         incident.responseTimeMs = incident.completedAt - incident.detectedAt;
-        
+
         this.bot.logger.info(`[AntiNuke] Completing incident ${incident.id} - saving to database...`);
-        
+
         // Save to database
         try {
             // Safely extract violation data with fallbacks
             const violationType = incident.violation?.actionType || 'unknown';
             const violationCount = incident.violation?.count || 0;
-            
+
             await this.bot.database.run(`
-                INSERT INTO antinuke_incidents 
-                (incident_id, guild_id, attacker_id, violation_type, violation_count, 
+                INSERT INTO antinuke_incidents
+                (incident_id, guild_id, attacker_id, violation_type, violation_count,
                  restore_source, backup_id, backup_age_hours, items_restored, items_skipped,
                  actions_performed, warnings, detected_at, completed_at, response_time_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -399,15 +425,15 @@ class AntiNuke {
                 new Date(incident.completedAt).toISOString(),
                 incident.responseTimeMs
             ]);
-            
+
             this.bot.logger.info(`[AntiNuke] ✅ Incident ${incident.id} saved to database successfully`);
         } catch (e) {
             this.bot.logger.error(`[AntiNuke] ❌ Failed to save incident ${incident.id} to database:`, e);
         }
-        
+
         // Remove from active incidents
         this.activeIncidents.delete(incident.id);
-        
+
         return incident;
     }
 
@@ -422,11 +448,11 @@ class AntiNuke {
         if (!backup?.createdAt) {
             return { valid: false, reason: 'No timestamp on backup', age: null, stale: true };
         }
-        
+
         const backupTime = new Date(backup.createdAt).getTime();
         const ageMs = incidentTimestamp - backupTime;
         const ageHours = ageMs / (1000 * 60 * 60);
-        
+
         const result = {
             valid: true,
             age: ageHours,
@@ -434,12 +460,12 @@ class AntiNuke {
             stale: ageHours > this.backupFreshnessConfig.staleAgeHours,
             warning: ageHours > this.backupFreshnessConfig.maxAgeHours
         };
-        
+
         if (result.stale) {
             result.valid = false;
             result.reason = `Backup is ${result.ageFormatted} old (stale threshold: ${this.backupFreshnessConfig.staleAgeHours}h)`;
         }
-        
+
         return result;
     }
 
@@ -462,28 +488,28 @@ class AntiNuke {
     canRestoreRole(guild, roleData) {
         const botMember = guild.members.me;
         if (!botMember) return { can: false, reason: 'Bot member not found' };
-        
+
         // Check bot has ManageRoles permission
         if (!botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
             return { can: false, reason: 'Bot lacks ManageRoles permission' };
         }
-        
+
         // Skip managed roles (bots, integrations)
         if (roleData.managed) {
             return { can: false, reason: 'Managed role (bot/integration)' };
         }
-        
+
         // Skip @everyone
         if (roleData.id === guild.id) {
             return { can: false, reason: '@everyone role cannot be recreated' };
         }
-        
+
         // Check hierarchy - can only create roles below bot's highest role
         const botHighestPosition = botMember.roles.highest.position;
         if (roleData.position >= botHighestPosition) {
             return { can: false, reason: `Role position (${roleData.position}) >= bot position (${botHighestPosition})` };
         }
-        
+
         return { can: true };
     }
 
@@ -493,18 +519,18 @@ class AntiNuke {
     canRestoreChannel(guild, channelData) {
         const botMember = guild.members.me;
         if (!botMember) return { can: false, reason: 'Bot member not found' };
-        
+
         // Check bot has ManageChannels permission
         if (!botMember.permissions.has(PermissionFlagsBits.ManageChannels)) {
             return { can: false, reason: 'Bot lacks ManageChannels permission' };
         }
-        
+
         // Check parent category exists (if specified)
         if (channelData.parentId) {
             const parent = guild.channels.cache.get(channelData.parentId);
             if (!parent) {
                 // Try to find by name
-                const parentByName = guild.channels.cache.find(c => 
+                const parentByName = guild.channels.cache.find(c =>
                     c.type === ChannelType.GuildCategory && c.name === channelData.parent
                 );
                 if (!parentByName) {
@@ -512,12 +538,12 @@ class AntiNuke {
                 }
             }
         }
-        
+
         // Check channel limit (Discord limit is 500)
         if (guild.channels.cache.size >= 500) {
             return { can: false, reason: 'Guild at channel limit (500)' };
         }
-        
+
         return { can: true };
     }
 
@@ -529,15 +555,15 @@ class AntiNuke {
         if (guild.channels.cache.has(channelData.id)) {
             return { exists: true, channel: guild.channels.cache.get(channelData.id) };
         }
-        
+
         // Check by name and type
-        const byName = guild.channels.cache.find(c => 
+        const byName = guild.channels.cache.find(c =>
             c.name === channelData.name && c.type === channelData.type
         );
         if (byName) {
             return { exists: true, channel: byName, matchedByName: true };
         }
-        
+
         return { exists: false };
     }
 
@@ -549,13 +575,13 @@ class AntiNuke {
         if (guild.roles.cache.has(roleData.id)) {
             return { exists: true, role: guild.roles.cache.get(roleData.id) };
         }
-        
+
         // Check by name
         const byName = guild.roles.cache.find(r => r.name === roleData.name);
         if (byName) {
             return { exists: true, role: byName, matchedByName: true };
         }
-        
+
         return { exists: false };
     }
 
@@ -598,11 +624,38 @@ class AntiNuke {
     // ========================================
 
     /**
+     * Guard: a user punished by an active/relevant Anti-Nuke incident must
+     * NEVER be unbanned by restore/sweep logic. This prevents a restore pass
+     * from undoing the ban we just applied to the attacker.
+     */
+    isProtectedFromUnban(guildId, userId, incident = null) {
+        if (!userId) return false;
+        // Never unban the incident's attacker.
+        if (incident && incident.attackerId && String(incident.attackerId) === String(userId)) {
+            return true;
+        }
+        // Never unban a currently blocked/punished user in this guild.
+        if (this.blockedUsers.get(guildId)?.has(userId)) return true;
+        if (this.punishedUsers.get(guildId)?.has(userId)) return true;
+        return false;
+    }
+
+    /**
+     * Record a channel ID that the bot created during restore, so the malicious
+     * channel sweep never deletes our own restored channels (correlation guard).
+     */
+    trackRestoredChannel(incident, channelId) {
+        if (!incident || !channelId) return;
+        if (!incident.restoredChannelIds) incident.restoredChannelIds = new Set();
+        incident.restoredChannelIds.add(String(channelId));
+    }
+
+    /**
      * Initialize snapshots for a guild - called on ready and guild join
      */
     async initializeGuild(guild) {
         const guildId = guild.id;
-        
+
         // Initialize tracking maps
         if (!this.actionTracking.has(guildId)) {
             this.actionTracking.set(guildId, new Map());
@@ -616,12 +669,12 @@ class AntiNuke {
         if (!this.blockedUsers.has(guildId)) {
             this.blockedUsers.set(guildId, new Set());
         }
-        
+
         // Take initial snapshots
         await this.snapshotChannels(guild);
         await this.snapshotRoles(guild);
         await this.snapshotWebhooks(guild);
-        
+
         // Set up canary traps (v4.0)
         try {
             const handlers = require('../core/interactions/antiNukeHandlers');
@@ -631,7 +684,7 @@ class AntiNuke {
         } catch (e) {
             this.bot.logger.warn(`[AntiNuke] Canary trap setup error: ${e.message}`);
         }
-        
+
         this.bot.logger.info(`🛡️ Anti-nuke initialized for ${guild.name} - ${this.channelSnapshots.get(guildId)?.size || 0} channels, ${this.roleSnapshots.get(guildId)?.size || 0} roles snapshotted`);
     }
 
@@ -641,7 +694,7 @@ class AntiNuke {
     async snapshotChannels(guild) {
         const guildId = guild.id;
         const snapshot = new Map();
-        
+
         for (const [channelId, channel] of guild.channels.cache) {
             try {
                 snapshot.set(channelId, {
@@ -664,7 +717,7 @@ class AntiNuke {
                 this.bot.logger?.debug?.(`[AntiNuke] Skipped channel snapshot for ${channelId}: ${err.message}`);
             }
         }
-        
+
         this.channelSnapshots.set(guildId, snapshot);
         return snapshot;
     }
@@ -675,10 +728,10 @@ class AntiNuke {
     async snapshotRoles(guild) {
         const guildId = guild.id;
         const snapshot = new Map();
-        
+
         for (const [roleId, role] of guild.roles.cache) {
             if (role.managed || roleId === guildId) continue; // Skip managed and @everyone
-            
+
             snapshot.set(roleId, {
                 id: roleId,
                 name: role.name,
@@ -690,7 +743,7 @@ class AntiNuke {
                 snapshotTime: Date.now()
             });
         }
-        
+
         this.roleSnapshots.set(guildId, snapshot);
         return snapshot;
     }
@@ -703,7 +756,7 @@ class AntiNuke {
         try {
             const webhooks = await guild.fetchWebhooks().catch(() => null);
             if (!webhooks) return new Map();
-            
+
             const snapshot = new Map();
             for (const [webhookId, webhook] of webhooks) {
                 snapshot.set(webhookId, {
@@ -714,7 +767,7 @@ class AntiNuke {
                     snapshotTime: Date.now()
                 });
             }
-            
+
             this.webhookSnapshots.set(guildId, snapshot);
             return snapshot;
         } catch (e) {
@@ -728,11 +781,11 @@ class AntiNuke {
     updateChannelSnapshot(channel) {
         if (!channel.guild) return;
         const guildId = channel.guild.id;
-        
+
         if (!this.channelSnapshots.has(guildId)) {
             this.channelSnapshots.set(guildId, new Map());
         }
-        
+
         try {
             this.channelSnapshots.get(guildId).set(channel.id, {
                 id: channel.id,
@@ -761,11 +814,11 @@ class AntiNuke {
     updateRoleSnapshot(role) {
         if (!role.guild || role.managed || role.id === role.guild.id) return;
         const guildId = role.guild.id;
-        
+
         if (!this.roleSnapshots.has(guildId)) {
             this.roleSnapshots.set(guildId, new Map());
         }
-        
+
         this.roleSnapshots.get(guildId).set(role.id, {
             id: role.id,
             name: role.name,
@@ -822,71 +875,89 @@ class AntiNuke {
      */
     async trackAction(guild, userId, actionType, details = {}) {
         const guildId = guild.id;
-        
+
         // REPAIR LOCK CHECK - Ignore bot's own actions and actions during repair
         if (this.shouldIgnoreAction(guildId, userId)) {
             return { violated: false, reason: 'Repair mode active or bot action' };
         }
-        
+
         // Initialize if needed
         if (!this.actionTracking.has(guildId)) {
             await this.initializeGuild(guild);
         }
-        
+
         // Ignore blocked users (already being handled)
         if (this.blockedUsers.get(guildId)?.has(userId)) {
             return { violated: false, reason: 'User already blocked' };
         }
-        
+
         // Ignore guild owner
         if (guild.ownerId === userId) {
             return { violated: false, reason: 'Guild owner' };
         }
-        
+
         // Ignore whitelisted users
         if (this.whitelistedUsers.get(guildId)?.has(userId)) {
             return { violated: false, reason: 'Whitelisted user' };
         }
-        
+
         // Check if anti-nuke is enabled
-        const config = await this.bot.database.getGuildConfig(guildId);
+        const config = await getRuntimeGuildConfig(this.bot, guildId);
         if (!config?.antinuke_enabled) {
             return { violated: false, reason: 'Anti-nuke disabled' };
         }
-        
+
+        const protectionKey = {
+            channelDelete: 'channel_delete', channelCreate: 'channel_create',
+            roleDelete: 'role_delete', roleCreate: 'role_create',
+            banAdd: 'ban', memberKick: 'kick', webhookCreate: 'webhook'
+        }[actionType];
+        const protections = parseJsonObject(config.antinuke_protections);
+        if (protectionKey && protections[protectionKey] === false) {
+            return { violated: false, reason: `${protectionKey} protection disabled` };
+        }
+
+        const exemptRoleIds = new Set(parseJsonArray(config.antinuke_whitelist));
+        if (exemptRoleIds.size > 0) {
+            const member = guild.members.cache.get(userId) || await guild.members.fetch(userId).catch(() => null);
+            if (member?.roles?.cache?.some(role => exemptRoleIds.has(String(role.id)))) {
+                return { violated: false, reason: 'Member has an exempt role' };
+            }
+        }
+
         // Get threshold config (use dashboard settings or defaults)
         const threshold = this.getThreshold(actionType, config);
-        
+
         // Track the action
         const guildTracking = this.actionTracking.get(guildId);
         if (!guildTracking.has(userId)) {
             guildTracking.set(userId, []);
         }
-        
+
         const now = Date.now();
         const userActions = guildTracking.get(userId);
-        
+
         userActions.push({
             type: actionType,
             timestamp: now,
             details
         });
-        
+
         // Filter to recent actions within window
-        const recentActions = userActions.filter(a => 
+        const recentActions = userActions.filter(a =>
             a.type === actionType && now - a.timestamp <= threshold.window
         );
-        
+
         // Clean old actions
         const maxWindow = Math.max(...Object.values(this.thresholds).map(t => t.window));
         guildTracking.set(userId, userActions.filter(a => now - a.timestamp <= maxWindow));
-        
+
         this.bot.logger.debug(`[AntiNuke] ${actionType} by ${userId}: ${recentActions.length}/${threshold.limit} in ${threshold.window}ms`);
-        
+
         // Check for burst violation (existing behavior)
         if (recentActions.length >= threshold.limit) {
             this.bot.logger.security(`🚨 ANTI-NUKE VIOLATION: ${userId} performed ${recentActions.length} ${actionType} in ${threshold.window}ms`);
-            
+
             return {
                 violated: true,
                 actionType,
@@ -898,12 +969,12 @@ class AntiNuke {
                 violationType: 'burst'
             };
         }
-        
+
         // Check cumulative quotas (slow-burn attack prevention)
         const quotaResult = this.trackCumulativeAction(guildId, userId, actionType);
         if (quotaResult.violated) {
             this.bot.logger.security(`🚨 ANTI-NUKE QUOTA VIOLATION: ${userId} - ${quotaResult.message}`);
-            
+
             return {
                 violated: true,
                 actionType,
@@ -915,10 +986,10 @@ class AntiNuke {
                 message: quotaResult.message
             };
         }
-        
-        return { 
-            violated: false, 
-            count: recentActions.length, 
+
+        return {
+            violated: false,
+            count: recentActions.length,
             limit: threshold.limit,
             hourlyCount: quotaResult.hourlyCount,
             dailyCount: quotaResult.dailyCount
@@ -938,12 +1009,15 @@ class AntiNuke {
             banAdd: config?.antinuke_ban_limit,
             memberKick: config?.antinuke_ban_limit
         };
-        
+
         const baseThreshold = this.thresholds[actionType] || { limit: 3, window: 10000 };
-        
+        const configuredWindowSeconds = Number(config?.antinuke_window);
+
         return {
             limit: configLimits[actionType] || baseThreshold.limit,
-            window: baseThreshold.window
+            window: Number.isInteger(configuredWindowSeconds) && configuredWindowSeconds >= 5 && configuredWindowSeconds <= 120
+                ? configuredWindowSeconds * 1000
+                : baseThreshold.window
         };
     }
 
@@ -957,12 +1031,15 @@ class AntiNuke {
     async handleViolation(guild, userId, violation) {
         const guildId = guild.id;
         const startTime = Date.now();
-        
+        const t = (label) => this.bot.logger?.debug?.(`[AntiNuke][timing] ${label} +${Date.now() - startTime}ms`);
+        const runtimeConfig = await getRuntimeGuildConfig(this.bot, guildId).catch(() => ({}));
+
         // CREATE INCIDENT for provenance tracking
         const incident = this.createIncident(guildId, violation, userId);
-        
+        t(`event received / incident ${incident.id} created (attacker=${userId || 'unknown'}, action=${violation.actionType})`);
+
         this.bot.logger.security(`🚨 [${incident.id}] Handling anti-nuke violation: ${violation.actionType} by ${userId}`);
-        
+
         // ENTER REPAIR MODE - Prevent self-triggering
         this.enterRepairMode(guildId, incident.id);
 
@@ -972,6 +1049,7 @@ class AntiNuke {
         if (this.bot.serverBackup) {
             this.bot.serverBackup.createBackup(guild.id, {
                 type: 'auto',
+                safetyRecovery: true,
                 description: `⚠️ Pre-restore snapshot — anti-nuke triggered (${violation.actionType})`,
                 createdBy: 'antinuke-system',
                 includeRoles:    true,
@@ -987,14 +1065,14 @@ class AntiNuke {
                 this.blockedUsers.set(guildId, new Set());
             }
             this.blockedUsers.get(guildId).add(userId);
-            
+
             // Mark as punished
             if (!this.punishedUsers.has(guildId)) {
                 this.punishedUsers.set(guildId, new Map());
             }
             this.punishedUsers.get(guildId).set(userId, Date.now());
         }
-        
+
         try {
             // 1. QUARANTINE - Strip dangerous permissions from ALL roles immediately
             let quarantineResult = { success: true, error: null };
@@ -1002,11 +1080,12 @@ class AntiNuke {
                 quarantineResult = await this.activateQuarantine(guild, userId);
                 this.recordAction(incident, 'quarantine', 'all_roles', quarantineResult.success, quarantineResult.error);
             }
-            
+            t('quarantine applied');
+
             // 2. NEUTRALIZE the attacker (skip when executor is unknown)
             let neutralizeResult = { actions: [], errors: [] };
             if (userId) {
-                neutralizeResult = await this.neutralizeAttacker(guild, userId, violation);
+                neutralizeResult = await this.neutralizeAttacker(guild, userId, violation, runtimeConfig);
                 for (const action of neutralizeResult.actions) {
                     this.recordAction(incident, action, userId, true);
                 }
@@ -1014,10 +1093,13 @@ class AntiNuke {
                     this.recordAction(incident, 'neutralize_error', userId, false, error);
                 }
             }
-            
+            t(`punishment applied (${(neutralizeResult.actions || []).join(', ') || 'none'})`);
+
             // 3. RESTORE any damage (with integrity checks)
+            t('restore started');
             const restoreResult = await this.restoreDamageWithValidation(guild, violation, userId, incident);
-            
+            t('restore completed');
+
             // 4. EXIT REPAIR MODE
             this.exitRepairMode(guildId);
 
@@ -1026,6 +1108,7 @@ class AntiNuke {
             if (this.bot.serverBackup) {
                 this.bot.serverBackup.createBackup(guild.id, {
                     type: 'auto',
+                    safetyRecovery: true,
                     description: `✅ Post-restore snapshot — incident ${incident.id}`,
                     createdBy: 'antinuke-system',
                     includeRoles:    true,
@@ -1034,10 +1117,10 @@ class AntiNuke {
                     includeBans:     false,
                 }).catch(e => this.bot.logger.warn(`[AntiNuke] Post-restore backup failed: ${e.message}`));
             }
-            
+
             // 5. Complete incident record
             await this.completeIncident(incident);
-            
+
             // 6. Log the incident (legacy)
             await this.logIncident(guild, userId, violation, {
                 incidentId: incident.id,
@@ -1046,7 +1129,7 @@ class AntiNuke {
                 restore: restoreResult,
                 responseTime: Date.now() - startTime
             });
-            
+
             // 7. Notify moderators
             await this.notifyModerators(guild, userId, violation, {
                 incident,
@@ -1055,7 +1138,7 @@ class AntiNuke {
                 restore: restoreResult,
                 responseTime: Date.now() - startTime
             });
-            
+
             // 8. Emit security event
             if (this.bot.eventEmitter) {
                 await this.bot.eventEmitter.emitSecurityEvent(guildId, 'antinuke_detected', {
@@ -1069,9 +1152,9 @@ class AntiNuke {
                     restoration: restoreResult
                 });
             }
-            
+
             this.bot.logger.security(`✅ [${incident.id}] Anti-nuke response completed in ${Date.now() - startTime}ms`);
-            
+
         } catch (error) {
             this.bot.logger.error(`❌ [${incident.id}] Anti-nuke response failed:`, error);
             this.addWarning(incident, `Critical error: ${error.message}`);
@@ -1087,34 +1170,34 @@ class AntiNuke {
      */
     async activateQuarantine(guild, triggeredBy) {
         const guildId = guild.id;
-        
+
         if (this.quarantineMode.get(guildId)?.active) {
             return { success: true, message: 'Already in quarantine' };
         }
-        
+
         this.bot.logger.security(`🔒 Activating QUARANTINE MODE for ${guild.name}`);
-        
+
         const results = { rolesModified: 0, errors: [] };
         const originalPerms = new Map();
-        
+
         const botMember = guild.members.me;
         if (!botMember) {
             return { success: false, error: 'Bot member not found' };
         }
-        
+
         // Strip dangerous permissions from all roles below bot
         for (const [roleId, role] of guild.roles.cache) {
             // Skip @everyone, managed roles, and roles above bot
             if (roleId === guildId || role.managed) continue;
             if (role.position >= botMember.roles.highest.position) continue;
-            
+
             // Check if role has any dangerous permissions
             const hasDangerous = this.dangerousPerms.some(perm => role.permissions.has(perm));
             if (!hasDangerous) continue;
-            
+
             // Store original permissions
             originalPerms.set(roleId, role.permissions.bitfield.toString());
-            
+
             try {
                 // Remove dangerous permissions
                 const newPerms = role.permissions.remove(this.dangerousPerms);
@@ -1125,16 +1208,16 @@ class AntiNuke {
                 results.errors.push({ roleId, roleName: role.name, error: e.message });
             }
         }
-        
+
         this.originalPermissions.set(guildId, originalPerms);
         this.quarantineMode.set(guildId, {
             active: true,
             triggeredBy,
             triggeredAt: Date.now()
         });
-        
+
         this.bot.logger.security(`🔒 Quarantine activated: ${results.rolesModified} roles modified`);
-        
+
         return { success: true, ...results };
     }
 
@@ -1143,25 +1226,25 @@ class AntiNuke {
      */
     async deactivateQuarantine(guild, authorizedBy) {
         const guildId = guild.id;
-        
+
         const quarantine = this.quarantineMode.get(guildId);
         if (!quarantine?.active) {
             return { success: false, error: 'Not in quarantine mode' };
         }
-        
+
         const originalPerms = this.originalPermissions.get(guildId);
         if (!originalPerms) {
             return { success: false, error: 'No original permissions stored' };
         }
-        
+
         this.bot.logger.security(`🔓 Deactivating quarantine for ${guild.name}`);
-        
+
         const results = { rolesRestored: 0, errors: [] };
-        
+
         for (const [roleId, perms] of originalPerms) {
             const role = guild.roles.cache.get(roleId);
             if (!role) continue;
-            
+
             try {
                 await role.setPermissions(BigInt(perms), `Anti-nuke quarantine lifted by ${authorizedBy}`);
                 results.rolesRestored++;
@@ -1170,25 +1253,29 @@ class AntiNuke {
                 results.errors.push({ roleId, error: e.message });
             }
         }
-        
+
         this.quarantineMode.set(guildId, { active: false });
         this.originalPermissions.delete(guildId);
-        
+
         // Unblock all users after quarantine lift
         this.blockedUsers.get(guildId)?.clear();
-        
+
         this.bot.logger.security(`🔓 Quarantine deactivated: ${results.rolesRestored} roles restored`);
-        
+
         return { success: true, ...results };
     }
 
     /**
      * Neutralize the attacker - ban, strip roles, remove from server
      */
-    async neutralizeAttacker(guild, userId, violation) {
+    async neutralizeAttacker(guild, userId, violation, config = {}) {
         const results = { actions: [], errors: [] };
         const banReason = `Anti-nuke: ${violation.count} ${violation.actionType} in ${Math.round((violation.window || 0) / 1000)}s`;
-        
+        const configuredPunishment = String(config.antinuke_punishment || 'ban');
+        const punishment = ['kick', 'ban', 'remove_roles', 'timeout'].includes(configuredPunishment)
+            ? configuredPunishment
+            : 'ban';
+
         try {
             const member = await guild.members.fetch(userId).catch(() => null);
             const botMember = guild.members.me;
@@ -1199,7 +1286,11 @@ class AntiNuke {
             }
 
             if (!member) {
-                // Member already left — just ban the ID
+                if (punishment !== 'ban') {
+                    results.errors.push(`Cannot ${punishment}: user is no longer in the server`);
+                    return results;
+                }
+                // A configured ban still applies when the member has already left.
                 this.bot.logger.warn(`[AntiNuke] Attacker ${userId} not in server — banning by ID`);
                 try {
                     if (botMember.permissions.has(PermissionFlagsBits.BanMembers)) {
@@ -1234,6 +1325,36 @@ class AntiNuke {
             } catch (e) {
                 results.errors.push(`Failed to remove roles: ${e.message}`);
                 this.bot.logger.warn(`[AntiNuke] Role strip failed for ${userId}: ${e.message}`);
+            }
+
+            if (punishment === 'remove_roles') return results;
+
+            if (punishment === 'timeout') {
+                try {
+                    if (botMember.permissions.has(PermissionFlagsBits.ModerateMembers) && member.moderatable) {
+                        await member.timeout(28 * 24 * 60 * 60 * 1000, banReason);
+                        results.actions.push('Applied 28-day timeout');
+                    } else {
+                        results.errors.push('Bot cannot timeout this member');
+                    }
+                } catch (e) {
+                    results.errors.push(`Failed to timeout: ${e.message}`);
+                }
+                return results;
+            }
+
+            if (punishment === 'kick') {
+                try {
+                    if (botMember.permissions.has(PermissionFlagsBits.KickMembers) && member.kickable) {
+                        await member.kick(banReason);
+                        results.actions.push('Kicked user');
+                    } else {
+                        results.errors.push('Bot cannot kick this member');
+                    }
+                } catch (e) {
+                    results.errors.push(`Failed to kick: ${e.message}`);
+                }
+                return results;
             }
 
             // 2. Timeout for max duration (belt-and-suspenders while ban processes)
@@ -1284,7 +1405,7 @@ class AntiNuke {
             results.errors.push(`Neutralization error: ${error.message}`);
             this.bot.logger.error(`[AntiNuke] ❌ neutralizeAttacker critical error: ${error.message}`);
         }
-        
+
         return results;
     }
 
@@ -1304,16 +1425,16 @@ class AntiNuke {
             errors: [],
             source: 'memory' // Default to memory snapshots
         };
-        
+
         const actions = violation.actions || [];
-        
+
         // Track what we're restoring to avoid duplicates
         const restoredChannels = new Set();
         const restoredRoles = new Set();
         const channelsToRestore = []; // { channelId, data, source }
         const categoriesToRestore = []; // Categories must be restored first
         const channelsToDelete = new Set(); // Malicious channels to delete
-        
+
         // PHASE 1: Collect all channels that need restoration or deletion
         for (const action of actions) {
             try {
@@ -1322,7 +1443,7 @@ class AntiNuke {
                         const channelId = action.details.channelId;
                         const channelName = action.details.channelName || channelId;
                         const channelType = action.details.channelType;
-                        
+
                         // DIFF CHECK - Skip if channel already exists
                         const existsCheck = this.channelExists(guild, { id: channelId, name: channelName, type: channelType });
                         if (existsCheck.exists) {
@@ -1330,11 +1451,11 @@ class AntiNuke {
                             results.itemsSkipped++;
                             break;
                         }
-                        
+
                         // Skip if already queued
                         if (restoredChannels.has(channelId)) break;
                         restoredChannels.add(channelId);
-                        
+
                         // Try snapshot first, then DB backup
                         const snapshot = this.channelSnapshots.get(guildId)?.get(channelId);
                         if (snapshot) {
@@ -1347,7 +1468,7 @@ class AntiNuke {
                             if (canRestore.warning) {
                                 this.addWarning(incident, canRestore.warning);
                             }
-                            
+
                             // Queue for ordered restoration - categories first
                             if (snapshot.type === ChannelType.GuildCategory) {
                                 categoriesToRestore.push({ channelId, data: snapshot, source: 'memory' });
@@ -1364,17 +1485,17 @@ class AntiNuke {
                         }
                         break;
                     }
-                    
+
                     case 'channelCreate': {
                         // Mark malicious channel for deletion
                         channelsToDelete.add(action.details.channelId);
                         break;
                     }
-                    
+
                     case 'roleDelete': {
                         const roleId = action.details.roleId;
                         const roleName = action.details.roleName || roleId;
-                        
+
                         // DIFF CHECK - Skip if role already exists
                         const existsCheck = this.roleExists(guild, { id: roleId, name: roleName });
                         if (existsCheck.exists) {
@@ -1382,10 +1503,10 @@ class AntiNuke {
                             results.itemsSkipped++;
                             break;
                         }
-                        
+
                         // Skip if already restored
                         if (restoredRoles.has(roleId)) break;
-                        
+
                         // Try snapshot first
                         const snapshot = this.roleSnapshots.get(guildId)?.get(roleId);
                         if (snapshot) {
@@ -1396,7 +1517,7 @@ class AntiNuke {
                                 results.itemsSkipped++;
                                 break;
                             }
-                            
+
                             const restored = await this.restoreRoleFromSnapshot(guild, snapshot, incident);
                             if (restored) {
                                 results.rolesRestored++;
@@ -1414,7 +1535,7 @@ class AntiNuke {
                         }
                         break;
                     }
-                    
+
                     case 'roleCreate': {
                         // Delete malicious roles with integrity check
                         const role = guild.roles.cache.get(action.details.roleId);
@@ -1433,10 +1554,15 @@ class AntiNuke {
                         }
                         break;
                     }
-                    
+
                     case 'banAdd': {
-                        // Unban victims
+                        // Unban victims (but NEVER unban a punished attacker)
                         if (action.details.targetId) {
+                            if (this.isProtectedFromUnban(guild.id, action.details.targetId, { attackerId })) {
+                                this.recordAction(incident, 'skip_unban_protected_attacker', action.details.targetId, true);
+                                this.bot.logger?.warn?.(`Anti-nuke: skipped unban of protected punished attacker ${action.details.targetId}`);
+                                break;
+                            }
                             try {
                                 await guild.members.unban(action.details.targetId, 'Anti-nuke: Reverting mass ban');
                                 results.usersUnbanned++;
@@ -1447,7 +1573,7 @@ class AntiNuke {
                         }
                         break;
                     }
-                    
+
                     case 'webhookCreate': {
                         // Delete malicious webhooks
                         const webhooks = await guild.fetchWebhooks().catch(() => null);
@@ -1462,13 +1588,13 @@ class AntiNuke {
                         break;
                     }
                 }
-                
+
             } catch (e) {
                 results.errors.push(`Failed ${action.type}: ${e.message}`);
                 this.recordAction(incident, action.type, action.details?.channelId || action.details?.roleId, false, e.message);
             }
         }
-        
+
         // PHASE 2: Delete malicious channels FIRST (before restoring)
         this.bot.logger.info(`[AntiNuke] Phase 2: Deleting ${channelsToDelete.size} malicious channels...`);
         for (const channelId of channelsToDelete) {
@@ -1484,12 +1610,12 @@ class AntiNuke {
                 results.errors.push(`Failed to delete malicious channel ${channelId}: ${e.message}`);
             }
         }
-        
+
         // PHASE 3: Restore categories first (sorted by position)
         this.bot.logger.info(`[AntiNuke] Phase 3: Restoring ${categoriesToRestore.length} categories...`);
         categoriesToRestore.sort((a, b) => (a.data?.position || 0) - (b.data?.position || 0));
         const categoryIdMap = new Map(); // oldId -> newId (for parent mapping)
-        
+
         for (const item of categoriesToRestore) {
             try {
                 if (item.data) {
@@ -1511,7 +1637,7 @@ class AntiNuke {
                 results.errors.push(`Failed to restore category ${item.channelId}: ${e.message}`);
             }
         }
-        
+
         // PHASE 4: Restore regular channels (sorted by position within categories)
         this.bot.logger.info(`[AntiNuke] Phase 4: Restoring ${channelsToRestore.length} channels...`);
         channelsToRestore.sort((a, b) => {
@@ -1521,7 +1647,7 @@ class AntiNuke {
             if (parentA !== parentB) return parentA.localeCompare(parentB);
             return (a.data?.position || 0) - (b.data?.position || 0);
         });
-        
+
         for (const item of channelsToRestore) {
             try {
                 if (item.data) {
@@ -1546,7 +1672,7 @@ class AntiNuke {
                 results.errors.push(`Failed to restore channel ${item.channelId}: ${e.message}`);
             }
         }
-        
+
         // PHASE 5: Sweep for additional malicious channels created by attacker
         this.bot.logger.info(`[AntiNuke] Phase 5: Sweeping for additional malicious channels...`);
         await this.sweepMaliciousChannels(guild, attackerId, violation.attackStartedAt || (violation.detectedAt - 60000), incident, results);
@@ -1561,13 +1687,13 @@ class AntiNuke {
         // PHASE 6: Reorder all channels to match original positions
         this.bot.logger.info(`[AntiNuke] Phase 6: Reordering channels to original positions...`);
         await this.reorderChannelsToSnapshots(guild, incident, results);
-        
+
         // Update incident restore source
         incident.restoreSource = results.source;
-        
+
         // Also do a sweep for any other damage by this attacker (roles, bans, etc.)
         await this.sweepAttackerDamageWithValidation(guild, attackerId, violation.detectedAt, incident);
-        
+
         return results;
     }
 
@@ -1576,14 +1702,14 @@ class AntiNuke {
      */
     async restoreChannelFromSnapshot(guild, snapshot, incident) {
         const guildId = guild.id;
-        
+
         try {
             // Determine parent category
             let parent = null;
             if (snapshot.parentId) {
                 parent = guild.channels.cache.get(snapshot.parentId);
             }
-            
+
             // Build permission overwrites
             const permissionOverwrites = [];
             for (const ow of snapshot.permissionOverwrites || []) {
@@ -1596,7 +1722,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             const options = {
                 name: snapshot.name,
                 type: snapshot.type,
@@ -1608,19 +1734,23 @@ class AntiNuke {
                 permissionOverwrites,
                 reason: `Anti-nuke: Restoring deleted channel [${incident?.id || 'manual'}]`
             };
-            
+
             if (snapshot.type === ChannelType.GuildVoice || snapshot.type === ChannelType.GuildStageVoice) {
                 options.bitrate = snapshot.bitrate;
                 options.userLimit = snapshot.userLimit;
                 options.rtcRegion = snapshot.rtcRegion;
             }
-            
+
             const newChannel = await guild.channels.create(options);
-            
+
+            // Correlation guard: remember channels WE restored so the sweep never
+            // deletes them (prevents the "delete then rebuild the same channel" loop).
+            this.trackRestoredChannel(incident, newChannel.id);
+
             // Update snapshot with new ID
             this.channelSnapshots.get(guildId)?.delete(snapshot.id);
             this.updateChannelSnapshot(newChannel);
-            
+
             this.bot.logger.info(`✅ Channel restored: ${newChannel.name} (${newChannel.id})`);
             return true;
         } catch (e) {
@@ -1634,14 +1764,14 @@ class AntiNuke {
      */
     async restoreChannelFromSnapshotWithId(guild, snapshot, incident) {
         const guildId = guild.id;
-        
+
         try {
             // Determine parent category
             let parent = null;
             if (snapshot.parentId) {
                 parent = guild.channels.cache.get(snapshot.parentId);
             }
-            
+
             // Build permission overwrites
             const permissionOverwrites = [];
             for (const ow of snapshot.permissionOverwrites || []) {
@@ -1654,7 +1784,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             const options = {
                 name: snapshot.name,
                 type: snapshot.type,
@@ -1665,23 +1795,26 @@ class AntiNuke {
                 permissionOverwrites,
                 reason: `Anti-nuke: Restoring deleted channel [${incident?.id || 'manual'}]`
             };
-            
+
             if (snapshot.type === ChannelType.GuildVoice || snapshot.type === ChannelType.GuildStageVoice) {
                 options.bitrate = snapshot.bitrate;
                 options.userLimit = snapshot.userLimit;
                 options.rtcRegion = snapshot.rtcRegion;
             }
-            
+
             const newChannel = await guild.channels.create(options);
-            
+
+            // Correlation guard: remember channels WE restored so the sweep never deletes them.
+            this.trackRestoredChannel(incident, newChannel.id);
+
             // Store mapping for position restoration
             newChannel._originalPosition = snapshot.position;
             newChannel._originalRawPosition = snapshot.rawPosition;
-            
+
             // Update snapshot with new ID
             this.channelSnapshots.get(guildId)?.delete(snapshot.id);
             this.updateChannelSnapshot(newChannel);
-            
+
             this.bot.logger.info(`✅ Channel restored: ${newChannel.name} (${newChannel.id})`);
             return newChannel;
         } catch (e) {
@@ -1706,6 +1839,8 @@ class AntiNuke {
         }
 
         const deleted = new Set();
+        const botId = this.bot.client?.user?.id;
+        const restoredIds = incident?.restoredChannelIds || new Set();
 
         // Strategy 1: Audit log sweep by executor ID (most precise)
         try {
@@ -1717,10 +1852,13 @@ class AntiNuke {
             if (createLogs) {
                 for (const entry of createLogs.entries.values()) {
                     if (attackerId && entry.executor?.id !== attackerId) continue;
+                    // Never delete channels created by the bot itself (our own restores).
+                    if (botId && entry.executor?.id === botId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
 
                     const channelId = entry.target?.id;
                     if (!channelId || deleted.has(channelId)) continue;
+                    if (restoredIds.has(String(channelId))) continue;
                     const channel = guild.channels.cache.get(channelId);
 
                     if (channel) {
@@ -1752,6 +1890,8 @@ class AntiNuke {
         try {
             for (const channel of guild.channels.cache.values()) {
                 if (deleted.has(channel.id)) continue;
+                // Correlation guard: never delete a channel we just restored.
+                if (restoredIds.has(String(channel.id))) continue;
                 // Only channels created after the attack started
                 if (!channel.createdTimestamp || channel.createdTimestamp < cutoff) continue;
                 // Safety guard: skip channels whose name matches a pre-existing channel
@@ -1862,24 +2002,24 @@ class AntiNuke {
     async reorderChannelsToSnapshots(guild, incident, results) {
         const guildId = guild.id;
         const snapshots = this.channelSnapshots.get(guildId);
-        
+
         if (!snapshots || snapshots.size === 0) {
             this.bot.logger.warn('[AntiNuke] No snapshots available for reordering');
             return;
         }
-        
+
         try {
             // Build position map from snapshots: { parentId -> [{ id, position, name }] }
             const positionMap = new Map();
-            
+
             // First, handle categories (they have no parent)
             const categories = [];
             const channelsByParent = new Map();
-            
+
             for (const [channelId, snapshot] of snapshots) {
                 const currentChannel = guild.channels.cache.find(c => c.name === snapshot.name && c.type === snapshot.type);
                 if (!currentChannel) continue;
-                
+
                 if (snapshot.type === ChannelType.GuildCategory) {
                     categories.push({
                         id: currentChannel.id,
@@ -1901,17 +2041,17 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             // Sort categories by position
             categories.sort((a, b) => a.position - b.position);
-            
+
             // Reorder categories first
             if (categories.length > 0) {
                 const categoryPositions = categories.map((cat, index) => ({
                     channel: cat.id,
                     position: index
                 }));
-                
+
                 try {
                     await guild.channels.setPositions(categoryPositions);
                     this.bot.logger.info(`[AntiNuke] Reordered ${categories.length} categories`);
@@ -1920,12 +2060,12 @@ class AntiNuke {
                     this.bot.logger.warn(`[AntiNuke] Failed to reorder categories: ${e.message}`);
                 }
             }
-            
+
             // Now handle channels within each category/root
             for (const [parentKey, channels] of channelsByParent) {
                 // Sort by original position
                 channels.sort((a, b) => a.position - b.position);
-                
+
                 // Find the actual parent channel (if any)
                 let parentChannel = null;
                 if (parentKey !== 'root') {
@@ -1934,24 +2074,24 @@ class AntiNuke {
                         // Try to find by matching name from snapshots
                         const parentSnapshot = snapshots.get(parentKey);
                         if (parentSnapshot) {
-                            parentChannel = guild.channels.cache.find(c => 
+                            parentChannel = guild.channels.cache.find(c =>
                                 c.name === parentSnapshot.name && c.type === ChannelType.GuildCategory
                             );
                         }
                     }
                 }
-                
+
                 // Set parent and position for each channel
                 for (const channelData of channels) {
                     const channel = guild.channels.cache.get(channelData.id);
                     if (!channel) continue;
-                    
+
                     try {
                         // Update parent if needed
                         if (parentChannel && channel.parentId !== parentChannel.id) {
-                            await channel.setParent(parentChannel.id, { 
+                            await channel.setParent(parentChannel.id, {
                                 lockPermissions: false,
-                                reason: 'Anti-nuke: Restoring channel to original category' 
+                                reason: 'Anti-nuke: Restoring channel to original category'
                             });
                             await this.sleep(200);
                         } else if (!parentChannel && parentKey === 'root' && channel.parentId) {
@@ -1966,14 +2106,14 @@ class AntiNuke {
                         this.bot.logger.warn(`[AntiNuke] Failed to set parent for ${channel.name}: ${e.message}`);
                     }
                 }
-                
+
                 // Set positions within the category
                 const positionUpdates = channels.map((ch, index) => ({
                     channel: ch.id,
                     position: index,
                     parent: parentChannel?.id || null
                 }));
-                
+
                 try {
                     if (positionUpdates.length > 0) {
                         await guild.channels.setPositions(positionUpdates);
@@ -1983,9 +2123,9 @@ class AntiNuke {
                     this.bot.logger.warn(`[AntiNuke] Failed to reorder channels in ${parentKey}: ${e.message}`);
                 }
             }
-            
+
             this.bot.logger.info(`[AntiNuke] ✅ Channel reordering complete`);
-            
+
         } catch (e) {
             this.bot.logger.error('[AntiNuke] Channel reordering failed:', e);
             this.addWarning(incident, `Channel reordering failed: ${e.message}`);
@@ -1997,7 +2137,7 @@ class AntiNuke {
      */
     async restoreRoleFromSnapshot(guild, snapshot, incident) {
         const guildId = guild.id;
-        
+
         try {
             const newRole = await guild.roles.create({
                 name: snapshot.name,
@@ -2007,11 +2147,11 @@ class AntiNuke {
                 mentionable: snapshot.mentionable,
                 reason: `Anti-nuke: Restoring deleted role [${incident?.id || 'manual'}]`
             });
-            
+
             // Update snapshot
             this.roleSnapshots.get(guildId)?.delete(snapshot.id);
             this.updateRoleSnapshot(newRole);
-            
+
             this.bot.logger.info(`✅ Role restored: ${newRole.name} (${newRole.id})`);
             return true;
         } catch (e) {
@@ -2028,23 +2168,23 @@ class AntiNuke {
             this.recordRestoration(incident, 'channel', channelId, 'unknown', 'database', false, 'Backup system unavailable');
             return false;
         }
-        
+
         try {
             const backups = await this.bot.serverBackup.listBackups(guild.id);
             if (!backups || backups.length === 0) {
                 this.recordRestoration(incident, 'channel', channelId, 'unknown', 'database', false, 'No backups found');
                 return false;
             }
-            
+
             // Use integrity-verified backup retrieval
-            const backupResult = await this.bot.serverBackup.getBackupDataWithVerification(backups[0].id);
+            const backupResult = await this.bot.serverBackup.getBackupDataWithVerification(backups[0].id, true, guild.id);
             if (!backupResult) {
                 this.recordRestoration(incident, 'channel', channelId, 'unknown', 'database', false, 'Failed to load backup');
                 return false;
             }
-            
+
             const { data: latestBackup, integrity } = backupResult;
-            
+
             // INTEGRITY VALIDATION
             if (!integrity.valid && !integrity.legacy) {
                 this.addWarning(incident, `Backup integrity failed: ${integrity.reason}`);
@@ -2054,60 +2194,60 @@ class AntiNuke {
             if (integrity.legacy) {
                 this.addWarning(incident, 'Using legacy backup without integrity hash');
             }
-            
+
             if (!latestBackup?.data?.channels) {
                 this.recordRestoration(incident, 'channel', channelId, 'unknown', 'database', false, 'Backup has no channel data');
                 return false;
             }
-            
+
             // FRESHNESS VALIDATION
             const freshness = this.validateBackupFreshness(latestBackup, incident.detectedAt);
             incident.backupId = backups[0].id;
             incident.backupAge = freshness.age;
             incident.backupIntegrity = integrity.valid ? 'verified' : (integrity.legacy ? 'legacy' : 'failed');
-            
+
             if (!freshness.valid) {
                 this.addWarning(incident, `Backup too old: ${freshness.reason}`);
                 this.recordRestoration(incident, 'channel', channelId, 'unknown', 'database', false, freshness.reason);
                 return false;
             }
-            
+
             if (freshness.warning) {
                 this.addWarning(incident, `Backup age warning: ${freshness.ageFormatted} old`);
             }
-            
+
             // Find channel in backup
             const allChannels = [
                 ...(latestBackup.data.channels.categories || []),
                 ...(latestBackup.data.channels.channels || [])
             ];
             const channelData = allChannels.find(c => c.id === channelId);
-            
+
             if (!channelData) {
                 this.recordRestoration(incident, 'channel', channelId, 'unknown', 'database', false, 'Channel not in backup');
                 return false;
             }
-            
+
             // INTEGRITY CHECK
             const canRestore = this.canRestoreChannel(guild, channelData);
             if (!canRestore.can) {
                 this.recordRestoration(incident, 'channel', channelId, channelData.name, 'database', false, canRestore.reason);
                 return false;
             }
-            
+
             // Restore the channel
             this.bot.logger.info(`🔧 Restoring channel from DB backup: ${channelData.name}`);
-            
+
             let parent = null;
             if (channelData.parentId) {
                 parent = guild.channels.cache.get(channelData.parentId);
                 if (!parent && channelData.parent) {
-                    parent = guild.channels.cache.find(c => 
+                    parent = guild.channels.cache.find(c =>
                         c.type === ChannelType.GuildCategory && c.name === channelData.parent
                     );
                 }
             }
-            
+
             const permissionOverwrites = [];
             for (const ow of channelData.permissionOverwrites || []) {
                 let targetId = ow.id;
@@ -2124,7 +2264,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             const options = {
                 name: channelData.name,
                 type: channelData.type,
@@ -2135,15 +2275,15 @@ class AntiNuke {
                 permissionOverwrites,
                 reason: `Anti-nuke: Restoring from backup [${incident.id}]`
             };
-            
+
             if (channelData.type === ChannelType.GuildVoice || channelData.type === ChannelType.GuildStageVoice) {
                 options.bitrate = channelData.bitrate;
                 options.userLimit = channelData.userLimit;
             }
-            
+
             const newChannel = await guild.channels.create(options);
             this.updateChannelSnapshot(newChannel);
-            
+
             this.recordRestoration(incident, 'channel', channelId, channelData.name, 'database', true);
             this.bot.logger.info(`✅ Channel restored from backup: ${newChannel.name}`);
             return true;
@@ -2162,35 +2302,35 @@ class AntiNuke {
             this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, 'Backup system unavailable');
             return false;
         }
-        
+
         try {
             const backups = await this.bot.serverBackup.listBackups(guild.id);
             if (!backups || backups.length === 0) {
                 this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, 'No backups found');
                 return false;
             }
-            
+
             // Use integrity-verified backup retrieval
-            const backupResult = await this.bot.serverBackup.getBackupDataWithVerification(backups[0].id);
+            const backupResult = await this.bot.serverBackup.getBackupDataWithVerification(backups[0].id, true, guild.id);
             if (!backupResult) {
                 this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, 'Failed to load backup');
                 return false;
             }
-            
+
             const { data: latestBackup, integrity } = backupResult;
-            
+
             // INTEGRITY VALIDATION
             if (!integrity.valid && !integrity.legacy) {
                 this.addWarning(incident, `Backup integrity failed: ${integrity.reason}`);
                 this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, 'Backup integrity check failed');
                 return false;
             }
-            
+
             if (!latestBackup?.data?.roles) {
                 this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, 'Backup has no role data');
                 return false;
             }
-            
+
             // FRESHNESS VALIDATION
             const freshness = this.validateBackupFreshness(latestBackup, incident.detectedAt);
             if (!incident.backupId) {
@@ -2198,29 +2338,29 @@ class AntiNuke {
                 incident.backupAge = freshness.age;
                 incident.backupIntegrity = integrity.valid ? 'verified' : (integrity.legacy ? 'legacy' : 'failed');
             }
-            
+
             if (!freshness.valid) {
                 this.addWarning(incident, `Backup too old for role restore: ${freshness.reason}`);
                 this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, freshness.reason);
                 return false;
             }
-            
+
             // Find role in backup
             const roleData = latestBackup.data.roles.find(r => r.id === roleId);
             if (!roleData) {
                 this.recordRestoration(incident, 'role', roleId, 'unknown', 'database', false, 'Role not in backup');
                 return false;
             }
-            
+
             // INTEGRITY CHECK
             const canRestore = this.canRestoreRole(guild, roleData);
             if (!canRestore.can) {
                 this.recordRestoration(incident, 'role', roleId, roleData.name, 'database', false, canRestore.reason);
                 return false;
             }
-            
+
             this.bot.logger.info(`🔧 Restoring role from DB backup: ${roleData.name}`);
-            
+
             const newRole = await guild.roles.create({
                 name: roleData.name,
                 color: roleData.color,
@@ -2229,9 +2369,9 @@ class AntiNuke {
                 mentionable: roleData.mentionable,
                 reason: `Anti-nuke: Restoring from backup [${incident.id}]`
             });
-            
+
             this.updateRoleSnapshot(newRole);
-            
+
             this.recordRestoration(incident, 'role', roleId, roleData.name, 'database', true);
             this.bot.logger.info(`✅ Role restored from backup: ${newRole.name}`);
             return true;
@@ -2248,23 +2388,23 @@ class AntiNuke {
     async sweepAttackerDamageWithValidation(guild, attackerId, detectedAt, incident) {
         const windowMs = 5 * 60 * 1000;
         const cutoff = Math.max(0, (detectedAt || Date.now()) - windowMs);
-        
+
         try {
             // Check for deleted channels not already restored
             const channelLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.ChannelDelete,
                 limit: 50
             }).catch(() => null);
-            
+
             if (channelLogs) {
                 for (const entry of channelLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+
                     const channelId = entry.target?.id;
                     // Check if already exists (was restored or never deleted)
                     if (guild.channels.cache.has(channelId)) continue;
-                    
+
                     // Try to restore
                     const snapshot = this.channelSnapshots.get(guild.id)?.get(channelId);
                     if (snapshot) {
@@ -2277,22 +2417,22 @@ class AntiNuke {
                     await this.sleep(300);
                 }
             }
-            
+
             // Check for deleted roles
             const roleLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.RoleDelete,
                 limit: 50
             }).catch(() => null);
-            
+
             if (roleLogs) {
                 for (const entry of roleLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+
                     const roleId = entry.target?.id;
                     // Check if already exists
                     if (guild.roles.cache.has(roleId)) continue;
-                    
+
                     const snapshot = this.roleSnapshots.get(guild.id)?.get(roleId);
                     if (snapshot) {
                         const canRestore = this.canRestoreRole(guild, snapshot);
@@ -2304,18 +2444,23 @@ class AntiNuke {
                     await this.sleep(300);
                 }
             }
-            
+
             // Check for bans (unban victims)
             const banLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.MemberBanAdd,
                 limit: 50
             }).catch(() => null);
-            
+
             if (banLogs) {
                 for (const entry of banLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+                    if (this.isProtectedFromUnban(guild.id, entry.target?.id, incident)) {
+                        this.recordAction(incident, 'skip_unban_protected_attacker', entry.target?.id, true);
+                        this.bot.logger?.warn?.(`Anti-nuke sweep: skipped unban of protected punished attacker ${entry.target?.id}`);
+                        continue;
+                    }
+
                     try {
                         await guild.members.unban(entry.target?.id, `Anti-nuke sweep [${incident.id}]`);
                         this.recordAction(incident, 'unban_sweep', entry.target?.id, true);
@@ -2325,7 +2470,7 @@ class AntiNuke {
                     await this.sleep(300);
                 }
             }
-            
+
         } catch (e) {
             this.bot.logger.error('Anti-nuke sweep failed:', e);
             this.addWarning(incident, `Sweep failed: ${e.message}`);
@@ -2344,9 +2489,9 @@ class AntiNuke {
             webhooksDeleted: 0,
             errors: []
         };
-        
+
         const actions = violation.actions || [];
-        
+
         for (const action of actions) {
             try {
                 switch (action.type) {
@@ -2355,7 +2500,7 @@ class AntiNuke {
                         const restored = await this.restoreChannel(guild, action.details.channelId);
                         if (restored) results.channelsRestored++;
                         break;
-                        
+
                     case 'channelCreate':
                         // Delete malicious channels
                         const channel = guild.channels.cache.get(action.details.channelId);
@@ -2364,13 +2509,13 @@ class AntiNuke {
                             results.channelsRestored++;
                         }
                         break;
-                        
+
                     case 'roleDelete':
                         // Restore role from snapshot
                         const roleRestored = await this.restoreRole(guild, action.details.roleId);
                         if (roleRestored) results.rolesRestored++;
                         break;
-                        
+
                     case 'roleCreate':
                         // Delete malicious roles
                         const role = guild.roles.cache.get(action.details.roleId);
@@ -2379,15 +2524,19 @@ class AntiNuke {
                             results.rolesRestored++;
                         }
                         break;
-                        
+
                     case 'banAdd':
-                        // Unban victims
+                        // Unban victims (but NEVER unban a punished attacker)
                         if (action.details.targetId) {
+                            if (this.isProtectedFromUnban(guild.id, action.details.targetId, { attackerId })) {
+                                this.bot.logger?.warn?.(`Anti-nuke: skipped unban of protected punished attacker ${action.details.targetId}`);
+                                break;
+                            }
                             await guild.members.unban(action.details.targetId, 'Anti-nuke: Reverting mass ban');
                             results.usersUnbanned++;
                         }
                         break;
-                        
+
                     case 'webhookCreate':
                         // Delete malicious webhooks
                         const webhooks = await guild.fetchWebhooks().catch(() => null);
@@ -2400,16 +2549,16 @@ class AntiNuke {
                         }
                         break;
                 }
-                
+
                 await this.sleep(200); // Rate limit protection
             } catch (e) {
                 results.errors.push(`Failed ${action.type}: ${e.message}`);
             }
         }
-        
+
         // Also do a sweep for any other damage by this attacker
         await this.sweepAttackerDamage(guild, attackerId, violation.detectedAt);
-        
+
         return results;
     }
 
@@ -2419,22 +2568,22 @@ class AntiNuke {
     async restoreChannel(guild, channelId) {
         const guildId = guild.id;
         const snapshot = this.channelSnapshots.get(guildId)?.get(channelId);
-        
+
         if (!snapshot) {
             this.bot.logger.warn(`No snapshot found for channel ${channelId}`);
             // Try to restore from server backup system
             return await this.restoreChannelFromBackup(guild, channelId);
         }
-        
+
         this.bot.logger.info(`🔧 Restoring channel: ${snapshot.name} (${channelId})`);
-        
+
         try {
             // Determine parent category
             let parent = null;
             if (snapshot.parentId) {
                 parent = guild.channels.cache.get(snapshot.parentId);
             }
-            
+
             // Build permission overwrites
             const permissionOverwrites = [];
             for (const ow of snapshot.permissionOverwrites || []) {
@@ -2448,7 +2597,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             // Create the channel
             const options = {
                 name: snapshot.name,
@@ -2461,20 +2610,20 @@ class AntiNuke {
                 permissionOverwrites,
                 reason: 'Anti-nuke: Restoring deleted channel'
             };
-            
+
             // Voice channel properties
             if (snapshot.type === ChannelType.GuildVoice || snapshot.type === ChannelType.GuildStageVoice) {
                 options.bitrate = snapshot.bitrate;
                 options.userLimit = snapshot.userLimit;
                 options.rtcRegion = snapshot.rtcRegion;
             }
-            
+
             const newChannel = await guild.channels.create(options);
-            
+
             // Update snapshot with new ID
             this.channelSnapshots.get(guildId).delete(channelId);
             this.updateChannelSnapshot(newChannel);
-            
+
             this.bot.logger.info(`✅ Channel restored: ${newChannel.name} (${newChannel.id})`);
             return true;
         } catch (e) {
@@ -2488,33 +2637,33 @@ class AntiNuke {
      */
     async restoreChannelFromBackup(guild, channelId) {
         if (!this.bot.serverBackup) return false;
-        
+
         try {
             // Get most recent backup
             const backups = await this.bot.serverBackup.listBackups(guild.id);
             if (!backups || backups.length === 0) return false;
-            
-            const latestBackup = await this.bot.serverBackup.getBackupData(backups[0].id);
+
+            const latestBackup = await this.bot.serverBackup.getBackupData(backups[0].id, guild.id);
             if (!latestBackup?.data?.channels) return false;
-            
+
             // Find the channel in backup
             const channelData = latestBackup.data.channels.channels?.find(c => c.id === channelId);
             if (!channelData) return false;
-            
+
             this.bot.logger.info(`🔧 Restoring channel from backup: ${channelData.name}`);
-            
+
             // Find parent category
             let parent = null;
             if (channelData.parentId) {
                 parent = guild.channels.cache.get(channelData.parentId);
                 if (!parent && channelData.parent) {
                     // Try to find by name
-                    parent = guild.channels.cache.find(c => 
+                    parent = guild.channels.cache.find(c =>
                         c.type === ChannelType.GuildCategory && c.name === channelData.parent
                     );
                 }
             }
-            
+
             // Build permission overwrites
             const permissionOverwrites = [];
             for (const ow of channelData.permissionOverwrites || []) {
@@ -2524,7 +2673,7 @@ class AntiNuke {
                     const role = guild.roles.cache.find(r => r.name === ow.roleName);
                     if (role) targetId = role.id;
                 }
-                
+
                 if (guild.roles.cache.has(targetId) || guild.members.cache.has(targetId) || targetId === guild.id) {
                     permissionOverwrites.push({
                         id: targetId,
@@ -2534,7 +2683,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             const options = {
                 name: channelData.name,
                 type: channelData.type,
@@ -2545,15 +2694,15 @@ class AntiNuke {
                 permissionOverwrites,
                 reason: 'Anti-nuke: Restoring from backup'
             };
-            
+
             if (channelData.type === ChannelType.GuildVoice || channelData.type === ChannelType.GuildStageVoice) {
                 options.bitrate = channelData.bitrate;
                 options.userLimit = channelData.userLimit;
             }
-            
+
             const newChannel = await guild.channels.create(options);
             this.updateChannelSnapshot(newChannel);
-            
+
             this.bot.logger.info(`✅ Channel restored from backup: ${newChannel.name}`);
             return true;
         } catch (e) {
@@ -2568,15 +2717,15 @@ class AntiNuke {
     async restoreRole(guild, roleId) {
         const guildId = guild.id;
         const snapshot = this.roleSnapshots.get(guildId)?.get(roleId);
-        
+
         if (!snapshot) {
             this.bot.logger.warn(`No snapshot found for role ${roleId}`);
             // Try to restore from server backup system
             return await this.restoreRoleFromBackup(guild, roleId);
         }
-        
+
         this.bot.logger.info(`🔧 Restoring role: ${snapshot.name}`);
-        
+
         try {
             const newRole = await guild.roles.create({
                 name: snapshot.name,
@@ -2586,11 +2735,11 @@ class AntiNuke {
                 mentionable: snapshot.mentionable,
                 reason: 'Anti-nuke: Restoring deleted role'
             });
-            
+
             // Update snapshot
             this.roleSnapshots.get(guildId).delete(roleId);
             this.updateRoleSnapshot(newRole);
-            
+
             this.bot.logger.info(`✅ Role restored: ${newRole.name} (${newRole.id})`);
             return true;
         } catch (e) {
@@ -2604,21 +2753,21 @@ class AntiNuke {
      */
     async restoreRoleFromBackup(guild, roleId) {
         if (!this.bot.serverBackup) return false;
-        
+
         try {
             // Get most recent backup from database
             const backups = await this.bot.serverBackup.listBackups(guild.id);
             if (!backups || backups.length === 0) return false;
-            
-            const latestBackup = await this.bot.serverBackup.getBackupData(backups[0].id);
+
+            const latestBackup = await this.bot.serverBackup.getBackupData(backups[0].id, guild.id);
             if (!latestBackup?.data?.roles) return false;
-            
+
             // Find the role in backup
             const roleData = latestBackup.data.roles.find(r => r.id === roleId);
             if (!roleData) return false;
-            
+
             this.bot.logger.info(`🔧 Restoring role from DB backup: ${roleData.name}`);
-            
+
             const newRole = await guild.roles.create({
                 name: roleData.name,
                 color: roleData.color,
@@ -2627,9 +2776,9 @@ class AntiNuke {
                 mentionable: roleData.mentionable,
                 reason: 'Anti-nuke: Restoring from backup'
             });
-            
+
             this.updateRoleSnapshot(newRole);
-            
+
             this.bot.logger.info(`✅ Role restored from backup: ${newRole.name}`);
             return true;
         } catch (e) {
@@ -2645,57 +2794,57 @@ class AntiNuke {
         const windowMs = 5 * 60 * 1000; // Look back 5 minutes
         const cutoff = Math.max(0, (detectedAt || Date.now()) - windowMs);
         const guildId = guild.id;
-        
+
         // Get list of original channel IDs from snapshots
         const originalChannelIds = new Set(this.channelSnapshots.get(guildId)?.keys() || []);
-        
+
         try {
             // Check for deleted channels (restore them)
             const channelLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.ChannelDelete,
                 limit: 50
             }).catch(() => null);
-            
+
             if (channelLogs) {
                 for (const entry of channelLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+
                     await this.restoreChannel(guild, entry.target?.id);
                     await this.sleep(300);
                 }
             }
-            
+
             // Check for deleted roles (restore them)
             const roleLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.RoleDelete,
                 limit: 50
             }).catch(() => null);
-            
+
             if (roleLogs) {
                 for (const entry of roleLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+
                     await this.restoreRole(guild, entry.target?.id);
                     await this.sleep(300);
                 }
             }
-            
+
             // Check for created channels (delete them if not in original snapshot)
             const createChannelLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.ChannelCreate,
                 limit: 100
             }).catch(() => null);
-            
+
             if (createChannelLogs) {
                 for (const entry of createChannelLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+
                     const channelId = entry.target?.id;
                     const channel = guild.channels.cache.get(channelId);
-                    
+
                     // Only delete if it wasn't in our original snapshot
                     if (channel && !originalChannelIds.has(channelId)) {
                         try {
@@ -2708,49 +2857,53 @@ class AntiNuke {
                     }
                 }
             }
-            
+
             // Check for bans (unban victims)
             const banLogs = await guild.fetchAuditLogs({
                 type: AuditLogEvent.MemberBanAdd,
                 limit: 50
             }).catch(() => null);
-            
+
             if (banLogs) {
                 for (const entry of banLogs.entries.values()) {
                     if (entry.executor?.id !== attackerId) continue;
                     if (entry.createdTimestamp < cutoff) continue;
-                    
+                    if (this.isProtectedFromUnban(guild.id, entry.target?.id)) {
+                        this.bot.logger?.warn?.(`Anti-nuke sweep: skipped unban of protected punished attacker ${entry.target?.id}`);
+                        continue;
+                    }
+
                     await guild.members.unban(entry.target?.id, 'Anti-nuke sweep').catch(() => {});
                     await this.sleep(300);
                 }
             }
-            
+
             // Final step: Reorder channels to match original positions
             await this.reorderChannelsAfterSweep(guild);
-            
+
         } catch (e) {
             this.bot.logger.error('Anti-nuke sweep failed:', e);
         }
     }
-    
+
     /**
      * Reorder channels after sweep to match original snapshot positions
      */
     async reorderChannelsAfterSweep(guild) {
         const guildId = guild.id;
         const snapshots = this.channelSnapshots.get(guildId);
-        
+
         if (!snapshots || snapshots.size === 0) return;
-        
+
         try {
             // Build category ordering
             const categories = [];
             const channelsByParent = new Map();
-            
+
             for (const [channelId, snapshot] of snapshots) {
                 const currentChannel = guild.channels.cache.find(c => c.name === snapshot.name && c.type === snapshot.type);
                 if (!currentChannel) continue;
-                
+
                 if (snapshot.type === ChannelType.GuildCategory) {
                     categories.push({
                         id: currentChannel.id,
@@ -2762,13 +2915,13 @@ class AntiNuke {
                     if (!channelsByParent.has(parentKey)) {
                         channelsByParent.set(parentKey, []);
                     }
-                    
+
                     // Find the actual parent in the current guild
                     let actualParentId = null;
                     if (snapshot.parentId) {
                         const parentSnapshot = snapshots.get(snapshot.parentId);
                         if (parentSnapshot) {
-                            const parentChannel = guild.channels.cache.find(c => 
+                            const parentChannel = guild.channels.cache.find(c =>
                                 c.name === parentSnapshot.name && c.type === ChannelType.GuildCategory
                             );
                             if (parentChannel) {
@@ -2776,7 +2929,7 @@ class AntiNuke {
                             }
                         }
                     }
-                    
+
                     channelsByParent.get(parentKey).push({
                         id: currentChannel.id,
                         position: snapshot.position,
@@ -2785,7 +2938,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             // Sort and set category positions
             categories.sort((a, b) => a.position - b.position);
             if (categories.length > 0) {
@@ -2793,21 +2946,21 @@ class AntiNuke {
                     channel: cat.id,
                     position: index
                 }));
-                await guild.channels.setPositions(categoryPositions).catch(e => 
+                await guild.channels.setPositions(categoryPositions).catch(e =>
                     this.bot.logger.warn(`Failed to reorder categories: ${e.message}`)
                 );
                 await this.sleep(500);
             }
-            
+
             // Sort and set channel positions within categories
             for (const [parentKey, channels] of channelsByParent) {
                 channels.sort((a, b) => a.position - b.position);
-                
+
                 // Set parent for each channel if needed
                 for (const ch of channels) {
                     const channel = guild.channels.cache.get(ch.id);
                     if (!channel) continue;
-                    
+
                     if (ch.actualParentId && channel.parentId !== ch.actualParentId) {
                         try {
                             await channel.setParent(ch.actualParentId, { lockPermissions: false });
@@ -2817,24 +2970,24 @@ class AntiNuke {
                         }
                     }
                 }
-                
+
                 // Set positions
                 const positionUpdates = channels.map((ch, index) => ({
                     channel: ch.id,
                     position: index,
                     parent: ch.actualParentId || null
                 }));
-                
+
                 if (positionUpdates.length > 0) {
-                    await guild.channels.setPositions(positionUpdates).catch(e => 
+                    await guild.channels.setPositions(positionUpdates).catch(e =>
                         this.bot.logger.warn(`Failed to reorder channels: ${e.message}`)
                     );
                     await this.sleep(300);
                 }
             }
-            
+
             this.bot.logger.info(`[AntiNuke] Channel reordering after sweep complete`);
-            
+
         } catch (e) {
             this.bot.logger.error('[AntiNuke] Channel reordering after sweep failed:', e);
         }
@@ -2848,24 +3001,17 @@ class AntiNuke {
         try {
             this.bot.logger.info(`[AntiNuke] Logging incident to security_incidents table...`);
             const user = await this.bot.client.users.fetch(userId).catch(() => ({ tag: userId, id: userId }));
-            
-            await this.bot.database.run(`
-                INSERT INTO security_incidents 
-                (guild_id, incident_type, severity, user_id, description, data)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `, [
-                guild.id,
-                'ANTI_NUKE_VIOLATION',
-                'CRITICAL',
+
+            await this.bot.database.logSecurityIncident(guild.id, 'ANTI_NUKE_VIOLATION', 'CRITICAL', {
                 userId,
-                `User ${user.username} performed ${violation.count} ${violation.actionType} actions in ${violation.window/1000}s`,
-                JSON.stringify({
-                    violation,
-                    results,
-                    timestamp: new Date().toISOString()
-                })
-            ]);
-            
+                description: `User ${user.username || userId} performed ${violation.count} ${violation.actionType} actions in ${violation.window / 1000}s`,
+                action: results?.neutralize?.actions?.join(', ') || 'Attacker neutralized',
+                affected: violation.actionType,
+                module: 'Anti-Nuke',
+                violation,
+                results
+            });
+
             this.bot.logger.info(`[AntiNuke] ✅ Incident logged to security_incidents successfully`);
         } catch (e) {
             this.bot.logger.error('[AntiNuke] ❌ Failed to log incident to security_incidents:', e);
@@ -2874,21 +3020,16 @@ class AntiNuke {
 
     async notifyModerators(guild, userId, violation, results) {
         try {
-            const config = await this.bot.database.getGuildConfig(guild.id);
-            const logChannelId = config?.log_channel_id || config?.alert_channel;
-            
-            let logChannel = logChannelId ? guild.channels.cache.get(logChannelId) : null;
-            if (!logChannel) {
-                logChannel = guild.channels.cache.find(c => 
-                    c.name.toLowerCase().includes('log') && c.isTextBased()
-                );
-            }
-            
+            if (this.bot.discordLogger) return;
+            const config = await getRuntimeGuildConfig(this.bot, guild.id);
+            const { resolveSecurityLogChannel } = require('../utils/logChannel');
+            const logChannel = resolveSecurityLogChannel(guild, config, ['mod_log_channel', 'alert_channel']);
+
             if (!logChannel) return;
-            
+
             const user = await this.bot.client.users.fetch(userId).catch(() => ({ tag: userId, id: userId }));
             const incident = results.incident;
-            
+
             const embed = {
                 title: '🚨 ANTI-NUKE ALERT - SERVER PROTECTED',
                 description: `**Attack detected and neutralized!**\n\n` +
@@ -2932,9 +3073,9 @@ class AntiNuke {
                     },
                     {
                         name: '📊 Restore Source',
-                        value: results.restore?.source ? 
-                            (results.restore.source === 'memory' ? '💾 Live Snapshots' : 
-                             results.restore.source === 'database' ? '🗄️ Database Backup' : 
+                        value: results.restore?.source ?
+                            (results.restore.source === 'memory' ? '💾 Live Snapshots' :
+                             results.restore.source === 'database' ? '🗄️ Database Backup' :
                              '🔀 Mixed Sources') : 'N/A',
                         inline: true
                     }
@@ -2942,7 +3083,7 @@ class AntiNuke {
                 timestamp: new Date().toISOString(),
                 footer: { text: 'Anti-Nuke Protection System v2.1' }
             };
-            
+
             // Add incident details if available
             if (incident) {
                 const warningCount = incident.warnings?.length || 0;
@@ -2954,7 +3095,7 @@ class AntiNuke {
                         inline: false
                     });
                 }
-                
+
                 if (incident.backupAge) {
                     embed.fields.push({
                         name: '📦 Backup Info',
@@ -2963,7 +3104,7 @@ class AntiNuke {
                     });
                 }
             }
-            
+
             // Add quarantine notice if active
             if (this.quarantineMode.get(guild.id)?.active) {
                 embed.fields.push({
@@ -2973,12 +3114,12 @@ class AntiNuke {
                     inline: false
                 });
             }
-            
+
             await logChannel.send({
                 content: config?.mod_role_id ? `<@&${config.mod_role_id}>` : '@here',
                 embeds: [embed]
             });
-            
+
         } catch (e) {
             this.bot.logger.error('Failed to notify moderators:', e);
         }
@@ -2991,7 +3132,7 @@ class AntiNuke {
     cleanupOldEntries() {
         const now = Date.now();
         const maxWindow = Math.max(...Object.values(this.thresholds).map(t => t.window));
-        
+
         for (const [, guildTracking] of this.actionTracking) {
             for (const [userId, actions] of guildTracking) {
                 const recent = actions.filter(a => now - a.timestamp <= maxWindow);
@@ -3002,7 +3143,7 @@ class AntiNuke {
                 }
             }
         }
-        
+
         // Cleanup punishment cooldowns
         for (const [, punishedMap] of this.punishedUsers) {
             for (const [userId, timestamp] of punishedMap) {
@@ -3011,7 +3152,7 @@ class AntiNuke {
                 }
             }
         }
-        
+
         // Cleanup blocked users after 30 minutes
         for (const [guildId, blockedSet] of this.blockedUsers) {
             if (!this.quarantineMode.get(guildId)?.active) {

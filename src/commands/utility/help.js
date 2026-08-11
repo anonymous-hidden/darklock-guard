@@ -19,7 +19,9 @@ const {
     ButtonStyle,
     ModalBuilder,
     TextInputBuilder,
-    TextInputStyle
+    TextInputStyle,
+    ApplicationCommandOptionType,
+    ApplicationCommandType
 } = require('discord.js');
 
 const PREFIX    = 'dl_help';
@@ -69,14 +71,19 @@ const CATEGORIES = {
         description: 'Server configuration and bot setup',
         commands: [
             { name: '/setup start',     desc: 'Interactive setup guide' },
-            { name: '/setup verification', desc: 'Verification settings' },
+            { name: '/verification configure', desc: 'Set the verification method and deploy its panel' },
+            { name: '/verification panel', desc: 'Refresh the current verification panel' },
             { name: '/setup welcome',   desc: 'Configure welcome messages' },
             { name: '/setup goodbye',   desc: 'Configure goodbye messages' },
             { name: '/setup roles',     desc: 'Configure auto-role assignment' },
+            { name: '/autorole add',    desc: 'Add a join auto-role' },
+            { name: '/reactionroles setup', desc: 'Create a reaction role panel' },
+            { name: '/selfrole panel',  desc: 'Create a self-assignable role panel' },
             { name: '/setup logging',   desc: 'Pick the log channel' },
             { name: '/setup language',  desc: 'Set the server language' },
             { name: '/setup tickets',   desc: 'Configure ticket defaults' },
             { name: '/setup view',      desc: 'View current server setup' },
+            { name: '/setup template apply', desc: 'Apply a server template (roles, channels, categories)' },
             { name: '/admin',           desc: 'Destructive admin actions' }
         ]
     },
@@ -91,7 +98,12 @@ const CATEGORIES = {
             { name: '/userinfo',    desc: 'View user information' },
             { name: '/poll',        desc: 'Create a poll' },
             { name: '/announce',    desc: 'Send an announcement embed' },
-            { name: '/invites',     desc: 'Invite analytics and leaderboard' },
+            { name: '/invite bot',  desc: 'Get the bot invite link' },
+            { name: '/invite support', desc: 'Get the support server link' },
+            { name: '/invite dashboard', desc: 'Get dashboard and status links' },
+            { name: '/invite tracking', desc: 'Show invite tracking status' },
+            { name: '/invite leaderboard', desc: 'Show invite leaderboard' },
+            { name: '/invite user', desc: 'Show invite stats for a user' },
             { name: '/schedule',    desc: 'Schedule events and reminders' },
             { name: '/analytics',   desc: 'View server analytics' },
             { name: '/status',      desc: 'Bot uptime and status' }
@@ -118,14 +130,251 @@ const CATEGORIES = {
         commands: [
             { name: '/ticket create', desc: 'Create a support ticket' },
             { name: '/ticket close',  desc: 'Close a ticket' },
+            { name: '/ticket claim',  desc: 'Claim a ticket as staff' },
             { name: '/ticket add',    desc: 'Add a user to a ticket' },
             { name: '/ticket remove', desc: 'Remove a user from a ticket' },
-            { name: '/ticket claim',  desc: 'Claim a ticket as staff' },
+            { name: '/ticket transfer', desc: 'Transfer a ticket to another staff member' },
+            { name: '/ticket priority', desc: 'Set ticket priority' },
+            { name: '/ticket tag', desc: 'Apply a ticket tag' },
+            { name: '/ticket transcript', desc: 'Generate a ticket transcript' },
+            { name: '/ticket reopen', desc: 'Reopen a closed ticket' },
+            { name: '/ticket note', desc: 'Add a private staff note' },
+            { name: '/ticket lock', desc: 'Lock a ticket channel' },
+            { name: '/ticket unlock', desc: 'Unlock a ticket channel' },
+            { name: '/ticket rename', desc: 'Rename a ticket channel' },
+            { name: '/ticket flag', desc: 'Flag or escalate a ticket' },
+            { name: '/ticket blacklist', desc: 'Manage ticket blacklist (admin)' },
             { name: '/ticket setup',  desc: 'Configure ticket channels/roles' },
             { name: '/ticket stats',  desc: 'View ticket metrics' }
         ]
     }
 };
+
+const COMMAND_CATEGORY_OVERRIDES = Object.freeze({
+    admin: 'setup',
+    autorole: 'setup',
+    channelaccess: 'setup',
+    language: 'setup',
+    reactionroles: 'setup',
+    selfrole: 'setup',
+    server: 'setup',
+    serverbackup: 'setup',
+    settings: 'setup',
+    setup: 'setup',
+    xp: 'leveling',
+    rank: 'leveling',
+    leaderboard: 'leveling',
+    ticket: 'tickets',
+    modmail: 'tickets',
+    mod: 'moderation',
+    security: 'security'
+});
+
+function resolveCommandCategory(commandName, command) {
+    const normalizedName = String(commandName || '').toLowerCase();
+    if (COMMAND_CATEGORY_OVERRIDES[normalizedName]) {
+        return COMMAND_CATEGORY_OVERRIDES[normalizedName];
+    }
+
+    const source = command?._darklockSourceCategory;
+    if (source === 'moderation' || source === 'security') return source;
+    if (source === 'admin') return 'setup';
+    return 'utility';
+}
+
+function flattenCommandPaths(command) {
+    if (!command?.data || typeof command.data.toJSON !== 'function') return [];
+
+    const json = command.data.toJSON();
+    if (Number(json.type || ApplicationCommandType.ChatInput) !== ApplicationCommandType.ChatInput) {
+        return [];
+    }
+
+    const root = String(json.name || '').trim();
+    if (!root) return [];
+
+    const entries = [];
+    let hasCommandContainers = false;
+    for (const option of (json.options || [])) {
+        if (option.type === ApplicationCommandOptionType.Subcommand) {
+            hasCommandContainers = true;
+            entries.push({
+                commandName: root,
+                group: null,
+                subcommand: option.name,
+                name: `/${root} ${option.name}`,
+                description: option.description || json.description
+            });
+        } else if (option.type === ApplicationCommandOptionType.SubcommandGroup) {
+            hasCommandContainers = true;
+            for (const subcommand of (option.options || [])) {
+                if (subcommand.type !== ApplicationCommandOptionType.Subcommand) continue;
+                entries.push({
+                    commandName: root,
+                    group: option.name,
+                    subcommand: subcommand.name,
+                    name: `/${root} ${option.name} ${subcommand.name}`,
+                    description: subcommand.description || option.description || json.description
+                });
+            }
+        }
+    }
+
+    if (!hasCommandContainers) {
+        entries.push({
+            commandName: root,
+            group: null,
+            subcommand: null,
+            name: `/${root}`,
+            description: json.description
+        });
+    }
+
+    return entries;
+}
+
+function hasDefaultCommandPermission(command, interaction) {
+    const json = command?.data?.toJSON?.();
+    const required = json?.default_member_permissions;
+    if (required === null || required === undefined || required === '0') return true;
+    if (!interaction?.guild) return false;
+
+    const memberPermissions = interaction.memberPermissions || interaction.member?.permissions;
+    if (!memberPermissions?.has) return false;
+
+    try {
+        return memberPermissions.has(BigInt(required));
+    } catch (_) {
+        return false;
+    }
+}
+
+function createPathInteraction(interaction, entry) {
+    return {
+        commandName: entry.commandName,
+        guild: interaction.guild,
+        guildId: interaction.guildId,
+        member: interaction.member,
+        memberPermissions: interaction.memberPermissions,
+        user: interaction.user,
+        options: {
+            getSubcommandGroup: () => entry.group,
+            getSubcommand: () => entry.subcommand
+        }
+    };
+}
+
+async function resolveAvailableCommands(categoryKey, interaction, bot) {
+    if (!CATEGORIES[categoryKey]) return [];
+
+    const registry = bot?.commands || interaction?.client?.commands;
+    if (!(registry instanceof Map)) return [];
+
+    const permissionCache = new Map();
+    const featureCache = new Map();
+    const planCache = new Map();
+    const available = [];
+
+    for (const [commandName, command] of registry) {
+        if (command?.isLegacyStandalone) continue;
+        if (resolveCommandCategory(commandName, command) !== categoryKey) continue;
+        if (!hasDefaultCommandPermission(command, interaction)) continue;
+
+        if (interaction?.guild && bot?.permissionManager?.isAllowed) {
+            if (!permissionCache.has(commandName)) {
+                const commandInteraction = createPathInteraction(interaction, {
+                    commandName,
+                    group: null,
+                    subcommand: null
+                });
+                try {
+                    permissionCache.set(
+                        commandName,
+                        Boolean(await bot.permissionManager.isAllowed(commandInteraction))
+                    );
+                } catch (error) {
+                    bot.logger?.warn?.(`[Help] Permission lookup failed for /${commandName}: ${error.message}`);
+                    permissionCache.set(commandName, false);
+                }
+            }
+            if (!permissionCache.get(commandName)) continue;
+        }
+
+        if (interaction?.guild && command?.feature && bot?.isFeatureEnabledForGuild) {
+            if (!featureCache.has(command.feature)) {
+                try {
+                    featureCache.set(
+                        command.feature,
+                        Boolean(await bot.isFeatureEnabledForGuild(interaction.guild.id, command.feature))
+                    );
+                } catch (error) {
+                    bot.logger?.warn?.(`[Help] Feature lookup failed for ${command.feature}: ${error.message}`);
+                    featureCache.set(command.feature, false);
+                }
+            }
+            if (!featureCache.get(command.feature)) continue;
+        }
+
+        for (const entry of flattenCommandPaths(command)) {
+            if (interaction?.guild && bot?.getRequiredPlanForCommand) {
+                const pathInteraction = createPathInteraction(interaction, entry);
+                const required = bot.getRequiredPlanForCommand(pathInteraction, command);
+                const planKey = `${required || 'free'}:${command.rolloutKey || ''}`;
+
+                if ((required || command.rolloutKey) && !planCache.has(planKey)) {
+                    if (!bot.checkCommandPlanAccess) {
+                        planCache.set(planKey, false);
+                    } else {
+                        try {
+                            const access = await bot.checkCommandPlanAccess(pathInteraction, command);
+                            planCache.set(planKey, access?.allowed === true);
+                        } catch (error) {
+                            bot.logger?.warn?.(`[Help] Plan lookup failed for ${entry.name}: ${error.message}`);
+                            planCache.set(planKey, false);
+                        }
+                    }
+                }
+
+                if ((required || command.rolloutKey) && !planCache.get(planKey)) continue;
+            }
+
+            available.push(entry);
+        }
+    }
+
+    return available.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function buildCommandFields(commandsList) {
+    if (!commandsList.length) {
+        return [{ name: 'Commands', value: 'No commands are available to you in this category.' }];
+    }
+
+    const fields = [];
+    let current = '';
+    for (const command of commandsList) {
+        const description = String(command.description || 'No description provided.').trim();
+        const line = `**${command.name}** - ${description}`;
+        const candidate = current ? `${current}\n${line}` : line;
+        if (candidate.length > 1024 && current) {
+            fields.push({
+                name: fields.length ? 'Commands continued' : 'Commands',
+                value: current
+            });
+            current = line.slice(0, 1024);
+        } else {
+            current = candidate;
+        }
+    }
+
+    if (current) {
+        fields.push({
+            name: fields.length ? 'Commands continued' : 'Commands',
+            value: current
+        });
+    }
+    return fields.slice(0, 25);
+}
 
 function buildMainEmbed(client) {
     const embed = new EmbedBuilder()
@@ -147,7 +396,7 @@ function buildMainEmbed(client) {
     return embed;
 }
 
-function buildCategoryEmbed(key) {
+function buildCategoryEmbed(key, client, commandsList = []) {
     const cat = CATEGORIES[key];
     if (!cat) return null;
 
@@ -155,10 +404,7 @@ function buildCategoryEmbed(key) {
         .setTitle(`${cat.label} Commands`)
         .setDescription(cat.description)
         .setColor(cat.color)
-        .addFields({
-            name: 'Commands',
-            value: cat.commands.map(c => `**${c.name}** - ${c.desc}`).join('\n') || 'No commands listed.'
-        })
+        .addFields(buildCommandFields(commandsList))
         .setFooter({ text: 'Click Back to return to categories' })
         .setTimestamp();
 }
@@ -180,7 +426,7 @@ function buildMainComponents() {
         new ButtonBuilder()
             .setLabel('Dashboard')
             .setStyle(ButtonStyle.Link)
-            .setURL(process.env.DASHBOARD_URL || 'https://darklock.xyz/dashboard'),
+            .setURL(process.env.DASHBOARD_URL || 'https://admin.darklock.net'),
         new ButtonBuilder()
             .setLabel('Support Server')
             .setStyle(ButtonStyle.Link)
@@ -226,9 +472,10 @@ function buildTicketModal(key) {
         new ActionRowBuilder().addComponents(
             new TextInputBuilder()
                 .setCustomId('category')
-                .setLabel('Category')
+                .setLabel('Topic')
                 .setStyle(TextInputStyle.Short)
                 .setValue(cat.label)
+                .setMaxLength(100)
                 .setRequired(true)
         ),
         new ActionRowBuilder().addComponents(
@@ -263,14 +510,16 @@ module.exports = {
         ),
 
     PREFIX, ID_CAT, ID_BACK, ID_TICKET, ID_MODAL, CATEGORIES,
-    buildMainEmbed, buildCategoryEmbed,
+    buildMainEmbed, buildCategoryEmbed, buildCommandFields,
     buildMainComponents, buildCategoryComponents, buildTicketModal,
+    flattenCommandPaths, resolveAvailableCommands, resolveCommandCategory,
 
-    async execute(interaction) {
+    async execute(interaction, bot) {
         const key = interaction.options.getString('category');
         if (key && CATEGORIES[key]) {
+            const commandsList = await resolveAvailableCommands(key, interaction, bot);
             return interaction.reply({
-                embeds: [buildCategoryEmbed(key)],
+                embeds: [buildCategoryEmbed(key, interaction.client, commandsList)],
                 components: buildCategoryComponents(key),
                 ephemeral: true
             });

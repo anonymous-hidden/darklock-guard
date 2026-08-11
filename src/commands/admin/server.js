@@ -1,132 +1,56 @@
-const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChannelType, PermissionsBitField } = require('discord.js');
-const { getDeprecationNotice } = require('../handlers');
+const { SlashCommandBuilder, PermissionFlagsBits } = require('discord.js');
+const { applySetupTemplate, TEMPLATE_CHOICES, ROLE_MODE_CHOICES } = require('../../utils/setupTemplates');
 
-// DEPRECATED: Use /admin instead
+/**
+ * /server setup — free, all-in-one server setup.
+ *
+ * Builds a ready-to-go server for a chosen community type (gaming, business,
+ * large community, education, creative, development, general). Creates roles
+ * with sensible permissions, categories, text/voice channels, ticket support
+ * channels and logging channels (mod-logs, join-leave-logs, audit-log,
+ * ticket-logs, ticket-transcripts), posts default rules, and wires
+ * verification.
+ *
+ * This command is intentionally FREE: the top-level command name `server` is
+ * not present in bot.js `planRequirements` / `subcommandPlanRequirements`, so
+ * `getRequiredPlanForCommand` resolves it to no required plan. Do NOT add a
+ * `requiredPlan` / `premium` field here, or a `server` entry to those maps, or
+ * it will stop being free.
+ */
 module.exports = {
-    deprecated: true,
-    newCommand: '/admin',
     data: new SlashCommandBuilder()
         .setName('server')
-        .setDescription('⚠️ MOVED → Use /admin instead')
+        .setDescription('🏗️ All-in-one server setup — roles, permissions, channels, tickets & logging')
         .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-        .addSubcommand(sc => sc
-            .setName('lockdown')
-            .setDescription('Lock all text channels for @everyone')
-        )
-        .addSubcommand(sc => sc
-            .setName('unlock')
-            .setDescription('Unlock all text channels for @everyone')
-        )
-        .addSubcommand(sc => sc
-            .setName('slowmode')
-            .setDescription('Set slowmode on channels')
-            .addIntegerOption(o => o.setName('seconds').setDescription('Slowmode delay in seconds (0 to disable)').setRequired(true).setMinValue(0).setMaxValue(21600))
-            .addStringOption(o => o.setName('scope').setDescription('Apply to a scope').setRequired(false)
-                .addChoices({ name: 'here', value: 'here' }, { name: 'all', value: 'all' }))
-        )
-        .addSubcommand(sc => sc
-            .setName('audit-perms')
-            .setDescription('Audit dangerous permissions on roles and channels')
-        ),
+        .addSubcommand(subcommand =>
+            subcommand
+                .setName('setup')
+                .setDescription('Build a ready-to-go server for your community type (free)')
+                .addStringOption(option =>
+                    option.setName('template')
+                        .setDescription('Type of server to build (gaming, business, large community, and more)')
+                        .setRequired(true)
+                        .addChoices(...TEMPLATE_CHOICES))
+                .addStringOption(option =>
+                    option.setName('roles')
+                        .setDescription('How to handle roles (default: create template roles)')
+                        .setRequired(false)
+                        .addChoices(...ROLE_MODE_CHOICES))
+                .addBooleanOption(option =>
+                    option.setName('keep_existing')
+                        .setDescription('Keep existing channels and roles instead of replacing them (default: false)')
+                        .setRequired(false))),
 
     async execute(interaction) {
-        const sub = interaction.options.getSubcommand();
-        switch (sub) {
-            case 'lockdown':
-                return this.lockdown(interaction);
-            case 'unlock':
-                return this.unlock(interaction);
-            case 'slowmode':
-                return this.slowmode(interaction);
-            case 'audit-perms':
-                return this.audit(interaction);
-        }
-    },
+        const subcommand = interaction.options.getSubcommand();
 
-    async lockdown(interaction) {
-        await interaction.deferReply({ ephemeral: true });
-        const everyone = interaction.guild.roles.everyone;
-        let affected = 0;
-        for (const [, channel] of interaction.guild.channels.cache) {
-            if (channel.type !== ChannelType.GuildText) continue;
-            try {
-                await channel.permissionOverwrites.edit(everyone, { SendMessages: false, CreatePublicThreads: false, CreatePrivateThreads: false });
-                affected++;
-            } catch {}
-        }
-        return interaction.editReply({ content: `🔒 Locked down ${affected} text channels for @everyone.` });
-    },
-
-    async unlock(interaction) {
-        await interaction.deferReply({ ephemeral: true });
-        const everyone = interaction.guild.roles.everyone;
-        let affected = 0;
-        for (const [, channel] of interaction.guild.channels.cache) {
-            if (channel.type !== ChannelType.GuildText) continue;
-            try {
-                await channel.permissionOverwrites.edit(everyone, { SendMessages: null, CreatePublicThreads: null, CreatePrivateThreads: null });
-                affected++;
-            } catch {}
-        }
-        return interaction.editReply({ content: `🔓 Unlocked ${affected} text channels for @everyone.` });
-    },
-
-    async slowmode(interaction) {
-        await interaction.deferReply({ ephemeral: true });
-        const seconds = interaction.options.getInteger('seconds');
-        const scope = interaction.options.getString('scope') || 'here';
-        let affected = 0;
-
-        if (scope === 'all') {
-            for (const [, channel] of interaction.guild.channels.cache) {
-                if (channel.type !== ChannelType.GuildText) continue;
-                try { await channel.setRateLimitPerUser(seconds, `Set by ${interaction.user.username}`); affected++; } catch {}
-            }
-        } else {
-            const ch = interaction.channel;
-            if (ch?.type === ChannelType.GuildText) {
-                try { await ch.setRateLimitPerUser(seconds, `Set by ${interaction.user.username}`); affected = 1; } catch {}
-            }
+        if (subcommand === 'setup') {
+            // applySetupTemplate reads the `template`, `roles` and `keep_existing`
+            // options directly from the interaction and handles its own deferral,
+            // permission checks, progress embed and error reporting.
+            return applySetupTemplate(interaction);
         }
 
-        return interaction.editReply({ content: `🐢 Slowmode ${seconds}s applied to ${affected} channel(s).` });
-    },
-
-    async audit(interaction) {
-        await interaction.deferReply({ ephemeral: true });
-        const guild = interaction.guild;
-        const dangerousPerms = [
-            PermissionsBitField.Flags.Administrator,
-            PermissionsBitField.Flags.ManageGuild,
-            PermissionsBitField.Flags.ManageChannels,
-            PermissionsBitField.Flags.ManageRoles,
-            PermissionsBitField.Flags.MentionEveryone
-        ];
-
-        const riskyRoles = guild.roles.cache
-            .filter(r => dangerousPerms.some(p => r.permissions.has(p)) && !r.managed)
-            .sort((a,b) => b.position - a.position)
-            .map(r => `${r} - ${r.permissions.toArray().filter(p => dangerousPerms.includes(PermissionsBitField.Flags[p]) ).length} critical perms`)
-            .slice(0, 20);
-
-        const openChannels = guild.channels.cache
-            .filter(ch => ch.type === ChannelType.GuildText)
-            .filter(ch => {
-                const ow = ch.permissionOverwrites.cache.get(guild.roles.everyone.id);
-                return ow?.allow.has(PermissionsBitField.Flags.SendMessages);
-            })
-            .map(ch => `${ch}`)
-            .slice(0, 20);
-
-        const embed = new EmbedBuilder()
-            .setTitle('🔎 Permissions Audit')
-            .setColor(0xffcc00)
-            .addFields(
-                { name: '⚠️ Roles with dangerous permissions', value: riskyRoles.length ? riskyRoles.join('\n') : 'None', inline: false },
-                { name: '📣 Channels open to @everyone', value: openChannels.length ? openChannels.join('\n') : 'None', inline: false }
-            )
-            .setTimestamp();
-
-        return interaction.editReply({ embeds: [embed] });
+        return interaction.reply({ content: '❌ Unknown subcommand.', ephemeral: true });
     }
 };

@@ -14,6 +14,8 @@ function buildBotInvite(interaction) {
 }
 
 module.exports = {
+    deprecated: true,
+    newCommand: '/invite',
     data: new SlashCommandBuilder()
         .setName('invites')
         .setDescription('Invite tracking commands')
@@ -124,7 +126,7 @@ module.exports = {
     async checkInvites(interaction, tracker) {
         const user = interaction.options.getUser('user') || interaction.user;
         const stats = await tracker.getInviterStats(interaction.guild.id, user.id);
-        
+
         const effective = stats.regular_invites + stats.bonus_invites - stats.fake_invites - stats.left_invites;
 
         const embed = new EmbedBuilder()
@@ -298,7 +300,7 @@ module.exports = {
 
         await tracker.setLogChannel(interaction.guild.id, channel.id);
         await tracker.setEnabled(interaction.guild.id, true);
-        
+
         // Cache invites for this guild
         await tracker.cacheGuildInvites(interaction.guild);
 

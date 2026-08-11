@@ -1,7 +1,7 @@
 /**
  * /ticket - Unified Ticket System Command
  * All ticket operations in one command
- * 
+ *
  * Structure:
  * /ticket create [reason] - Create a new ticket (anyone)
  * /ticket close [reason] - Close current ticket (staff/creator)
@@ -27,7 +27,7 @@ module.exports = {
     data: new SlashCommandBuilder()
         .setName('ticket')
         .setDescription('🎫 Support ticket system')
-        
+
         // CREATE - Anyone can use
         .addSubcommand(sub => sub
             .setName('create')
@@ -36,7 +36,7 @@ module.exports = {
                 .setName('reason')
                 .setDescription('Brief reason for the ticket')
                 .setRequired(false)))
-        
+
         // CLOSE - Staff/creator
         .addSubcommand(sub => sub
             .setName('close')
@@ -45,7 +45,7 @@ module.exports = {
                 .setName('reason')
                 .setDescription('Reason for closing')
                 .setRequired(false)))
-        
+
         // ADD USER - Staff only
         .addSubcommand(sub => sub
             .setName('add')
@@ -54,7 +54,7 @@ module.exports = {
                 .setName('user')
                 .setDescription('User to add')
                 .setRequired(true)))
-        
+
         // REMOVE USER - Staff only
         .addSubcommand(sub => sub
             .setName('remove')
@@ -63,12 +63,12 @@ module.exports = {
                 .setName('user')
                 .setDescription('User to remove')
                 .setRequired(true)))
-        
+
         // CLAIM - Staff only
         .addSubcommand(sub => sub
             .setName('claim')
             .setDescription('Claim this ticket as yours'))
-        
+
         // TRANSFER - Staff only
         .addSubcommand(sub => sub
             .setName('transfer')
@@ -77,7 +77,7 @@ module.exports = {
                 .setName('staff')
                 .setDescription('Staff member to transfer to')
                 .setRequired(true)))
-        
+
         // PRIORITY - Staff only
         .addSubcommand(sub => sub
             .setName('priority')
@@ -92,7 +92,7 @@ module.exports = {
                     { name: '🟡 Normal', value: 'normal' },
                     { name: '🟢 Low', value: 'low' }
                 )))
-        
+
         // TAG - Staff only
         .addSubcommand(sub => sub
             .setName('tag')
@@ -108,17 +108,17 @@ module.exports = {
                     { name: '⚠️ Report', value: 'report' },
                     { name: '💡 Suggestion', value: 'suggestion' }
                 )))
-        
+
         // TRANSCRIPT - Staff only
         .addSubcommand(sub => sub
             .setName('transcript')
             .setDescription('Generate a transcript of this ticket'))
-        
+
         // STATS - Staff only
         .addSubcommand(sub => sub
             .setName('stats')
             .setDescription('View ticket statistics'))
-        
+
         // SETUP - Admin only
         .addSubcommand(sub => sub
             .setName('setup')
@@ -234,13 +234,42 @@ module.exports = {
         // Use TicketSystem.getConfig() which queries guild_configs (where handleSetup saves)
         const ticketConfig = await bot.ticketSystem.getConfig(interaction.guild.id).catch(() => null);
 
+        // Support-role list is stored by older setup flows and dashboard settings.
+        // Prefer explicit ticket roles when configured; otherwise fall back to elevated guild perms.
+        let supportRoleIds = [];
+        try {
+            const supportRolesRow = await bot.database.get(
+                'SELECT ticket_support_roles FROM guild_configs WHERE guild_id = ?',
+                [interaction.guild.id]
+            );
+            const rawSupportRoles = supportRolesRow?.ticket_support_roles;
+            if (Array.isArray(rawSupportRoles)) {
+                supportRoleIds = rawSupportRoles.map(id => String(id)).filter(Boolean);
+            } else if (typeof rawSupportRoles === 'string' && rawSupportRoles.trim()) {
+                const parsedSupportRoles = JSON.parse(rawSupportRoles);
+                if (Array.isArray(parsedSupportRoles)) {
+                    supportRoleIds = parsedSupportRoles.map(id => String(id)).filter(Boolean);
+                }
+            }
+        } catch (_) {
+            supportRoleIds = [];
+        }
+
         const isTicketChannel = interaction.channel.name.startsWith('ticket-');
-        const isStaff = ticketConfig && (
-            interaction.member.roles.cache.has(ticketConfig.ticket_staff_role) ||
-            interaction.member.roles.cache.has(ticketConfig.ticket_manage_role) ||
-            interaction.member.permissions.has(PermissionFlagsBits.Administrator)
-        );
-        const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.Administrator);
+        const memberPermissions = interaction.member.permissions;
+        const isAdmin = memberPermissions.has(PermissionFlagsBits.Administrator);
+        const hasFallbackStaffPermissions =
+            memberPermissions.has(PermissionFlagsBits.ManageChannels) ||
+            memberPermissions.has(PermissionFlagsBits.ManageGuild) ||
+            isAdmin;
+        const configuredTicketRoleIds = new Set([
+            ticketConfig?.ticket_staff_role,
+            ticketConfig?.ticket_manage_role,
+            ...supportRoleIds
+        ].filter(Boolean).map(roleId => String(roleId)));
+        const hasConfiguredTicketRoles = configuredTicketRoleIds.size > 0;
+        const hasConfiguredTicketRole = [...configuredTicketRoleIds].some(roleId => interaction.member.roles.cache.has(roleId));
+        const hasTicketStaffAccess = isAdmin || (hasConfiguredTicketRoles ? hasConfiguredTicketRole : hasFallbackStaffPermissions);
 
         // ============ CREATE ============
         if (sub === 'create') {
@@ -273,44 +302,44 @@ module.exports = {
                     });
                 }
             } catch (_) { /* table may not exist yet */ }
-            
+
             // Check rate limit (cooldown)
             const lastCreation = ticketCooldowns.get(cooldownKey);
             const now = Date.now();
             if (lastCreation && (now - lastCreation) < TICKET_COOLDOWN_MS) {
                 const remaining = Math.ceil((TICKET_COOLDOWN_MS - (now - lastCreation)) / 1000);
-                return interaction.reply({ 
-                    content: `⏳ Please wait ${remaining} seconds before creating another ticket.`, 
-                    ephemeral: true 
+                return interaction.reply({
+                    content: `⏳ Please wait ${remaining} seconds before creating another ticket.`,
+                    ephemeral: true
                 });
             }
-            
+
             // Check max open tickets per user
             const openTickets = await bot.database.get(
                 `SELECT COUNT(*) as count FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open'`,
                 [guildId, userId]
             ).catch(() => ({ count: 0 }));
-            
+
             if (openTickets.count >= MAX_OPEN_TICKETS_PER_USER) {
-                return interaction.reply({ 
-                    content: `❌ You already have ${openTickets.count} open ticket(s). Please close an existing ticket before creating a new one.`, 
-                    ephemeral: true 
+                return interaction.reply({
+                    content: `❌ You already have ${openTickets.count} open ticket(s). Please close an existing ticket before creating a new one.`,
+                    ephemeral: true
                 });
             }
-            
+
             // Check guild-wide max from config
             if (ticketConfig?.max_tickets_per_user) {
                 if (openTickets.count >= ticketConfig.max_tickets_per_user) {
-                    return interaction.reply({ 
-                        content: `❌ You have reached the maximum number of open tickets (${ticketConfig.max_tickets_per_user}).`, 
-                        ephemeral: true 
+                    return interaction.reply({
+                        content: `❌ You have reached the maximum number of open tickets (${ticketConfig.max_tickets_per_user}).`,
+                        ephemeral: true
                     });
                 }
             }
-            
+
             // Set cooldown BEFORE creation to prevent race condition
             ticketCooldowns.set(cooldownKey, now);
-            
+
             // Clean up old cooldown entries periodically (every 100 creates)
             if (ticketCooldowns.size > 1000) {
                 const cutoff = now - TICKET_COOLDOWN_MS;
@@ -318,7 +347,7 @@ module.exports = {
                     if (time < cutoff) ticketCooldowns.delete(key);
                 }
             }
-            
+
             const reason = interaction.options.getString('reason') || 'No reason provided';
             return bot.ticketSystem.handleCreate(interaction, reason);
         }
@@ -349,12 +378,12 @@ module.exports = {
                     ephemeral: true
                 });
             }
-            
+
             const channel = interaction.options.getChannel('channel');
             const staffRole = interaction.options.getRole('staff-role');
             const adminRole = interaction.options.getRole('admin-role');
             const category = interaction.options.getChannel('category');
-            
+
             return bot.ticketSystem.handleSetup(interaction, {
                 channel,
                 staffRole,
@@ -365,15 +394,18 @@ module.exports = {
 
         // ============ STAFF-ONLY COMMANDS ============
         const staffCommands = ['add', 'remove', 'claim', 'transfer', 'priority', 'tag', 'transcript', 'stats'];
-        
+
         if (staffCommands.includes(sub)) {
             // Stats can be used outside ticket channel
             if (sub !== 'stats' && !isTicketChannel) {
                 return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             }
-            
-            if (!isStaff && sub !== 'stats') {
-                return interaction.reply({ content: '❌ Only staff members can use this command.', ephemeral: true });
+
+            if (!hasTicketStaffAccess) {
+                const deniedMessage = sub === 'stats'
+                    ? '❌ You do not have permission to view ticket statistics.'
+                    : '❌ Only ticket staff can use this command.';
+                return interaction.reply({ content: deniedMessage, ephemeral: true });
             }
         }
 
@@ -386,7 +418,7 @@ module.exports = {
                     SendMessages: true,
                     ReadMessageHistory: true
                 });
-                
+
                 await interaction.reply({ content: `✅ Added ${user} to this ticket.` });
                 await interaction.channel.send({ content: `👋 ${user} has been added to this ticket.` });
             } catch (error) {
@@ -407,21 +439,7 @@ module.exports = {
 
         // ============ CLAIM ============
         if (sub === 'claim') {
-            try {
-                await bot.database.run(
-                    `UPDATE tickets SET assigned_to = ? WHERE channel_id = ?`,
-                    [interaction.user.id, interaction.channel.id]
-                );
-                
-                const embed = new EmbedBuilder()
-                    .setColor('#00d4ff')
-                    .setDescription(`📌 This ticket has been claimed by ${interaction.user}`)
-                    .setTimestamp();
-                
-                await interaction.reply({ embeds: [embed] });
-            } catch (error) {
-                await interaction.reply({ content: '❌ Failed to claim ticket.', ephemeral: true });
-            }
+            return bot.ticketSystem.handleClaim(interaction);
         }
 
         // ============ TRANSFER ============
@@ -432,13 +450,13 @@ module.exports = {
                     `UPDATE tickets SET assigned_to = ? WHERE channel_id = ?`,
                     [staff.id, interaction.channel.id]
                 );
-                
+
                 await interaction.channel.permissionOverwrites.edit(staff, {
                     ViewChannel: true,
                     SendMessages: true,
                     ReadMessageHistory: true
                 });
-                
+
                 await interaction.reply({ content: `✅ Ticket transferred to ${staff}` });
                 await interaction.channel.send({ content: `📌 ${staff}, this ticket has been transferred to you!` });
             } catch (error) {
@@ -450,13 +468,13 @@ module.exports = {
         if (sub === 'priority') {
             const priority = interaction.options.getString('level');
             const emoji = { urgent: '🔴', high: '🟠', normal: '🟡', low: '🟢' }[priority];
-            
+
             try {
                 await bot.database.run(
                     `UPDATE tickets SET priority = ? WHERE channel_id = ?`,
                     [priority, interaction.channel.id]
                 );
-                
+
                 await interaction.channel.setTopic(`${emoji} Priority: ${priority.toUpperCase()}`);
                 await interaction.reply({ content: `${emoji} Ticket priority set to **${priority.toUpperCase()}**` });
             } catch (error) {
@@ -468,13 +486,13 @@ module.exports = {
         if (sub === 'tag') {
             const tag = interaction.options.getString('type');
             const emoji = { technical: '🛠️', billing: '💰', support: '🤝', report: '⚠️', suggestion: '💡' }[tag];
-            
+
             try {
                 await bot.database.run(
                     `UPDATE tickets SET tag = ? WHERE channel_id = ?`,
                     [tag, interaction.channel.id]
                 );
-                
+
                 await interaction.reply({ content: `${emoji} Ticket tagged as **${tag.toUpperCase()}**` });
             } catch (error) {
                 await interaction.reply({ content: '❌ Failed to add tag.', ephemeral: true });
@@ -484,16 +502,16 @@ module.exports = {
         // ============ TRANSCRIPT ============
         if (sub === 'transcript') {
             await interaction.deferReply({ ephemeral: true });
-            
+
             try {
                 const messages = await interaction.channel.messages.fetch({ limit: 100 });
                 const sortedMessages = [...messages.values()].reverse();
-                
+
                 let transcript = `TICKET TRANSCRIPT - ${interaction.channel.name}\n`;
                 transcript += `Generated: ${new Date().toLocaleString()}\n`;
                 transcript += `Generated by: ${interaction.user.username}\n`;
                 transcript += `${'='.repeat(60)}\n\n`;
-                
+
                 for (const msg of sortedMessages) {
                     const time = msg.createdAt.toLocaleString();
                     transcript += `[${time}] ${msg.author.username}: ${msg.content || '[No text content]'}\n`;
@@ -505,15 +523,15 @@ module.exports = {
                     }
                     transcript += '\n';
                 }
-                
+
                 // Save to database
                 await bot.database.run(`
                     INSERT INTO ticket_transcripts (ticket_id, channel_id, content, created_by, created_at)
                     VALUES ((SELECT id FROM tickets WHERE channel_id = ?), ?, ?, ?, datetime('now'))
                 `, [interaction.channel.id, interaction.channel.id, transcript, interaction.user.id]);
-                
+
                 const buffer = Buffer.from(transcript, 'utf-8');
-                
+
                 await interaction.editReply({
                     content: '✅ Transcript generated',
                     files: [{ name: `transcript-${interaction.channel.name}.txt`, attachment: buffer }]
@@ -528,23 +546,23 @@ module.exports = {
         if (sub === 'stats') {
             try {
                 const stats = await bot.database.get(`
-                    SELECT 
+                    SELECT
                         COUNT(*) as total,
                         SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) as open,
                         SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as closed,
-                        AVG(CASE WHEN closed_at IS NOT NULL 
-                            THEN (julianday(closed_at) - julianday(created_at)) * 24 
+                        AVG(CASE WHEN closed_at IS NOT NULL
+                            THEN (julianday(closed_at) - julianday(created_at)) * 24
                             ELSE NULL END) as avg_hours
                     FROM tickets WHERE guild_id = ?
                 `, [interaction.guild.id]);
-                
+
                 // Get today's tickets
                 const todayStats = await bot.database.get(`
                     SELECT COUNT(*) as today
-                    FROM tickets 
+                    FROM tickets
                     WHERE guild_id = ? AND date(created_at) = date('now')
                 `, [interaction.guild.id]);
-                
+
                 const embed = new EmbedBuilder()
                     .setTitle('🎫 Ticket Statistics')
                     .setColor('#5865F2')
@@ -558,7 +576,7 @@ module.exports = {
                     )
                     .setTimestamp()
                     .setFooter({ text: `Requested by ${interaction.user.username}` });
-                
+
                 await interaction.reply({ embeds: [embed], ephemeral: true });
             } catch (error) {
                 await interaction.reply({ content: '❌ Failed to load statistics.', ephemeral: true });
@@ -567,7 +585,7 @@ module.exports = {
 
         // ============ REOPEN ============
         if (sub === 'reopen') {
-            if (!isStaff) return interaction.reply({ content: '❌ Only staff can reopen tickets.', ephemeral: true });
+            if (!hasTicketStaffAccess) return interaction.reply({ content: '❌ Only staff can reopen tickets.', ephemeral: true });
             if (!isTicketChannel) return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             try {
                 const ticket = await bot.database.get(
@@ -606,7 +624,7 @@ module.exports = {
 
         // ============ NOTE ============
         if (sub === 'note') {
-            if (!isStaff) return interaction.reply({ content: '❌ Only staff can add notes.', ephemeral: true });
+            if (!hasTicketStaffAccess) return interaction.reply({ content: '❌ Only staff can add notes.', ephemeral: true });
             if (!isTicketChannel) return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             try {
                 const text = interaction.options.getString('text');
@@ -709,7 +727,7 @@ module.exports = {
 
         // ============ LOCK ============
         if (sub === 'lock') {
-            if (!isStaff) return interaction.reply({ content: '❌ Only staff can lock tickets.', ephemeral: true });
+            if (!hasTicketStaffAccess) return interaction.reply({ content: '❌ Only staff can lock tickets.', ephemeral: true });
             if (!isTicketChannel) return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             try {
                 const reason = interaction.options.getString('reason') || 'No reason provided';
@@ -742,7 +760,7 @@ module.exports = {
 
         // ============ UNLOCK ============
         if (sub === 'unlock') {
-            if (!isStaff) return interaction.reply({ content: '❌ Only staff can unlock tickets.', ephemeral: true });
+            if (!hasTicketStaffAccess) return interaction.reply({ content: '❌ Only staff can unlock tickets.', ephemeral: true });
             if (!isTicketChannel) return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             try {
                 const ticket = await bot.database.get(
@@ -771,7 +789,7 @@ module.exports = {
 
         // ============ RENAME ============
         if (sub === 'rename') {
-            if (!isStaff) return interaction.reply({ content: '❌ Only staff can rename ticket channels.', ephemeral: true });
+            if (!hasTicketStaffAccess) return interaction.reply({ content: '❌ Only staff can rename ticket channels.', ephemeral: true });
             if (!isTicketChannel) return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             try {
                 const name = interaction.options.getString('name').toLowerCase().replace(/[^a-z0-9-]/g, '-');
@@ -786,7 +804,7 @@ module.exports = {
 
         // ============ FLAG ============
         if (sub === 'flag') {
-            if (!isStaff) return interaction.reply({ content: '❌ Only staff can flag tickets.', ephemeral: true });
+            if (!hasTicketStaffAccess) return interaction.reply({ content: '❌ Only staff can flag tickets.', ephemeral: true });
             if (!isTicketChannel) return interaction.reply({ content: '❌ This command can only be used in ticket channels.', ephemeral: true });
             try {
                 const level = interaction.options.getString('level');

@@ -127,6 +127,16 @@
         warm:   { name: 'Warm',    colors: ['#f59e0b', '#ef4444', '#ec4899', '#f97316'] }
     };
 
+    const OPTIONAL_SOURCES = new Set([
+        'member-joins',
+        'member-leaves',
+        'messages',
+        'commands',
+        'joins-vs-leaves',
+        'full-activity'
+    ]);
+    const STATISTICS_DISABLED_WARNING = 'Server statistics collection is disabled in settings, so this chart may be unavailable or incomplete.';
+
     // ── Helpers ──────────────────────────────────────────────────
     function _cbDate(dateStr) {
         if (!dateStr) return '';
@@ -141,7 +151,22 @@
     }
 
     function _cbEsc(s) {
-        return (s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return (s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function _cbAnalyticsData() {
+        if (typeof window.getDarklockAnalyticsData === 'function') {
+            return window.getDarklockAnalyticsData() || {};
+        }
+        return window.DARKLOCK_ANALYTICS_DATA || {};
+    }
+
+    function _cbSourceDisabled(sourceId, data) {
+        return data?.collection?.optionalStatsDisabled === true && OPTIONAL_SOURCES.has(sourceId);
+    }
+
+    function _cbDisabledState() {
+        return `<div class="cb-preview-empty" role="status"><i class="fas fa-chart-line" aria-hidden="true"></i><span>${STATISTICS_DISABLED_WARNING}</span></div>`;
     }
 
     // ── Chart Builder Class ─────────────────────────────────────
@@ -153,13 +178,30 @@
             this._previewChart = null;
             this._editId = null;
             this._state = { title: '', dataSource: '', chartType: '', colorTheme: 'neon' };
+            this._lastFocus = null;
         }
 
         /* ── Persistence ──────────────────────────────── */
         _load() {
             try {
                 const raw = localStorage.getItem(this.storageKey);
-                return raw ? JSON.parse(raw) : [];
+                const parsed = raw ? JSON.parse(raw) : [];
+                if (!Array.isArray(parsed)) return [];
+                return parsed.slice(0, 30).filter(config => {
+                    return config &&
+                        /^custom-[a-z0-9-]{3,80}$/i.test(String(config.id || '')) &&
+                        CB_SOURCES.some(source => source.id === config.dataSource) &&
+                        CB_TYPES.some(type => type.id === config.chartType);
+                }).map(config => ({
+                    id: String(config.id),
+                    title: String(config.title || 'Custom Chart').slice(0, 50),
+                    dataSource: config.dataSource,
+                    chartType: config.chartType,
+                    colorTheme: Object.hasOwn(CB_THEMES, config.colorTheme) ? config.colorTheme : 'neon',
+                    description: String(config.description || 'Custom chart').slice(0, 100),
+                    createdAt: Number(config.createdAt) || Date.now(),
+                    updatedAt: Number(config.updatedAt) || undefined
+                }));
             } catch { return []; }
         }
 
@@ -192,6 +234,7 @@
 
         /* ── Open modal ───────────────────────────────── */
         open(editId) {
+            this._lastFocus = document.activeElement;
             this._editId = editId || null;
             if (editId) {
                 const cfg = this.configs.find(c => c.id === editId);
@@ -213,6 +256,7 @@
                 this._overlay.classList.remove('open');
                 setTimeout(() => { if (this._overlay) { this._overlay.remove(); this._overlay = null; } }, 260);
             }
+            this._lastFocus?.focus?.();
         }
 
         /* ── Build modal DOM ──────────────────────────── */
@@ -222,9 +266,18 @@
             const ov = document.createElement('div');
             ov.className = 'cb-overlay';
             ov.addEventListener('click', e => { if (e.target === ov) this.close(); });
+            ov.addEventListener('keydown', e => {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    this.close();
+                }
+            });
 
             const modal = document.createElement('div');
             modal.className = 'cb-modal';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.setAttribute('aria-labelledby', 'cbDialogTitle');
             modal.innerHTML = this._html();
             ov.appendChild(modal);
 
@@ -238,6 +291,7 @@
             if (this._state.dataSource && this._state.chartType) {
                 setTimeout(() => this._preview(), 120);
             }
+            modal.querySelector('[data-cb="title"]')?.focus();
         }
 
         _html() {
@@ -246,8 +300,8 @@
 
             let h = `
 <div class="cb-header">
-    <div class="cb-title"><i class="fas fa-palette"></i> ${editing ? 'Edit Chart' : 'Chart Builder'}</div>
-    <button class="cb-close" data-cb="close"><i class="fas fa-times"></i></button>
+    <div class="cb-title" id="cbDialogTitle"><i class="fas fa-palette" aria-hidden="true"></i> ${editing ? 'Edit Chart' : 'Chart Builder'}</div>
+    <button class="cb-close" type="button" data-cb="close" aria-label="Close chart builder"><i class="fas fa-times" aria-hidden="true"></i></button>
 </div>
 
 <div class="cb-section">Chart Title</div>
@@ -256,14 +310,14 @@
 <div class="cb-section">Data Source</div>
 <div class="cb-grid" data-cb="sources">`;
             for (const src of CB_SOURCES) {
-                h += `<div class="cb-tile" data-src="${src.id}"><i class="fas fa-${src.icon}"></i><span>${src.label}</span></div>`;
+                h += `<button class="cb-tile" type="button" data-src="${src.id}" aria-pressed="false"><i class="fas fa-${src.icon}" aria-hidden="true"></i><span>${src.label}</span></button>`;
             }
             h += `</div>
 
 <div class="cb-section">Chart Type</div>
 <div class="cb-grid cb-grid--types" data-cb="types">`;
             for (const ct of CB_TYPES) {
-                h += `<div class="cb-tile" data-ctype="${ct.id}"><i class="fas fa-${ct.icon}"></i><span>${ct.label}</span></div>`;
+                h += `<button class="cb-tile" type="button" data-ctype="${ct.id}" aria-pressed="false"><i class="fas fa-${ct.icon}" aria-hidden="true"></i><span>${ct.label}</span></button>`;
             }
             h += `</div>
 
@@ -271,7 +325,7 @@
 <div class="cb-grid cb-grid--colors" data-cb="themes">`;
             for (const [key, theme] of Object.entries(CB_THEMES)) {
                 const dots = theme.colors.map(c => `<div class="cb-color-dot" style="background:${c}"></div>`).join('');
-                h += `<div class="cb-tile cb-color-tile" data-theme="${key}"><div class="cb-color-swatch">${dots}</div><span>${theme.name}</span></div>`;
+                h += `<button class="cb-tile cb-color-tile" type="button" data-theme="${key}" aria-pressed="false"><div class="cb-color-swatch" aria-hidden="true">${dots}</div><span>${theme.name}</span></button>`;
             }
             h += `</div>
 
@@ -326,12 +380,21 @@
         /* ── Sync selected states ─────────────────────── */
         _sync(modal) {
             const s = this._state;
-            modal.querySelectorAll('[data-cb="sources"] .cb-tile').forEach(t =>
-                t.classList.toggle('selected', t.dataset.src === s.dataSource));
-            modal.querySelectorAll('[data-cb="types"] .cb-tile').forEach(t =>
-                t.classList.toggle('selected', t.dataset.ctype === s.chartType));
-            modal.querySelectorAll('[data-cb="themes"] .cb-tile').forEach(t =>
-                t.classList.toggle('selected', t.dataset.theme === s.colorTheme));
+            modal.querySelectorAll('[data-cb="sources"] .cb-tile').forEach(t => {
+                const selected = t.dataset.src === s.dataSource;
+                t.setAttribute('aria-pressed', String(selected));
+                t.classList.toggle('selected', selected);
+            });
+            modal.querySelectorAll('[data-cb="types"] .cb-tile').forEach(t => {
+                const selected = t.dataset.ctype === s.chartType;
+                t.setAttribute('aria-pressed', String(selected));
+                t.classList.toggle('selected', selected);
+            });
+            modal.querySelectorAll('[data-cb="themes"] .cb-tile').forEach(t => {
+                const selected = t.dataset.theme === s.colorTheme;
+                t.setAttribute('aria-pressed', String(selected));
+                t.classList.toggle('selected', selected);
+            });
         }
 
         /* ── Filter chart types by data source type ──── */
@@ -365,7 +428,11 @@
             const ds = CB_SOURCES.find(d => d.id === s.dataSource);
             if (!ds) return;
 
-            const analyticsData = (typeof _cachedAnalyticsData !== 'undefined') ? _cachedAnalyticsData : {};
+            const analyticsData = _cbAnalyticsData();
+            if (_cbSourceDisabled(s.dataSource, analyticsData)) {
+                container.innerHTML = _cbDisabledState();
+                return;
+            }
             const extracted = ds.extract(analyticsData);
             const theme = CB_THEMES[s.colorTheme] || CB_THEMES.neon;
 
@@ -529,11 +596,12 @@
 
             // Clean from layout too
             try {
-                const raw = localStorage.getItem('dl_dashboard_layout');
-                if (raw) {
+                for (const storageKey of ['dl_analytics_layout', 'dl_dashboard_layout']) {
+                    const raw = localStorage.getItem(storageKey);
+                    if (!raw) continue;
                     const layout = JSON.parse(raw);
-                    const filtered = layout.filter(l => l.id !== this._editId);
-                    localStorage.setItem('dl_dashboard_layout', JSON.stringify(filtered));
+                    const filtered = Array.isArray(layout) ? layout.filter(l => l.id !== this._editId) : [];
+                    localStorage.setItem(storageKey, JSON.stringify(filtered));
                 }
             } catch (e) { /* noop */ }
 
@@ -543,6 +611,10 @@
         }
 
         _refreshDashboard() {
+            if (typeof window.refreshCustomChartWidgets === 'function') {
+                window.refreshCustomChartWidgets();
+                return;
+            }
             // Dashboard page
             if (typeof renderDashboard === 'function' && typeof _cachedOverview !== 'undefined') {
                 renderDashboard(_cachedOverview, _cachedServerInfo);
@@ -581,7 +653,11 @@
                 return;
             }
 
-            const analyticsData = (typeof _cachedAnalyticsData !== 'undefined') ? _cachedAnalyticsData : {};
+            const analyticsData = _cbAnalyticsData();
+            if (_cbSourceDisabled(cfg.dataSource, analyticsData)) {
+                container.innerHTML = _cbDisabledState();
+                return;
+            }
             const extracted = ds.extract(analyticsData);
             const theme = CB_THEMES[cfg.colorTheme] || CB_THEMES.neon;
             const activeType = viewId || cfg.chartType || 'line';
@@ -592,12 +668,13 @@
             container.innerHTML = `
                 <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.5rem;">
                     <span class="cb-badge"><i class="fas fa-palette"></i> Custom</span>
-                    <button class="ws-btn" title="Edit chart" onclick="window._dlChartBuilder.open('${safeId}')" style="font-size:10px;">
-                        <i class="fas fa-pen"></i>
+                    <button class="ws-btn" type="button" data-cb-edit="${safeId}" aria-label="Edit custom chart" title="Edit chart" style="font-size:10px;">
+                        <i class="fas fa-pen" aria-hidden="true"></i>
                     </button>
                 </div>
                 <canvas id="${canvasId}"></canvas>
             `;
+            container.querySelector('[data-cb-edit]')?.addEventListener('click', () => this.open(widgetId));
 
             const ctx = document.getElementById(canvasId);
             if (ctx) {
@@ -614,5 +691,4 @@
     window.CB_TYPES = CB_TYPES;
     window.CB_THEMES = CB_THEMES;
 
-    console.log('%c[CB] Chart Builder loaded', 'color:#00d4ff;font-weight:bold', '| Custom charts:', window._dlChartBuilder.configs.length);
 })();

@@ -315,6 +315,18 @@ class RiskScoring {
      * Send risk alert to staff
      */
     async sendRiskAlert(guild, member, riskData) {
+        if (this.bot.discordLogger) {
+            return this.bot.discordLogger.logSecurity(guild, {
+                event: 'suspicious_account_detected',
+                title: 'Suspicious Account Detected',
+                user: member.user,
+                severity: riskData.riskLevel,
+                action: riskData.verificationRequired ? 'Verification required' : 'Flagged for staff review',
+                reason: `Risk score ${riskData.totalScore}/100`,
+                module: 'Risk Scoring',
+                details: { scoreBreakdown: riskData.details, accountAgeDays: this.getAccountAgeDays(member) }
+            });
+        }
         const config = await this.db.getGuildConfig(guild.id);
         if (!config?.log_channel_id) return;
 

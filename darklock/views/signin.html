@@ -10,21 +10,21 @@
 <body>
     <div class="container">
         <div class="signin-card">
-            <div class="logo" aria-hidden="true">🔐</div>
+            <div class="logo" aria-hidden="true">DL</div>
             <h1>Admin Access</h1>
-            <p class="subtitle" id="authMethod">Choose authentication method</p>
+            <p class="subtitle" id="authMethod">Secure admin authentication</p>
 
             <div id="status" class="status" role="alert"></div>
 
-            <!-- RFID Authentication (default) -->
+            <!-- Hardware-backed authentication -->
             <div id="rfidSection">
                 <button type="button" class="btn-rfid" id="rfidBtn">
-                    🔐 Scan RFID Card
+                    Continue with RFID
                 </button>
 
                 <div class="instructions">
-                    Place your authorized card on the RFID reader<br>
-                    connected to the Darklock gateway
+                    Enter your password first, then scan the RFID card<br>
+                    enrolled to your admin account.
                 </div>
 
                 <div class="hw-status">
@@ -33,14 +33,14 @@
                 </div>
 
                 <button type="button" class="btn-fallback" id="showPasswordBtn">
-                    Use Password Instead
+                    Continue with Password
                 </button>
             </div>
 
             <!-- Password Authentication (fallback) -->
             <div id="passwordSection" hidden>
                 <form id="passwordForm">
-                    <input type="email" id="email" name="email" placeholder="Email" required class="auth-input">
+                    <input type="text" id="email" name="email" placeholder="Email or username" required class="auth-input" autocomplete="username">
                     <input type="password" id="password" name="password" placeholder="Password" required class="auth-input password">
                     <button type="submit" class="btn-rfid" id="passwordBtn">
                         Sign In
@@ -48,7 +48,7 @@
                 </form>
 
                 <button type="button" class="btn-fallback" id="showRfidBtn">
-                    ← Back to RFID
+                    Back
                 </button>
             </div>
         </div>

@@ -5,6 +5,7 @@
  */
 
 const { EmbedBuilder, ChannelType, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionFlagsBits } = require('discord.js');
+const { getEntitlementService } = require('../services/entitlements');
 
 class ModMail {
     constructor(bot) {
@@ -12,6 +13,16 @@ class ModMail {
         this.db = bot.database.db;
         // Active ticket sessions
         this.activeSessions = new Map(); // odod -> { guildId, threadId }
+    }
+
+    async hasCurrentPro(guildId) {
+        try {
+            const entitlement = await getEntitlementService(this.bot).guildHasTier(guildId, 'pro');
+            return entitlement.state === 'current' && entitlement.allowed === true;
+        } catch (error) {
+            this.bot?.logger?.warn?.('[ModMail] Entitlement check unavailable; paid action skipped.');
+            return false;
+        }
     }
 
     async initialize() {
@@ -177,7 +188,10 @@ class ModMail {
 
         if (activeSession) {
             // Forward to existing thread
-            await this.forwardToThread(message, activeSession);
+            const forwarded = await this.forwardToThread(message, activeSession);
+            if (!forwarded) {
+                await message.reply('ModMail is currently unavailable for this server.');
+            }
             return;
         }
 
@@ -216,7 +230,7 @@ class ModMail {
 
     // Get all enabled guild configs
     async getEnabledGuilds() {
-        return new Promise((resolve, reject) => {
+        const configs = await new Promise((resolve, reject) => {
             this.db.all(
                 `SELECT * FROM modmail_config WHERE enabled = 1`,
                 [],
@@ -226,6 +240,11 @@ class ModMail {
                 }
             );
         });
+
+        const entitlementChecks = await Promise.all(
+            configs.map(config => this.hasCurrentPro(config.guild_id))
+        );
+        return configs.filter((_config, index) => entitlementChecks[index]);
     }
 
     // Prompt user to select a guild
@@ -265,6 +284,11 @@ class ModMail {
             return;
         }
 
+        if (!await this.hasCurrentPro(guildId)) {
+            await interaction.reply({ content: 'ModMail is currently unavailable for this server.', ephemeral: true });
+            return;
+        }
+
         // Create a fake message object for createTicket
         const fakeMessage = {
             author: interaction.user,
@@ -280,6 +304,11 @@ class ModMail {
     // Create a new modmail ticket
     async createTicket(message, guild, config) {
         try {
+            if (!await this.hasCurrentPro(guild.id)) {
+                await message.reply('ModMail is currently unavailable for this server.');
+                return false;
+            }
+
             // Create thread/channel in the category
             const category = config.category_id ? 
                 await guild.channels.fetch(config.category_id).catch(() => null) : null;
@@ -369,9 +398,12 @@ class ModMail {
             // Log ticket creation
             await this.logTicketAction(guild, config, 'created', message.author, ticketId);
 
+            return true;
+
         } catch (error) {
             this.bot.logger.error('Failed to create modmail ticket:', error);
             await message.reply('❌ Failed to create ticket. Please try again later.');
+            return false;
         }
     }
 
@@ -393,11 +425,13 @@ class ModMail {
     // Forward message to thread
     async forwardToThread(message, session) {
         try {
+            if (!await this.hasCurrentPro(session.guildId)) return false;
+
             const guild = await this.bot.client.guilds.fetch(session.guildId).catch(() => null);
-            if (!guild) return;
+            if (!guild) return false;
 
             const channel = await guild.channels.fetch(session.threadId).catch(() => null);
-            if (!channel) return;
+            if (!channel) return false;
 
             const embed = new EmbedBuilder()
                 .setAuthor({ 
@@ -428,15 +462,19 @@ class ModMail {
             // React to confirm
             await message.react('✅').catch(() => {});
 
+            return true;
         } catch (error) {
             this.bot.logger.error('Failed to forward modmail message:', error);
+            return false;
         }
     }
 
     // Forward staff reply to user
-    async forwardToUser(message, ticketId) {
-        const ticket = await this.getTicket(ticketId);
+    async forwardToUser(message, ticketId, guildId) {
+        const ticket = await this.getTicket(ticketId, guildId);
         if (!ticket || ticket.status !== 'open') return false;
+
+        if (!await this.hasCurrentPro(ticket.guild_id)) return false;
 
         try {
             const user = await this.bot.client.users.fetch(ticket.user_id).catch(() => null);
@@ -498,11 +536,12 @@ class ModMail {
     }
 
     // Get ticket
-    async getTicket(ticketId) {
+    async getTicket(ticketId, guildId) {
+        if (!guildId) return null;
         return new Promise((resolve, reject) => {
             this.db.get(
-                `SELECT * FROM modmail_tickets WHERE id = ?`,
-                [ticketId],
+                `SELECT * FROM modmail_tickets WHERE id = ? AND guild_id = ?`,
+                [ticketId, String(guildId)],
                 (err, row) => {
                     if (err) reject(err);
                     else resolve(row || null);
@@ -512,11 +551,13 @@ class ModMail {
     }
 
     // Get ticket by channel
-    async getTicketByChannel(channelId) {
+    async getTicketByChannel(channelId, guildId) {
+        if (!guildId) return null;
         return new Promise((resolve, reject) => {
             this.db.get(
-                `SELECT * FROM modmail_tickets WHERE (channel_id = ? OR thread_id = ?) AND status = 'open'`,
-                [channelId, channelId],
+                `SELECT * FROM modmail_tickets
+                 WHERE guild_id = ? AND (channel_id = ? OR thread_id = ?) AND status = 'open'`,
+                [String(guildId), channelId, channelId],
                 (err, row) => {
                     if (err) reject(err);
                     else resolve(row || null);
@@ -526,16 +567,21 @@ class ModMail {
     }
 
     // Close ticket
-    async closeTicket(ticketId, closedBy, reason = null) {
-        const ticket = await this.getTicket(ticketId);
+    async closeTicket(ticketId, closedBy, reason = null, guildId = null) {
+        if (!guildId) return false;
+        const ticket = await this.getTicket(ticketId, guildId);
         if (!ticket) return false;
+
+        // Closing an existing ticket is cleanup, not a new paid action. Keep it
+        // available after downgrade or during a billing-store outage so staff
+        // can end contact and remove the active session safely.
 
         // Update database
         await new Promise((resolve, reject) => {
             this.db.run(
                 `UPDATE modmail_tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP, closed_by = ?, close_reason = ?
-                 WHERE id = ?`,
-                [closedBy, reason, ticketId],
+                 WHERE id = ? AND guild_id = ?`,
+                [closedBy, reason, ticketId, String(guildId)],
                 function(err) {
                     if (err) reject(err);
                     else resolve(this.changes > 0);
@@ -651,11 +697,15 @@ class ModMail {
     }
 
     // Claim ticket
-    async claimTicket(ticketId, staffId) {
+    async claimTicket(ticketId, staffId, guildId) {
+        const ticket = await this.getTicket(ticketId, guildId);
+        if (!ticket || ticket.status !== 'open') return false;
+        if (!await this.hasCurrentPro(ticket.guild_id)) return false;
+
         return new Promise((resolve, reject) => {
             this.db.run(
-                `UPDATE modmail_tickets SET assigned_to = ? WHERE id = ? AND status = 'open'`,
-                [staffId, ticketId],
+                `UPDATE modmail_tickets SET assigned_to = ? WHERE id = ? AND guild_id = ? AND status = 'open'`,
+                [staffId, ticketId, String(guildId)],
                 function(err) {
                     if (err) reject(err);
                     else resolve(this.changes > 0);

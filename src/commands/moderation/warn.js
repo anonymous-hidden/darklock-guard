@@ -221,7 +221,7 @@ module.exports = {
                 c => c.name === 'mod-logs' || c.name === 'audit-logs'
             );
 
-            if (logChannel) {
+            if (!bot.discordLogger && logChannel) {
                 const logEmbed = new EmbedBuilder()
                     .setTitle('⚠️ Member Warned')
                     .addFields(

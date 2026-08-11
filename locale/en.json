@@ -218,5 +218,13 @@
   "language.list": "Supported Languages",
   "language.invalid": "Language '{{language}}' is not supported. Available: {{available}}",
   "language.notSupported": "Language not supported",
-  "language.updated": "Language updated successfully"
+  "language.updated": "Language updated successfully",
+  "language.updatedFooter": "Changes take effect immediately",
+  "language.listFooter": "Use /language set to change the server language",
+  "language.currentMarker": "Current",
+  "commands.cooldown": "Please wait {{seconds}} seconds before using this command again.",
+  "commands.featureDisabled": "This feature is disabled in this server.",
+  "commands.permissionDenied": "You do not have permission to use this command. Ask a server admin to grant access via /setup permissions.",
+  "commands.requiredFeatureDisabled": "The feature required for this command ({{feature}}) is disabled. Ask an admin to enable it in the dashboard.",
+  "commands.aliasNotice": "This command has moved to {{replacement}}. I ran it this time; use {{replacement}} going forward."
 }

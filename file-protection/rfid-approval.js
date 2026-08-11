@@ -1,6 +1,7 @@
 'use strict';
 
 const RfidApprovalService = require('../darklock/services/RfidApprovalService');
+const { readAndDeleteBaselineApprovalCredential } = require('./agent/rfid-challenge-store');
 
 let instance = null;
 
@@ -24,7 +25,10 @@ async function ensureBaselineApproval({ logger = console } = {}) {
     const service = getService(logger);
     await service.initSchema();
 
-    const approval = await service.consumeBaselineApproval();
+    const credential = readAndDeleteBaselineApprovalCredential();
+    const approval = credential
+        ? await service.consumeBaselineApproval(credential)
+        : null;
     if (!approval) {
         const err = new Error('RFID baseline approval required and not found (or expired)');
         err.code = 'BASELINE_RFID_APPROVAL_REQUIRED';

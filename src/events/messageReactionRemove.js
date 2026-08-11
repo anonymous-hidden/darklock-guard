@@ -1,4 +1,15 @@
 const { Events } = require('discord.js');
+const { getEntitlementService } = require('../services/entitlements');
+
+async function hasCurrentPro(bot, guildId) {
+    try {
+        const entitlement = await getEntitlementService(bot).guildHasTier(guildId, 'pro');
+        return entitlement.state === 'current' && entitlement.allowed === true;
+    } catch (error) {
+        bot?.logger?.warn?.('[ReactionRoles] Entitlement check unavailable; paid removal skipped.');
+        return false;
+    }
+}
 
 module.exports = {
     name: Events.MessageReactionRemove,
@@ -21,8 +32,11 @@ module.exports = {
             const client = reaction.client;
             const message = reaction.message;
             const guild = message.guild;
-            
+
             if (!guild) return;
+
+            const bot = client.bot;
+            if (!await hasCurrentPro(bot, guild.id)) return;
 
             // Check if this is a reaction role message
             const panel = await client.database.get(

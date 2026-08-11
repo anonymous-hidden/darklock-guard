@@ -84,6 +84,7 @@
         #toast.success { background: #1a3a2a; border: 1px solid #06ffa5; color: #06ffa5; }
         #toast.error { background: #3a1a1a; border: 1px solid #ff5252; color: #ff5252; }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="setup-page">
     <div id="toast"></div>
@@ -221,17 +222,6 @@
                         <input type="number" class="setup-form-input" id="maxOpen" value="1" min="1" max="10">
                     </div>
                 </div>
-                <div class="setup-toggle-row">
-                    <div class="setup-toggle-info">
-                        <h4>Auto-Close Inactive Tickets</h4>
-                        <p>Automatically close tickets with no activity after a set number of hours</p>
-                    </div>
-                    <label class="ds-toggle"><input type="checkbox" id="ticketAutoclose"><span class="ds-toggle-slider"></span></label>
-                </div>
-                <div class="setup-form-group" style="margin-top:12px;">
-                    <label class="setup-form-label">Auto-Close After (hours)</label>
-                    <input type="number" class="setup-form-input" id="ticketAutocloseHours" value="48" min="1" max="168">
-                </div>
             </div>
         </div>
 
@@ -240,7 +230,7 @@
         </button>
 
         <div style="margin-top: 16px; text-align: center; color: var(--ds-text-muted); font-size: 13px;">
-            After saving, run <code>/ticket setup</code> in your Discord server for any channel changes to take effect.
+            Changes apply to new tickets immediately. Use <code>/ticket setup</code> only when you need to post a new panel.
         </div>
     </main>
 
@@ -293,8 +283,6 @@
                 document.getElementById('ticketsEnabled').checked = data.enabled || false;
                 document.getElementById('ticketWelcomeMessage').value = data.welcomeMessage || '';
                 document.getElementById('maxOpen').value = data.maxOpen || 1;
-                document.getElementById('ticketAutoclose').checked = data.autoClose?.enabled || false;
-                document.getElementById('ticketAutocloseHours').value = data.autoClose?.hours || 48;
 
                 updateFeatureStatus(data.enabled);
             } catch (error) {
@@ -314,6 +302,12 @@
                 opt.textContent = '@' + role.name;
                 if (role.color && role.color !== '#000000') {
                     opt.style.color = role.color;
+                }
+                if (role.selectable === false) {
+                    opt.disabled = true;
+                    opt.textContent += ` - ${role.disabledReason || 'DarkLock cannot manage this role'}`;
+                } else if (role.botCanManage === false && role.warning) {
+                    opt.textContent += ' - hierarchy warning';
                 }
                 if (role.id === currentValue) opt.selected = true;
                 select.appendChild(opt);
@@ -352,11 +346,7 @@
                     manageRoleId: document.getElementById('manageRoleId').value,
                     logChannelId: document.getElementById('logChannelId').value,
                     welcomeMessage: document.getElementById('ticketWelcomeMessage').value,
-                    maxOpen: parseInt(document.getElementById('maxOpen').value) || 1,
-                    autoClose: {
-                        enabled: document.getElementById('ticketAutoclose').checked,
-                        hours: parseInt(document.getElementById('ticketAutocloseHours').value) || 48
-                    }
+                    maxOpen: parseInt(document.getElementById('maxOpen').value) || 1
                 };
 
                 if (!settings.staffRoleId) {
@@ -377,7 +367,7 @@
                 });
                 
                 if (res.ok) {
-                    showToast('✅ Settings saved! Run /ticket setup in Discord to apply panel changes.', 'success');
+                    showToast('Settings saved and applied.', 'success');
                     updateFeatureStatus(settings.enabled);
                 } else {
                     const err = await res.json().catch(() => ({}));

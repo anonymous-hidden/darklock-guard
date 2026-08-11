@@ -14,10 +14,18 @@
 
 const express = require('express');
 const store = require('../utils/room-control-store');
+const adminMiddleware = require('../admin-v4/middleware');
+const { buildStructuredLogEvent, sanitizeForLog } = require('../../src/security/LogSanitizer');
 
 const router = express.Router();
 
 const HOST = process.env.DARKLOCK_PUBLIC_HOST || 'darklock.net';
+
+function logRoomControlError(event, error, req) {
+    console.error(JSON.stringify(buildStructuredLogEvent(event, {
+        error: sanitizeForLog(error),
+    }, { correlationId: req?.correlationId })));
+}
 
 function escHtml(s) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({
@@ -201,6 +209,19 @@ ${flashHtml}
 <script>
 const HOST = ${JSON.stringify(HOST)};
 
+function getCookie(name) {
+  const prefix = name + '=';
+  const value = document.cookie.split(';').map(v => v.trim()).find(v => v.startsWith(prefix));
+  return value ? decodeURIComponent(value.slice(prefix.length)) : '';
+}
+
+function mutationHeaders() {
+  return {
+    'Content-Type': 'application/json',
+    'X-CSRF-Token': getCookie('csrf_token'),
+  };
+}
+
 async function createPassword() {
   const label = document.getElementById('new-label').value.trim();
   const length = parseInt(document.getElementById('new-length').value, 10) || 250;
@@ -209,8 +230,8 @@ async function createPassword() {
 
   const res = await fetch('/admin/room-control/create', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ label: label || null, length, permissions: perms }),
+    headers: mutationHeaders(),
+    body: JSON.stringify({ label: label || null, length, permissions: perms, confirm: true }),
   });
   const data = await res.json();
 
@@ -222,9 +243,9 @@ async function createPassword() {
   const labels = { buzzer_active: '🔔 Active Buzzer', buzzer_songs: '🎵 Songs', lights: '💡 Lights' };
   const permStr = (data.permissions || '').split(',').map(p => labels[p] || p).join('  ·  ');
   document.getElementById('result-meta').innerHTML =
-    '<strong>Label:</strong> ' + (data.label || '—') + '&ensp;|&ensp;' +
+    '<strong>Label:</strong> ' + escHtml(data.label || '—') + '&ensp;|&ensp;' +
     '<strong>ID:</strong> #' + data.id + '&ensp;|&ensp;' +
-    '<strong>Permissions:</strong> ' + permStr;
+    '<strong>Permissions:</strong> ' + escHtml(permStr);
   document.getElementById('result-modal').classList.add('open');
   // Reset copy buttons
   document.getElementById('copy-url-btn').textContent = 'Copy';
@@ -247,8 +268,8 @@ async function revoke(id) {
   if (!confirm('Revoke password #' + id + '? All sessions using it will be invalidated.')) return;
   const res = await fetch('/admin/room-control/revoke', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id }),
+    headers: mutationHeaders(),
+    body: JSON.stringify({ id, confirm: true }),
   });
   const data = await res.json();
   if (data.ok) location.reload();
@@ -257,7 +278,11 @@ async function revoke(id) {
 
 async function rotateSlug() {
   if (!confirm('Rotate the URL slug? All existing links and bookmarks will stop working.')) return;
-  const res = await fetch('/admin/room-control/rotate-slug', { method: 'POST' });
+  const res = await fetch('/admin/room-control/rotate-slug', {
+    method: 'POST',
+    headers: mutationHeaders(),
+    body: JSON.stringify({ confirm: true }),
+  });
   const data = await res.json();
   if (data.ok) {
     alert('New slug: ' + data.slug + '\\n\\nAll users will need the new link.');
@@ -284,7 +309,7 @@ async function loadLogs() {
       <span style="color:#4b5563;flex:0 0 140px">\${ts}</span>
       <span style="flex:0 0 18px">\${ok}</span>
       <span style="color:#9ca3af;flex:0 0 100px">\${escHtml(user)}</span>
-      <span style="color:#d1d5db">\${actionLabel(l.action)}</span>
+      <span style="color:#d1d5db">\${escHtml(actionLabel(l.action))}</span>
     </div>\`;
   }).join('');
 }
@@ -325,13 +350,18 @@ router.get('/', async (req, res) => {
         ]);
         res.send(adminPage(passwords, slug, null));
     } catch (err) {
-        console.error('[RoomCtrlAdmin] GET /', err);
+        logRoomControlError('admin.room_control.page_failed', err, req);
         res.status(500).send('Internal error');
     }
 });
 
 // POST /admin/room-control/create
-router.post('/create', express.json({ limit: '8kb' }), async (req, res) => {
+router.post(
+    '/create',
+    express.json({ limit: '8kb' }),
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    async (req, res) => {
     try {
         const { label, length, permissions } = req.body || {};
         const result = await store.createPassword({
@@ -343,32 +373,45 @@ router.post('/create', express.json({ limit: '8kb' }), async (req, res) => {
         const url = `https://${HOST}/r/${slug}`;
         res.json({ ok: true, ...result, url });
     } catch (err) {
-        console.error('[RoomCtrlAdmin] POST /create', err);
-        res.status(500).json({ ok: false, error: err.message });
+        console.error('[RoomCtrlAdmin] POST /create failed');
+        res.status(500).json({ ok: false, error: 'Could not create access credential' });
     }
-});
+    }
+);
 
 // POST /admin/room-control/revoke
-router.post('/revoke', express.json({ limit: '2kb' }), async (req, res) => {
+router.post(
+    '/revoke',
+    express.json({ limit: '2kb' }),
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    async (req, res) => {
     try {
         const id = parseInt(req.body?.id, 10);
         if (!id) return res.status(400).json({ ok: false, error: 'missing id' });
         await store.revokePassword(id);
         res.json({ ok: true });
     } catch (err) {
-        res.status(500).json({ ok: false, error: err.message });
+        res.status(500).json({ ok: false, error: 'Could not revoke access credential' });
     }
-});
+    }
+);
 
 // POST /admin/room-control/rotate-slug
-router.post('/rotate-slug', async (req, res) => {
+router.post(
+    '/rotate-slug',
+    express.json({ limit: '2kb' }),
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    async (req, res) => {
     try {
         const slug = await store.rotateSlug();
         res.json({ ok: true, slug });
     } catch (err) {
-        res.status(500).json({ ok: false, error: err.message });
+        res.status(500).json({ ok: false, error: 'Could not rotate room access URL' });
     }
-});
+    }
+);
 
 // GET /admin/room-control/logs
 router.get('/logs', async (req, res) => {
@@ -377,7 +420,7 @@ router.get('/logs', async (req, res) => {
         const logs = await store.recentLogs(limit);
         res.json({ ok: true, logs });
     } catch (err) {
-        res.status(500).json({ ok: false, error: err.message });
+        res.status(500).json({ ok: false, error: 'Could not load room access logs' });
     }
 });
 

@@ -72,7 +72,12 @@ module.exports = {
             // These are the same checks as messageCreate, in the same order
 
             // 1. Anti-spam (duplicate/flood detection on edited content)
-            if ((config.anti_spam_enabled || config.antispam_enabled) && bot.antiSpam) {
+            const antiSpamEnabledRaw = (config.anti_spam_enabled ?? config.antispam_enabled);
+            const antiSpamEnabled = bot.antiSpam?.isEnabledFlag
+                ? bot.antiSpam.isEnabledFlag(antiSpamEnabledRaw)
+                : !!antiSpamEnabledRaw;
+
+            if (antiSpamEnabled && bot.antiSpam) {
                 const spamDetected = await bot.antiSpam.checkMessage(newMessage);
                 if (spamDetected) return;
             }

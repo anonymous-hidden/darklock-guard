@@ -27,6 +27,38 @@
             color: #e2e8f0;
             min-height: 100vh;
         }
+
+        .skip-link {
+            position: fixed;
+            top: 0.75rem;
+            left: 0.75rem;
+            z-index: 2000;
+            padding: 0.7rem 1rem;
+            border-radius: 8px;
+            color: #fff;
+            background: #5b21b6;
+            text-decoration: none;
+            transform: translateY(-180%);
+        }
+
+        .skip-link:focus { transform: none; }
+
+        .sr-only {
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            padding: 0 !important;
+            margin: -1px !important;
+            overflow: hidden !important;
+            clip: rect(0, 0, 0, 0) !important;
+            white-space: nowrap !important;
+            border: 0 !important;
+        }
+
+        :where(a, button, input, textarea, select):focus-visible {
+            outline: 3px solid #67e8f9;
+            outline-offset: 3px;
+        }
         
         .nav { 
             background: rgba(15,15,25,0.95); 
@@ -174,7 +206,7 @@
             border-radius: 12px;
             padding: 1.5rem;
             transition: all 0.3s;
-            cursor: pointer;
+            cursor: default;
         }
         
         .poll-card:hover {
@@ -229,6 +261,10 @@
             transition: all 0.2s;
             position: relative;
             overflow: hidden;
+            width: 100%;
+            color: inherit;
+            font: inherit;
+            text-align: left;
         }
         
         .poll-option:hover {
@@ -240,6 +276,8 @@
             border-color: #a78bfa;
             background: rgba(124,77,255,0.15);
         }
+
+        .poll-option:disabled { cursor: default; }
         
         .poll-option-content {
             display: flex;
@@ -329,6 +367,8 @@
         .modal.active {
             display: flex;
         }
+
+        .modal[hidden] { display: none; }
         
         .modal-content {
             background: #1a1f3a;
@@ -341,14 +381,35 @@
         }
         
         .modal-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
             font-size: 1.5rem;
             font-weight: 700;
             margin-bottom: 1.5rem;
         }
+
+        .modal-header h2 { font: inherit; }
+
+        .modal-close {
+            width: 36px;
+            height: 36px;
+            border: 1px solid rgba(124,77,255,0.3);
+            border-radius: 8px;
+            background: rgba(255,255,255,0.06);
+            color: #cbd5e1;
+            cursor: pointer;
+            font-size: 1rem;
+        }
+
+        .modal-close:hover { background: rgba(255,255,255,0.12); }
         
         .form-group {
             margin-bottom: 1.5rem;
         }
+
+        fieldset.form-group { border: 0; min-width: 0; }
         
         .form-label {
             display: block;
@@ -431,6 +492,33 @@
             background: linear-gradient(135deg, #7c4dff, #5b21b6);
             color: #fff;
         }
+
+        .btn:disabled, .btn-add-option:disabled {
+            cursor: not-allowed;
+            opacity: 0.6;
+            transform: none;
+        }
+
+        .page-status, .form-status {
+            margin-top: 1rem;
+            border: 1px solid rgba(124,77,255,0.3);
+            border-radius: 8px;
+            padding: 0.75rem 1rem;
+            color: #dbeafe;
+            background: rgba(59,130,246,0.12);
+        }
+
+        .page-status.error, .form-status.error {
+            border-color: rgba(248,113,113,0.45);
+            color: #fecaca;
+            background: rgba(127,29,29,0.25);
+        }
+
+        .page-status.success, .form-status.success {
+            border-color: rgba(74,222,128,0.4);
+            color: #bbf7d0;
+            background: rgba(20,83,45,0.25);
+        }
         
         .loading {
             text-align: center;
@@ -451,6 +539,15 @@
         @keyframes spin {
             to { transform: rotate(360deg); }
         }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                scroll-behavior: auto !important;
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
         
         @media (max-width: 768px) {
             .polls-grid {
@@ -470,11 +567,13 @@
 </head>
 <body>
 
+<a class="skip-link" href="#main">Skip to content</a>
+
 <!-- Navigation -->
-<nav class="nav">
+<nav class="nav" aria-label="Main navigation">
     <div class="nav-inner">
-        <a href="/platform" class="nav-brand">
-            <i class="fas fa-chart-pie"></i>
+        <a href="/platform" class="nav-brand" aria-label="Community Polls home">
+            <i class="fas fa-chart-pie" aria-hidden="true"></i>
             <span>Community Polls</span>
         </a>
         <div class="nav-spacer"></div>
@@ -487,51 +586,56 @@
 </nav>
 
 <!-- Main Content -->
-<div class="container">
+<main class="container" id="main">
     <div class="header reveal">
         <h1>Community Polls</h1>
         <p>Vote on what features and items you'd like to see added or removed</p>
         <div class="header-actions">
-            <button class="btn btn-primary" id="createPollBtn" style="display:none;">
-                <i class="fas fa-plus"></i> Create Poll
+            <button type="button" class="btn btn-primary" id="createPollBtn" style="display:none;">
+                <i class="fas fa-plus" aria-hidden="true"></i> Create Poll
             </button>
         </div>
     </div>
 
     <!-- Filter Tabs -->
-    <div class="filter-tabs reveal">
-        <button class="filter-tab active" data-filter="all">All Polls</button>
-        <button class="filter-tab" data-filter="feature">Feature Requests</button>
-        <button class="filter-tab" data-filter="removal">Removal Votes</button>
-        <button class="filter-tab" data-filter="bug">Bug Reports</button>
+    <div class="filter-tabs reveal" role="tablist" aria-label="Filter community polls">
+        <button type="button" class="filter-tab active" id="poll-filter-all" role="tab" aria-selected="true" aria-controls="pollsContainer" tabindex="0" data-filter="all">All Polls</button>
+        <button type="button" class="filter-tab" id="poll-filter-feature" role="tab" aria-selected="false" aria-controls="pollsContainer" tabindex="-1" data-filter="feature">Feature Requests</button>
+        <button type="button" class="filter-tab" id="poll-filter-removal" role="tab" aria-selected="false" aria-controls="pollsContainer" tabindex="-1" data-filter="removal">Removal Votes</button>
+        <button type="button" class="filter-tab" id="poll-filter-bug" role="tab" aria-selected="false" aria-controls="pollsContainer" tabindex="-1" data-filter="bug">Bug Reports</button>
     </div>
 
     <!-- Polls Grid -->
-    <div id="pollsContainer" class="polls-grid">
-        <div class="loading">
-            <div class="loading-spinner"></div>
+    <section id="pollsContainer" class="polls-grid" role="tabpanel" aria-labelledby="poll-filter-all" aria-live="polite" aria-busy="true">
+        <div class="loading" role="status">
+            <div class="loading-spinner" aria-hidden="true"></div>
             <p>Loading polls...</p>
         </div>
-    </div>
-</div>
+    </section>
+    <div id="pageStatus" class="page-status" role="status" aria-live="polite" hidden></div>
+</main>
 
 <!-- Create Poll Modal -->
-<div class="modal" id="createPollModal">
-    <div class="modal-content">
-        <div class="modal-header">Create New Poll</div>
+<div class="modal" id="createPollModal" hidden>
+    <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="createPollTitle" aria-describedby="createPollHelp" tabindex="-1">
+        <div class="modal-header">
+            <h2 id="createPollTitle">Create New Poll</h2>
+            <button type="button" class="modal-close" id="closePollModalBtn" aria-label="Close create poll dialog"><i class="fas fa-xmark" aria-hidden="true"></i></button>
+        </div>
+        <p class="sr-only" id="createPollHelp">Enter a poll title, type, and at least two options. All required fields must be completed.</p>
         <form id="createPollForm">
             <div class="form-group">
-                <label class="form-label">Poll Title</label>
-                <input type="text" class="form-input" id="pollTitle" placeholder="What should we add or remove?" required>
+                <label class="form-label" for="pollTitle">Poll Title</label>
+                <input type="text" class="form-input" id="pollTitle" placeholder="What should we add or remove?" maxlength="160" required>
             </div>
 
             <div class="form-group">
-                <label class="form-label">Description (optional)</label>
-                <textarea class="form-textarea" id="pollDescription" placeholder="Provide more context..."></textarea>
+                <label class="form-label" for="pollDescription">Description (optional)</label>
+                <textarea class="form-textarea" id="pollDescription" placeholder="Provide more context..." maxlength="2000"></textarea>
             </div>
 
             <div class="form-group">
-                <label class="form-label">Poll Type</label>
+                <label class="form-label" for="pollType">Poll Type</label>
                 <select class="form-input" id="pollType">
                     <option value="feature">Feature Request</option>
                     <option value="removal">Removal Vote</option>
@@ -539,18 +643,22 @@
                 </select>
             </div>
 
-            <div class="form-group">
-                <label class="form-label">Options</label>
+            <fieldset class="form-group">
+                <legend class="form-label">Options</legend>
                 <div class="poll-options-input" id="pollOptionsContainer">
-                    <input type="text" placeholder="Option 1" required>
-                    <input type="text" placeholder="Option 2" required>
+                    <label class="sr-only" for="pollOption1">Poll option 1</label>
+                    <input type="text" id="pollOption1" placeholder="Option 1" maxlength="200" required>
+                    <label class="sr-only" for="pollOption2">Poll option 2</label>
+                    <input type="text" id="pollOption2" placeholder="Option 2" maxlength="200" required>
                 </div>
-                <button type="button" class="btn-add-option" id="addOptionBtn" onclick="addPollOption()">+ Add Option</button>
-            </div>
+                <button type="button" class="btn-add-option" id="addOptionBtn">+ Add Option</button>
+            </fieldset>
+
+            <div id="createPollStatus" class="form-status" role="alert" aria-live="assertive" hidden></div>
 
             <div class="modal-actions">
-                <button type="button" class="btn btn-cancel" onclick="closePollModal()">Cancel</button>
-                <button type="submit" class="btn btn-submit">Create Poll</button>
+                <button type="button" class="btn btn-cancel" id="cancelPollBtn">Cancel</button>
+                <button type="submit" class="btn btn-submit" id="submitPollBtn">Create Poll</button>
             </div>
         </form>
     </div>
@@ -559,232 +667,350 @@
 <script>
 let currentFilter = 'all';
 let polls = [];
-let userVotes = {};
+const userVotes = {};
+let lastModalFocus = null;
+const MAX_POLL_OPTIONS = 12;
+const focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-// Initialize
+function getCookie(name) {
+    const prefix = name + '=';
+    const value = document.cookie.split(';').map(value => value.trim()).find(value => value.startsWith(prefix));
+    return value ? decodeURIComponent(value.slice(prefix.length)) : '';
+}
+
+async function readJsonResponse(response, fallbackMessage) {
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.success === false) {
+        throw new Error(data.error || fallbackMessage);
+    }
+    return data;
+}
+
+function setStatus(target, message, type = '') {
+    if (!target) return;
+    target.textContent = message || '';
+    target.className = target.id === 'pageStatus' ? 'page-status' : 'form-status';
+    if (type) target.classList.add(type);
+    target.hidden = !message;
+}
+
+function showPageStatus(message, type = '') {
+    setStatus(document.getElementById('pageStatus'), message, type);
+}
+
+function showFormStatus(message, type = '') {
+    setStatus(document.getElementById('createPollStatus'), message, type);
+}
+
 document.addEventListener('DOMContentLoaded', function() {
-    loadPolls();
     setupEventListeners();
-    
-    // Check if user is admin
-    fetch('/platform/polls/api/user-profile')
-        .then(r => r.json())
+    loadPolls();
+
+    fetch('/platform/polls/api/user-profile', { credentials: 'same-origin' })
+        .then(response => response.ok ? response.json() : null)
         .then(data => {
-            const createBtn = document.getElementById('createPollBtn');
-            if (data.isAdmin) {
-                createBtn.style.display = 'flex';
-            }
+            const createButton = document.getElementById('createPollBtn');
+            if (data?.isAdmin && createButton) createButton.style.display = 'inline-flex';
         })
         .catch(() => {});
 });
 
 function setupEventListeners() {
-    // Filter tabs
-    document.querySelectorAll('.filter-tab').forEach(tab => {
-        tab.addEventListener('click', function() {
-            document.querySelectorAll('.filter-tab').forEach(t => t.classList.remove('active'));
-            this.classList.add('active');
-            currentFilter = this.getAttribute('data-filter');
-            renderPolls();
+    const tabs = Array.from(document.querySelectorAll('.filter-tab'));
+    tabs.forEach((tab, index) => {
+        tab.addEventListener('click', () => activateFilterTab(tab));
+        tab.addEventListener('keydown', event => {
+            let nextIndex = null;
+            if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (index + 1) % tabs.length;
+            if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (index - 1 + tabs.length) % tabs.length;
+            if (event.key === 'Home') nextIndex = 0;
+            if (event.key === 'End') nextIndex = tabs.length - 1;
+            if (nextIndex === null) return;
+            event.preventDefault();
+            activateFilterTab(tabs[nextIndex], true);
         });
     });
 
-    // Create poll button
-    const createBtn = document.getElementById('createPollBtn');
-    if (createBtn) {
-        createBtn.addEventListener('click', () => openPollModal());
-    }
+    document.getElementById('createPollBtn')?.addEventListener('click', openPollModal);
+    document.getElementById('closePollModalBtn')?.addEventListener('click', closePollModal);
+    document.getElementById('cancelPollBtn')?.addEventListener('click', closePollModal);
+    document.getElementById('addOptionBtn')?.addEventListener('click', addPollOption);
+    document.getElementById('createPollForm')?.addEventListener('submit', async event => {
+        event.preventDefault();
+        await createPoll();
+    });
 
-    // Create poll form
-    const form = document.getElementById('createPollForm');
-    if (form) {
-        form.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            await createPoll();
-        });
-    }
+    document.getElementById('pollsContainer')?.addEventListener('click', event => {
+        const option = event.target.closest('.poll-option');
+        if (!option || option.disabled) return;
+        voteOnPoll(option.dataset.pollId, option.dataset.optionId, option);
+    });
+
+    const modal = document.getElementById('createPollModal');
+    modal?.addEventListener('click', event => {
+        if (event.target === modal) closePollModal();
+    });
+    modal?.addEventListener('keydown', trapModalFocus);
 }
 
-function loadPolls() {
-    const container = document.getElementById('pollsContainer');
-    container.innerHTML = '<div class="loading"><div class="loading-spinner"></div><p>Loading polls...</p></div>';
+function activateFilterTab(activeTab, moveFocus = false) {
+    document.querySelectorAll('.filter-tab').forEach(tab => {
+        const selected = tab === activeTab;
+        tab.classList.toggle('active', selected);
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+    });
+    currentFilter = activeTab.dataset.filter || 'all';
+    document.getElementById('pollsContainer')?.setAttribute('aria-labelledby', activeTab.id);
+    renderPolls();
+    if (moveFocus) activeTab.focus();
+}
 
-    fetch('/platform/polls/api/polls')
-        .then(r => r.json())
-        .then(data => {
-            polls = data.polls || [];
-            renderPolls();
-        })
-        .catch(err => {
-            console.error('Failed to load polls:', err);
-            container.innerHTML = '<div class="empty-state"><div class="empty-state-icon">⚠️</div><div class="empty-state-text">Failed to load polls</div></div>';
+async function loadPolls() {
+    const container = document.getElementById('pollsContainer');
+    container.setAttribute('aria-busy', 'true');
+    container.innerHTML = '<div class="loading" role="status"><div class="loading-spinner" aria-hidden="true"></div><p>Loading polls...</p></div>';
+
+    try {
+        const response = await fetch('/platform/polls/api/polls', { credentials: 'same-origin' });
+        const data = await readJsonResponse(response, 'Failed to load polls');
+        polls = Array.isArray(data.polls) ? data.polls : [];
+        polls.forEach(poll => {
+            if (poll.userVoteOptionId) userVotes[poll.id] = poll.userVoteOptionId;
         });
+        renderPolls();
+    } catch (error) {
+        container.innerHTML = '<div class="empty-state" style="grid-column:1/-1"><div class="empty-state-icon" aria-hidden="true"><i class="fas fa-circle-exclamation"></i></div><div class="empty-state-text">Polls are unavailable right now</div><p>Try again after the service is available.</p></div>';
+        showPageStatus(error.message || 'Failed to load polls', 'error');
+    } finally {
+        container.setAttribute('aria-busy', 'false');
+    }
 }
 
 function renderPolls() {
     const container = document.getElementById('pollsContainer');
-    
-    let filtered = polls;
-    if (currentFilter !== 'all') {
-        filtered = polls.filter(p => p.type === currentFilter);
-    }
+    const filtered = currentFilter === 'all' ? polls : polls.filter(poll => poll.type === currentFilter);
+    container.setAttribute('aria-busy', 'false');
 
     if (filtered.length === 0) {
-        container.innerHTML = '<div class="empty-state" style="grid-column: 1/-1;"><div class="empty-state-icon">📊</div><div class="empty-state-text">No polls yet</div><p>Check back soon for community votes!</p></div>';
+        container.innerHTML = '<div class="empty-state" style="grid-column:1/-1"><div class="empty-state-icon" aria-hidden="true"><i class="fas fa-chart-pie"></i></div><div class="empty-state-text">No polls in this category</div><p>Check back later for a new community vote.</p></div>';
         return;
     }
 
-    container.innerHTML = filtered.map(poll => {
-        const totalVotes = poll.options.reduce((sum, opt) => sum + opt.votes, 0) || 1;
-        const maxVotes = Math.max(...poll.options.map(opt => opt.votes), 1);
+    const typeLabels = { feature: 'Feature request', removal: 'Removal vote', bug: 'Bug report' };
+    container.innerHTML = filtered.map((poll, pollIndex) => {
+        const options = Array.isArray(poll.options) ? poll.options : [];
+        const totalVotes = options.reduce((sum, option) => sum + (Number(option.votes) || 0), 0);
+        const maxVotes = Math.max(...options.map(option => Number(option.votes) || 0), 1);
+        const selectedOption = userVotes[poll.id] || poll.userVoteOptionId || '';
+        const hasVoted = Boolean(selectedOption || poll.userVoted);
+        const titleId = `poll-title-${pollIndex}`;
 
         return `
-            <div class="poll-card">
+            <article class="poll-card" aria-labelledby="${titleId}">
                 <div class="poll-header">
-                    <span class="poll-type-badge">${escapeHtml(poll.type)}</span>
-                    <div class="poll-title">${escapeHtml(poll.title)}</div>
-                    ${poll.description ? `<div class="poll-description">${escapeHtml(poll.description)}</div>` : ''}
+                    <span class="poll-type-badge">${escapeHtml(typeLabels[poll.type] || poll.type || 'Poll')}</span>
+                    <h2 class="poll-title" id="${titleId}">${escapeHtml(poll.title)}</h2>
+                    ${poll.description ? `<p class="poll-description">${escapeHtml(poll.description)}</p>` : ''}
                 </div>
-
                 <div class="poll-stats">
-                    <div class="poll-stat"><i class="fas fa-chart-bar"></i> ${totalVotes} votes</div>
-                    <div class="poll-stat"><i class="fas fa-clock"></i> ${formatDate(poll.created_at)}</div>
+                    <div class="poll-stat"><i class="fas fa-chart-bar" aria-hidden="true"></i> ${totalVotes} ${totalVotes === 1 ? 'vote' : 'votes'}</div>
+                    <div class="poll-stat"><i class="fas fa-clock" aria-hidden="true"></i> ${escapeHtml(formatDate(poll.created_at))}</div>
                 </div>
-
-                <div class="poll-options">
-                    ${poll.options.map(opt => {
-                        const percent = totalVotes > 0 ? Math.round((opt.votes / totalVotes) * 100) : 0;
-                        const barWidth = totalVotes > 0 ? ((opt.votes / maxVotes) * 100) : 0;
-                        const isVoted = userVotes[poll.id] === opt.id;
-                        
+                <div class="poll-options" aria-label="Voting options for ${escapeHtml(poll.title)}">
+                    ${options.map(option => {
+                        const votes = Number(option.votes) || 0;
+                        const percent = totalVotes > 0 ? Math.round((votes / totalVotes) * 100) : 0;
+                        const barWidth = totalVotes > 0 ? (votes / maxVotes) * 100 : 0;
+                        const isVoted = selectedOption === option.id;
                         return `
-                            <div class="poll-option ${isVoted ? 'voted' : ''}" onclick="voteOnPoll('${poll.id}', '${opt.id}')">
-                                <div class="poll-option-bar" style="width: ${barWidth}%;"></div>
-                                <div class="poll-option-content">
-                                    <div class="poll-option-text">
-                                        ${isVoted ? '<i class="fas fa-check"></i> ' : ''}
-                                        ${escapeHtml(opt.option_text)}
-                                    </div>
-                                    <div class="poll-option-votes">
-                                        <span class="poll-option-percent">${percent}%</span>
-                                        <span>${opt.votes}</span>
-                                    </div>
-                                </div>
-                            </div>
-                        `;
+                            <button type="button" class="poll-option ${isVoted ? 'voted' : ''}" data-poll-id="${escapeHtml(poll.id)}" data-option-id="${escapeHtml(option.id)}" aria-pressed="${isVoted}" ${hasVoted ? 'disabled' : ''}>
+                                <span class="poll-option-bar" style="width:${barWidth}%" aria-hidden="true"></span>
+                                <span class="poll-option-content">
+                                    <span class="poll-option-text">${isVoted ? '<i class="fas fa-check" aria-hidden="true"></i> ' : ''}${escapeHtml(option.option_text)}</span>
+                                    <span class="poll-option-votes"><span class="poll-option-percent">${percent}%</span><span>${votes}</span></span>
+                                </span>
+                            </button>`;
                     }).join('')}
                 </div>
-            </div>
-        `;
+            </article>`;
     }).join('');
 }
 
-function voteOnPoll(pollId, optionId) {
+async function voteOnPoll(pollId, optionId, optionButton) {
+    if (!pollId || !optionId) return;
     if (userVotes[pollId]) {
-        alert('You have already voted on this poll');
+        showPageStatus('You have already voted on this poll.', 'error');
         return;
     }
 
-    fetch(`/platform/polls/api/polls/${pollId}/vote`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ optionId })
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.success) {
-            userVotes[pollId] = optionId;
-            loadPolls();
-        } else {
-            alert(data.error || 'Failed to vote');
-        }
-    })
-    .catch(err => {
-        console.error('Vote error:', err);
-        alert('Failed to record vote');
-    });
+    optionButton.disabled = true;
+    optionButton.setAttribute('aria-busy', 'true');
+    try {
+        const response = await fetch(`/platform/polls/api/polls/${encodeURIComponent(pollId)}/vote`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': getCookie('_csrf_token'),
+            },
+            body: JSON.stringify({ optionId })
+        });
+        await readJsonResponse(response, 'Failed to record vote');
+        userVotes[pollId] = optionId;
+        showPageStatus('Your vote was recorded.', 'success');
+        await loadPolls();
+    } catch (error) {
+        optionButton.disabled = false;
+        showPageStatus(error.message || 'Failed to record vote', 'error');
+    } finally {
+        optionButton.removeAttribute('aria-busy');
+    }
 }
 
 function openPollModal() {
-    document.getElementById('createPollModal').classList.add('active');
+    const modal = document.getElementById('createPollModal');
+    if (!modal) return;
+    lastModalFocus = document.activeElement;
+    showFormStatus('');
+    modal.hidden = false;
+    modal.classList.add('active');
+    document.body.style.overflow = 'hidden';
+    document.querySelector('main')?.setAttribute('inert', '');
+    document.querySelector('nav')?.setAttribute('inert', '');
+    requestAnimationFrame(() => document.getElementById('pollTitle')?.focus());
 }
 
 function closePollModal() {
-    document.getElementById('createPollModal').classList.remove('active');
-    document.getElementById('createPollForm').reset();
-    const container = document.getElementById('pollOptionsContainer');
-    while (container.children.length > 2) {
-        container.removeChild(container.lastChild);
+    const modal = document.getElementById('createPollModal');
+    if (!modal || modal.hidden) return;
+    modal.classList.remove('active');
+    modal.hidden = true;
+    document.body.style.overflow = '';
+    document.querySelector('main')?.removeAttribute('inert');
+    document.querySelector('nav')?.removeAttribute('inert');
+    document.getElementById('createPollForm')?.reset();
+    resetPollOptions();
+    showFormStatus('');
+    if (lastModalFocus instanceof HTMLElement && document.contains(lastModalFocus)) lastModalFocus.focus();
+    lastModalFocus = null;
+}
+
+function trapModalFocus(event) {
+    if (event.key === 'Escape') {
+        event.preventDefault();
+        closePollModal();
+        return;
     }
+    if (event.key !== 'Tab') return;
+    const dialog = document.querySelector('#createPollModal [role="dialog"]');
+    const focusable = dialog ? Array.from(dialog.querySelectorAll(focusableSelector)).filter(element => element.offsetParent !== null) : [];
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+function resetPollOptions() {
+    const container = document.getElementById('pollOptionsContainer');
+    if (!container) return;
+    Array.from(container.querySelectorAll('input')).slice(2).forEach(input => {
+        container.querySelector(`label[for="${input.id}"]`)?.remove();
+        input.remove();
+    });
+    updateOptionControl();
 }
 
 function addPollOption() {
     const container = document.getElementById('pollOptionsContainer');
+    if (!container) return;
+    const count = container.querySelectorAll('input').length;
+    if (count >= MAX_POLL_OPTIONS) return;
+    const optionNumber = count + 1;
+    const inputId = `pollOption${optionNumber}`;
+    const label = document.createElement('label');
+    label.className = 'sr-only';
+    label.htmlFor = inputId;
+    label.textContent = `Poll option ${optionNumber}`;
     const input = document.createElement('input');
     input.type = 'text';
-    input.placeholder = `Option ${container.children.length + 1}`;
+    input.id = inputId;
+    input.placeholder = `Option ${optionNumber}`;
+    input.maxLength = 200;
     input.required = true;
-    container.appendChild(input);
+    container.append(label, input);
+    updateOptionControl();
+    input.focus();
+}
+
+function updateOptionControl() {
+    const count = document.querySelectorAll('#pollOptionsContainer input').length;
+    const addButton = document.getElementById('addOptionBtn');
+    if (addButton) addButton.disabled = count >= MAX_POLL_OPTIONS;
 }
 
 async function createPoll() {
-    const title = document.getElementById('pollTitle').value;
-    const description = document.getElementById('pollDescription').value;
-    const type = document.getElementById('pollType').value;
-    const optionInputs = document.querySelectorAll('#pollOptionsContainer input');
-    const options = Array.from(optionInputs).map(inp => inp.value).filter(v => v.trim());
+    const titleInput = document.getElementById('pollTitle');
+    const descriptionInput = document.getElementById('pollDescription');
+    const typeInput = document.getElementById('pollType');
+    const submitButton = document.getElementById('submitPollBtn');
+    const title = titleInput.value.trim();
+    const description = descriptionInput.value.trim();
+    const type = typeInput.value;
+    const options = Array.from(document.querySelectorAll('#pollOptionsContainer input')).map(input => input.value.trim()).filter(Boolean);
 
     if (!title || options.length < 2) {
-        alert('Poll must have a title and at least 2 options');
+        showFormStatus('Enter a title and at least two poll options.', 'error');
+        (!title ? titleInput : document.querySelector('#pollOptionsContainer input:invalid'))?.focus();
         return;
     }
 
+    submitButton.disabled = true;
+    submitButton.setAttribute('aria-busy', 'true');
+    showFormStatus('Creating poll...');
     try {
         const response = await fetch('/platform/polls/api/polls', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title, description, type, options })
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': getCookie('csrf_token'),
+            },
+            body: JSON.stringify({ title, description, type, options, confirm: true })
         });
-
-        const data = await response.json();
-        if (data.success) {
-            closePollModal();
-            loadPolls();
-            alert('Poll created successfully!');
-        } else {
-            alert(data.error || 'Failed to create poll');
-        }
-    } catch (err) {
-        console.error('Create poll error:', err);
-        alert('Failed to create poll');
-    }
-}
-
-function formatDate(dateStr) {
-    const date = new Date(dateStr);
-    const now = new Date();
-    const diff = now - date;
-    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-    
-    if (days === 0) return 'Today';
-    if (days === 1) return 'Yesterday';
-    if (days < 7) return `${days}d ago`;
-    if (days < 30) return `${Math.floor(days/7)}w ago`;
-    return `${Math.floor(days/30)}mo ago`;
-}
-
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
-// Close modal on background click
-document.getElementById('createPollModal')?.addEventListener('click', function(e) {
-    if (e.target === this) {
+        await readJsonResponse(response, 'Failed to create poll');
         closePollModal();
+        showPageStatus('Poll created successfully.', 'success');
+        await loadPolls();
+    } catch (error) {
+        showFormStatus(error.message || 'Failed to create poll', 'error');
+    } finally {
+        submitButton.disabled = false;
+        submitButton.removeAttribute('aria-busy');
     }
-});
+}
+
+function formatDate(dateValue) {
+    const timestamp = new Date(dateValue).getTime();
+    if (!Number.isFinite(timestamp)) return 'Date unavailable';
+    const days = Math.floor((Date.now() - timestamp) / 86400000);
+    const formatter = new Intl.RelativeTimeFormat(document.documentElement.lang || 'en', { numeric: 'auto' });
+    if (days < 7) return formatter.format(-days, 'day');
+    if (days < 30) return formatter.format(-Math.floor(days / 7), 'week');
+    return formatter.format(-Math.floor(days / 30), 'month');
+}
+
+function escapeHtml(value) {
+    const element = document.createElement('div');
+    element.textContent = String(value ?? '');
+    return element.innerHTML;
+}
 </script>
 <script src="/platform/static/js/site-fx.js"></script>
 

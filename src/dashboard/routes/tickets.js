@@ -32,6 +32,11 @@ function calcDeadline(settings, severity, field) {
 module.exports = function(dashboard) {
     const { bot, db, authMiddleware, requireGuildAccess, checkPermission, validateCSRF } = dashboard;
     const t = bot.i18n?.t?.bind(bot.i18n) || ((key) => key);
+    const sendTicketLog = async (guildId, data) => {
+        const guild = bot.client?.guilds?.cache?.get(String(guildId)) || bot.guilds?.cache?.get(String(guildId));
+        if (!guild || !bot.discordLogger) return;
+        await bot.discordLogger.logTicket(guild, data).catch(() => {});
+    };
 
     /**
      * GET /api/guilds/:guildId/tickets
@@ -233,6 +238,13 @@ module.exports = function(dashboard) {
                 ticketId,
                 changes: req.body
             });
+            await sendTicketLog(guildId, {
+                event: 'ticket_updated',
+                ticketId,
+                staffId: req.user.userId,
+                status: status || ticket.status,
+                details: `Updated fields: ${Object.keys(req.body || {}).filter(key => key !== 'notes').join(', ') || 'ticket record'}`
+            });
 
             res.json({ success: true, message: t('dashboard.tickets.updated') });
         } catch (error) {
@@ -306,6 +318,15 @@ module.exports = function(dashboard) {
                 ticketId,
                 reason
             });
+            await sendTicketLog(guildId, {
+                event: 'ticket_closed',
+                ticketId,
+                userId: ticket.user_id,
+                staffId: req.user.userId,
+                channelId: ticket.channel_id,
+                status: 'Closed',
+                reason
+            });
 
             res.json({ 
                 success: true, 
@@ -350,6 +371,14 @@ module.exports = function(dashboard) {
 
             // Log the action
             await dashboard.logAction(guildId, req.user.userId, 'TICKET_REOPEN', { ticketId });
+            await sendTicketLog(guildId, {
+                event: 'ticket_reopened',
+                ticketId,
+                userId: ticket.user_id,
+                staffId: req.user.userId,
+                channelId: ticket.channel_id,
+                status: 'Open'
+            });
 
             res.json({ success: true, message: t('dashboard.tickets.reopened') });
         } catch (error) {
@@ -388,6 +417,13 @@ module.exports = function(dashboard) {
 
             // Log the action
             await dashboard.logAction(guildId, req.user.userId, 'TICKET_DELETE', { ticketId });
+            await sendTicketLog(guildId, {
+                event: 'ticket_deleted',
+                ticketId,
+                userId: ticket.user_id,
+                staffId: req.user.userId,
+                status: 'Deleted'
+            });
 
             res.json({ success: true, message: t('dashboard.tickets.deleted') });
         } catch (error) {
@@ -832,6 +868,14 @@ module.exports = function(dashboard) {
                 ticketId,
                 assigneeId: assigneeId || req.user.userId
             });
+            await sendTicketLog(guildId, {
+                event: 'ticket_claimed',
+                ticketId,
+                userId: ticket.user_id,
+                staffId: assigneeId || req.user.userId,
+                channelId: ticket.channel_id,
+                status: 'Claimed'
+            });
 
             res.json({ success: true, message: 'Ticket assigned successfully' });
         } catch (error) {
@@ -925,6 +969,13 @@ module.exports = function(dashboard) {
                 `UPDATE tickets SET notes = ?, updated_at = ? WHERE id = ? AND guild_id = ?`,
                 [JSON.stringify(existingNotes), new Date().toISOString(), ticketId, guildId]
             );
+            await sendTicketLog(guildId, {
+                event: 'ticket_staff_note_added',
+                ticketId,
+                staffId: req.user.userId,
+                status: 'Open',
+                details: 'An internal staff note was added. Note content is not included in Discord logs.'
+            });
 
             res.json({ success: true, message: 'Note added' });
         } catch (error) {

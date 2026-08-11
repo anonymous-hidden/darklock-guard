@@ -8,6 +8,9 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const path = require('path');
 const fs = require('fs');
+const { safeReadJSON } = require('../utils/security');
+
+const DATA_DIR = process.env.DATA_PATH || path.join(__dirname, '../data');
 
 // Database
 const db = require('../utils/database');

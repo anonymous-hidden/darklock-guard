@@ -6,6 +6,8 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const adminMiddleware = require('../../admin-v4/middleware');
+const { buildStructuredLogEvent, sanitizeForLog } = require('../../../src/security/LogSanitizer');
 
 // Database
 const db = require('../../utils/database');
@@ -13,69 +15,27 @@ const db = require('../../utils/database');
 // Email service
 const emailService = require('../../utils/email');
 
-/**
- * Admin authentication middleware
- */
-async function requireAdmin(req, res, next) {
-    try {
-        const jwt = require('jsonwebtoken');
-        const { requireEnv } = require('../../utils/env-validator');
-        
-        const token = req.cookies?.admin_token;
-        
-        // Check if this is an API request (JSON)
-        const isApiRequest = req.xhr || 
-            req.headers.accept?.includes('application/json') ||
-            req.headers['content-type']?.includes('application/json') ||
-            req.path.startsWith('/api/');
-        
-        if (!token) {
-            if (isApiRequest) {
-                return res.status(401).json({
-                    success: false,
-                    error: 'Authentication required'
-                });
-            }
-            return res.redirect('/signin');
-        }
-        
-        // Use the same secret as admin-auth.js
-        const ADMIN_JWT_SECRET = requireEnv('ADMIN_JWT_SECRET');
-        const decoded = jwt.verify(token, ADMIN_JWT_SECRET);
-        
-        // For admin JWTs, the payload has adminId and role
-        if (!decoded.adminId || decoded.type !== 'admin') {
-            if (isApiRequest) {
-                return res.status(403).json({
-                    success: false,
-                    error: 'Invalid token type'
-                });
-            }
-            return res.redirect('/signin');
-        }
-        
-        req.user = decoded;
-        req.adminUser = { id: decoded.adminId, email: decoded.email, role: decoded.role };
-        next();
-    } catch (err) {
-        console.error('[Admin Updates] Auth error:', err);
-        res.clearCookie('admin_token');
-        
-        // Check if this is an API request
-        const isApiRequest = req.xhr || 
-            req.headers.accept?.includes('application/json') ||
-            req.headers['content-type']?.includes('application/json') ||
-            req.path.startsWith('/api/');
-        
-        if (isApiRequest) {
-            return res.status(401).json({
-                success: false,
-                error: 'Authentication failed'
-            });
-        }
-        return res.redirect('/signin');
-    }
+function attachLegacyAdminContext(req, _res, next) {
+    req.user = { id: req.admin.id, username: req.admin.name };
+    req.adminUser = req.admin;
+    next();
 }
+
+function writeUpdateLog(level, event, fields = {}) {
+    const method = typeof console[level] === 'function' ? level : 'log';
+    console[method](JSON.stringify(buildStructuredLogEvent(event, fields)));
+}
+
+const requireAdmin = [
+    adminMiddleware.attachRequestContext,
+    adminMiddleware.requireAuth,
+    adminMiddleware.requirePermission('platform_updates'),
+    adminMiddleware.apiLimiter,
+    adminMiddleware.setCSRFCookie,
+    adminMiddleware.requireCSRF,
+    attachLegacyAdminContext,
+    adminMiddleware.auditLog('platform_updates')
+];
 
 /**
  * Validate semantic version format
@@ -158,14 +118,16 @@ router.post('/admin/updates', requireAdmin, async (req, res) => {
             version: version.trim(),
             type,
             content: content.trim(),
-            createdBy: req.user.userId
+            createdByAdmin: req.admin.id
         });
         
-        console.log(`[Admin Updates] New update created: v${version} by ${req.user.username}`);
+        writeUpdateLog('log', 'admin.platform_update.created', { version });
         
         // Send emails to opted-in users (async, non-blocking)
         sendUpdateEmails(newUpdate)
-            .catch(err => console.error('[Admin Updates] Failed to send emails:', err));
+            .catch(err => writeUpdateLog('error', 'admin.platform_update.notifications_failed', {
+                error: sanitizeForLog(err)
+            }));
         
         res.json({
             success: true,
@@ -174,7 +136,7 @@ router.post('/admin/updates', requireAdmin, async (req, res) => {
         });
         
     } catch (err) {
-        console.error('[Admin Updates] Create update error:', err);
+        writeUpdateLog('error', 'admin.platform_update.create_failed', { error: sanitizeForLog(err) });
         res.status(500).json({
             success: false,
             error: 'Failed to create update'
@@ -197,16 +159,16 @@ async function sendUpdateEmails(update) {
         console.log(`[Admin Updates] Sending update emails to ${users.length} users...`);
         
         // Send emails (could be batched or queued in production)
-        const emailPromises = users.map(user => 
+        const results = await Promise.allSettled(users.map((user) => (
             emailService.sendUpdateEmail(user.email, user.username, update)
-                .catch(err => console.error(`[Admin Updates] Failed to send to ${user.email}:`, err))
-        );
-        
-        await Promise.allSettled(emailPromises);
-        
-        console.log('[Admin Updates] Update emails sent');
+        )));
+        const failedCount = results.filter((result) => result.status === 'rejected').length;
+        writeUpdateLog(failedCount ? 'warn' : 'log', 'admin.platform_update.notifications_finished', {
+            recipientCount: users.length,
+            failedCount,
+        });
     } catch (err) {
-        console.error('[Admin Updates] Email dispatch error:', err);
+        writeUpdateLog('error', 'admin.platform_update.notifications_failed', { error: sanitizeForLog(err) });
     }
 }
 
@@ -222,7 +184,7 @@ router.get('/admin/updates', requireAdmin, async (req, res) => {
             updates: updates || []
         });
     } catch (err) {
-        console.error('[Admin Updates] Get updates error:', err);
+        writeUpdateLog('error', 'admin.platform_update.list_failed', { error: sanitizeForLog(err) });
         res.status(500).json({
             success: false,
             error: 'Failed to load updates'
@@ -292,7 +254,7 @@ router.put('/admin/updates/:id', requireAdmin, async (req, res) => {
             content: content.trim()
         });
         
-        console.log(`[Admin Updates] Update edited: v${version} (${id}) by ${req.user.username || req.adminUser.email}`);
+        writeUpdateLog('log', 'admin.platform_update.edited', { version });
         
         res.json({
             success: true,
@@ -301,7 +263,7 @@ router.put('/admin/updates/:id', requireAdmin, async (req, res) => {
         });
         
     } catch (err) {
-        console.error('[Admin Updates] Update update error:', err);
+        writeUpdateLog('error', 'admin.platform_update.edit_failed', { error: sanitizeForLog(err) });
         res.status(500).json({
             success: false,
             error: 'Failed to update update'
@@ -312,7 +274,7 @@ router.put('/admin/updates/:id', requireAdmin, async (req, res) => {
 /**
  * DELETE /admin/updates/:id - Delete an update (admin only)
  */
-router.delete('/admin/updates/:id', requireAdmin, async (req, res) => {
+router.delete('/admin/updates/:id', requireAdmin, adminMiddleware.ownerOrCoowner, adminMiddleware.sensitiveActionLimiter, adminMiddleware.requireConfirmation, async (req, res) => {
     try {
         const { id } = req.params;
 
@@ -328,7 +290,7 @@ router.delete('/admin/updates/:id', requireAdmin, async (req, res) => {
         // Delete the update
         await db.deleteUpdate(id);
         
-        console.log(`[Admin Updates] Update deleted: v${existingUpdate.version} (${id}) by ${req.user.username || req.adminUser.email}`);
+        writeUpdateLog('log', 'admin.platform_update.deleted', { version: existingUpdate.version });
         
         res.json({
             success: true,
@@ -336,7 +298,7 @@ router.delete('/admin/updates/:id', requireAdmin, async (req, res) => {
         });
         
     } catch (err) {
-        console.error('[Admin Updates] Delete update error:', err);
+        writeUpdateLog('error', 'admin.platform_update.delete_failed', { error: sanitizeForLog(err) });
         res.status(500).json({
             success: false,
             error: 'Failed to delete update'

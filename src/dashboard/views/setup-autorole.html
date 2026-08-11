@@ -189,6 +189,7 @@
     </style>
     <link rel="stylesheet" href="/css/darklock-fx.css">
     <script src="/js/darklock-fx.js" defer></script>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="setup-page">
     <nav class="setup-nav">
@@ -208,10 +209,10 @@
     <div class="setup-container">
             <!-- Tabs -->
             <div class="tabs">
-                <button class="tab active" onclick="switchTab('autorole')">
+                <button class="tab active" onclick="switchTab(event, 'autorole')">
                     <i class="fas fa-user-plus"></i> Auto-Role
                 </button>
-                <button class="tab" onclick="switchTab('reaction')">
+                <button class="tab" onclick="switchTab(event, 'reaction')">
                     <i class="fas fa-smile"></i> Reaction Roles
                 </button>
             </div>
@@ -289,7 +290,7 @@
                     <div class="setup-card-content">
                         <div class="form-group">
                             <label for="autoroleDelay">Assignment Delay (seconds)</label>
-                            <input type="number" id="autoroleDelay" class="form-control" min="0" placeholder="0">
+                            <input type="number" id="autoroleDelay" class="form-control" min="0" max="300" step="1" value="0">
                             <small class="form-text">Delay before assigning roles (0 = instant)</small>
                         </div>
                     </div>
@@ -412,12 +413,18 @@
         let autoroles = [];
         let reactionRoles = [];
 
-        function switchTab(tab) {
+        function switchTab(clickEvent, tab) {
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-            
-            event.target.closest('.tab').classList.add('active');
+
+            clickEvent.currentTarget.classList.add('active');
             document.getElementById(tab + 'Tab').classList.add('active');
+        }
+
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>'"]/g, character => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
+            }[character]));
         }
 
         // Load roles and channels
@@ -436,8 +443,15 @@
                     
                     roles.forEach(role => {
                         if (role.name !== '@everyone') {
-                            autoroleSelect.add(new Option(role.name, role.id));
-                            reactionRoleSelect.add(new Option(role.name, role.id));
+                            const warning = role.disabledReason || role.warning;
+                            const label = warning ? `${role.name} - ${warning}` : role.name;
+                            const autoroleOption = new Option(label, role.id);
+                            const reactionOption = new Option(label, role.id);
+                            const unavailable = role.botCanManage === false || role.manageable === false || role.managed;
+                            autoroleOption.disabled = unavailable;
+                            reactionOption.disabled = unavailable;
+                            autoroleSelect.add(autoroleOption);
+                            reactionRoleSelect.add(reactionOption);
                         }
                     });
                 }
@@ -449,7 +463,10 @@
                     const channelSelect = document.getElementById('reactionChannel');
                     
                     channels.forEach(channel => {
-                        channelSelect.add(new Option('#' + channel.name, channel.id));
+                        const warning = channel.disabledReason || channel.warning;
+                        const option = new Option(`#${channel.name}${warning ? ` - ${warning}` : ''}`, channel.id);
+                        option.disabled = channel.botCanSend === false || channel.canSend === false || channel.selectable === false;
+                        channelSelect.add(option);
                     });
                 }
             } catch (error) {
@@ -471,7 +488,7 @@
                     // Auto-role settings
                     document.getElementById('autoroleEnabled').checked = data.autorole_enabled || false;
                     document.getElementById('botAutorole').checked = data.bot_autorole || false;
-                    document.getElementById('autoroleDelay').value = data.autorole_delay || 0;
+                    document.getElementById('autoroleDelay').value = data.autorole_delay_seconds ?? data.autorole_delay ?? 0;
                     
                     // Parse autoroles if stored as JSON string
                     let autorolesData = data.autoroles || [];
@@ -516,7 +533,7 @@
                     <div class="role-item">
                         <div class="role-item-info">
                             <div class="role-color" style="background-color: ${role.color || '#99AAB5'};"></div>
-                            <span>${role.name}</span>
+                            <span>${escapeHtml(role.name)}</span>
                         </div>
                         <button class="btn-remove" onclick="removeAutorole(${index})">
                             <i class="fas fa-times"></i> Remove
@@ -539,9 +556,9 @@
                 
                 return `
                     <div class="reaction-role-item">
-                        <div class="emoji-display">${rr.emoji}</div>
+                        <div class="emoji-display">${escapeHtml(rr.emoji)}</div>
                         <div style="flex: 1;">
-                            <div style="font-weight: 500;">${role.name}</div>
+                            <div style="font-weight: 500;">${escapeHtml(role.name)}</div>
                         </div>
                         <button class="btn-remove" onclick="removeReactionRole(${index})">
                             <i class="fas fa-times"></i>
@@ -613,7 +630,8 @@
                 const settings = {
                     autorole_enabled: document.getElementById('autoroleEnabled').checked,
                     bot_autorole: document.getElementById('botAutorole').checked,
-                    autorole_delay: parseInt(document.getElementById('autoroleDelay').value) || 0,
+                    autorole_delay_seconds: Number.parseInt(document.getElementById('autoroleDelay').value, 10) || 0,
+                    autorole_bypass_bots: !document.getElementById('botAutorole').checked,
                     autoroles: autoroles,
                     reaction_roles_enabled: document.getElementById('reactionRolesEnabled').checked,
                     reaction_channel: document.getElementById('reactionChannel').value,

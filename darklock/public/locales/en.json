@@ -377,5 +377,134 @@
     "getStarted": "Get Started",
     "addDarklock": "Add Darklock",
     "backToPlatform": "Back to Platform"
+  },
+  "publicContent": {
+    "platformHome": {
+      "heroBadge": "Darklock Platform",
+      "heroTitle": "Welcome to Darklock.",
+      "heroLead": "Darklock is a security platform for Discord communities and the people who run them. It watches for raids, spam, and phishing in real time, and gives admins and moderators one place to see what's happening and act on it.",
+      "addToDiscord": "Add to Discord",
+      "seeRidgeline": "See Ridgeline",
+      "aboutBadge": "About Darklock",
+      "aboutTitle": "Built to keep communities safe.",
+      "aboutText": "Darklock started as a Discord moderation bot built to stop raids and spam without making moderators do extra work. It's grown into a small security platform, but the goal hasn't changed: give server owners real protection and clear answers, with setup that takes minutes instead of a manual. Ridgeline, our upcoming messaging app, is the next step in that same direction.",
+      "availableNow": "Available now",
+      "comingSoon": "Coming soon",
+      "learnMore": "Learn More",
+      "botDesc": "A free Discord moderation bot that watches for raids, spam, and phishing in real time, giving your team clear logs and a setup that takes minutes, not a manual.",
+      "ridgelineDesc": "Our upcoming secure messaging app, built for teams and communities who want private, encrypted communication without compromise.",
+      "mapBadge": "Website Map",
+      "mapTitle": "Every corner of Darklock, mapped.",
+      "mapSub": "A live route map of the public site, platform, account area, and public APIs. Click any node to jump straight there."
+    },
+    "site": {
+      "heroEyebrow": "Discord security and moderation",
+      "heroTitle": "Protect your Discord server without making moderation harder.",
+      "heroLede": "Darklock helps server owners stop raids, manage moderation, verify members, review incidents, and control settings from one dashboard.",
+      "addDarklock": "Add Darklock",
+      "openDashboard": "Open Dashboard",
+      "note1": "Reviewable enforcement",
+      "note2": "Per server controls",
+      "note3": "Clear audit history",
+      "proof1": "Raid and spam protection",
+      "proof2": "Moderation and logging",
+      "proof3": "Verification and member safety",
+      "proof4": "Tickets and appeals",
+      "footerTagline": "Security and moderation tools for Discord communities.",
+      "footerProductHeading": "Product",
+      "footerPlatformHeading": "Platform",
+      "footerPlatformHome": "Platform home",
+      "footerDownloads": "Downloads",
+      "footerHelpHeading": "Help",
+      "footerDocumentation": "Documentation",
+      "footerReportBug": "Report a bug",
+      "footerLegalHeading": "Legal",
+      "footerPrivacy": "Privacy",
+      "footerTerms": "Terms",
+      "footerTrademark": "Discord is a trademark of Discord Inc. Darklock is not affiliated with Discord Inc."
+    },
+    "footer": {
+      "tagline": "Security for digital communities, web applications, and the infrastructure behind them.",
+      "platformHeading": "Platform",
+      "applications": "Applications",
+      "discordBot": "Discord Bot",
+      "ridgeline": "Ridgeline",
+      "resourcesHeading": "Resources",
+      "documentation": "Documentation",
+      "platformUpdates": "Platform Updates",
+      "systemStatus": "System Status",
+      "reportBug": "Report a Bug",
+      "legalHeading": "Legal",
+      "privacyPolicy": "Privacy Policy",
+      "termsOfService": "Terms of Service",
+      "security": "Security",
+      "copyright": "© 2026 Darklock. All rights reserved."
+    },
+    "docs": {
+      "title": "Documentation",
+      "lead": "Everything you need to get started with Darklock. From initial setup to advanced configuration, this guide covers the full platform."
+    },
+    "downloads": {
+      "title": "Downloads",
+      "lead": "Desktop and mobile apps for the Darklock ecosystem. All apps are free."
+    },
+    "legal": {
+      "privacyTitle": "Privacy Policy",
+      "termsTitle": "Terms of Service",
+      "securityTitle": "Security",
+      "securityLead": "How we protect your data and keep the platform safe."
+    },
+    "ridgeline": {
+      "badge": "Private beta",
+      "title": "Private messaging that feels like your own.",
+      "lead": "Ridgeline combines private conversations, custom profiles, media sharing, and personal appearance settings in one focused messaging app.",
+      "viewDownloads": "View Downloads",
+      "exploreFeatures": "Explore Features",
+      "point1": "Desktop focused",
+      "point2": "Personal appearance controls",
+      "point3": "Reviewable device access"
+    },
+    "status": {
+      "kicker": "Live Infrastructure Telemetry",
+      "title": "Darklock Platform Status",
+      "lead": "Real-time service state, endpoint checks, and health diagnostics.",
+      "liveChecks": "Live Endpoint Checks",
+      "uptimePattern": "90-Day Uptime Pattern",
+      "platformServices": "Platform Services",
+      "announcements": "Announcements and Incidents",
+      "footerNote": "Status data updates automatically every 12 seconds using live platform APIs."
+    },
+    "siteSecondary": {
+      "footer": {
+        "tagline": "Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals \u2014 from one dashboard.",
+        "productHeading": "Product",
+        "features": "Features",
+        "pricing": "Pricing",
+        "addBot": "Add Bot",
+        "resourcesHeading": "Resources",
+        "documentation": "Documentation",
+        "bugReports": "Bug Reports",
+        "sitemap": "Sitemap",
+        "communityHeading": "Community",
+        "supportServer": "Support Server",
+        "addToDiscord": "Add to Discord",
+        "legalHeading": "Legal",
+        "privacy": "Privacy",
+        "terms": "Terms",
+        "notAffiliated": "Not affiliated with Discord Inc."
+      },
+      "pages": {
+        "features": { "kicker": "Features", "title": "Everything Darklock does", "lead": "Layered security, clean moderation tools and the ability to run every server you own as one network. Enable what you need \u2014 each system works on its own." },
+        "pricing": { "kicker": "Pricing", "title": "Start free. Upgrade when it matters.", "lead": "Core protection costs nothing, forever. Pro hardens a single server with anti-nuke, backups and advanced tooling. Enterprise covers every server you own or manage \u2014 and gets new features first." },
+        "documentation": { "kicker": "Documentation", "title": "Darklock docs", "lead": "Everything you need to set up, configure and run Darklock. For the full in-app command reference, use /help in your server." },
+        "bugReports": { "kicker": "Bug Reports", "title": "Report a bug", "lead": "Every report is reviewed by the team. The more detail you give \u2014 especially steps to reproduce \u2014 the faster we can fix it." },
+        "support": { "kicker": "Support", "title": "How can we help?", "lead": "Pick the channel that fits. For most questions, the support server is the fastest answer." },
+        "sitemap": { "kicker": "Sitemap", "title": "Every page, one place", "lead": "All public pages across the Darklock bot site, the platform and account areas." },
+        "addBot": { "kicker": "Add Bot", "title": "Up and running in about a minute", "lead": "Invite Darklock, run one command, and your server is protected with safe defaults. Fine-tune anything later from the dashboard.", "cta": "Add Darklock to Discord" },
+        "privacy": { "kicker": "Legal", "title": "Privacy Policy" },
+        "terms": { "kicker": "Legal", "title": "Terms of Service" },
+        "security": { "kicker": "Security", "title": "How Darklock protects your data", "lead": "A security product has to hold itself to the standard it enforces. Here's how we build, run and monitor Darklock." }
+      }
+    }
   }
 }

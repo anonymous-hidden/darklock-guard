@@ -55,13 +55,14 @@ module.exports = {
                 // Log to bot_logs for dashboard Logs & Audit Trail page
                 if (bot?.logger) {
                     await bot.logger.logSecurityEvent({
-                        eventType: 'modnote_add',
+                        eventType: 'mod_note_added',
                         guildId: interaction.guild.id,
                         moderatorId: interaction.user.id,
                         moderatorTag: interaction.user.username,
                         targetId: user.id,
                         targetTag: user.username,
-                        details: { notePreview: note.substring(0, 50) + (note.length > 50 ? '...' : '') }
+                        reason: 'Moderator note added',
+                        details: {}
                     });
                 }
 
@@ -118,12 +119,27 @@ module.exports = {
             const noteId = interaction.options.getInteger('id');
 
             try {
+                const note = await bot.database.get(`
+                    SELECT user_id FROM mod_notes
+                    WHERE id = ? AND guild_id = ?
+                `, [noteId, interaction.guild.id]);
                 const result = await bot.database.run(`
                     DELETE FROM mod_notes
                     WHERE id = ? AND guild_id = ?
                 `, [noteId, interaction.guild.id]);
 
                 if (result.changes > 0) {
+                    if (bot?.logger) {
+                        await bot.logger.logSecurityEvent({
+                            eventType: 'mod_note_removed',
+                            guildId: interaction.guild.id,
+                            moderatorId: interaction.user.id,
+                            moderatorTag: interaction.user.username,
+                            targetId: note?.user_id || null,
+                            reason: `Moderator note #${noteId} removed`,
+                            details: { noteId }
+                        });
+                    }
                     await interaction.reply({
                         content: `✅ Note #${noteId} removed`,
                         ephemeral: true

@@ -59,18 +59,26 @@
         pendingPollTimer = setInterval(pollChallenge, 2500);
     }
 
+    function showPasswordAuth() {
+        rfidSection.hidden = true;
+        passwordSection.hidden = false;
+    }
+
+    function showRfidAuth() {
+        passwordSection.hidden = true;
+        rfidSection.hidden = false;
+    }
+
     showPasswordBtn.addEventListener('click', () => {
-        rfidSection.style.display = 'none';
-        passwordSection.style.display = 'block';
+        showPasswordAuth();
         authMethod.textContent = 'Password authentication';
         hideStatus();
         clearChallengePolling();
     });
 
     showRfidBtn.addEventListener('click', () => {
-        passwordSection.style.display = 'none';
-        rfidSection.style.display = 'block';
-        authMethod.textContent = 'Choose authentication method';
+        showRfidAuth();
+        authMethod.textContent = 'Secure admin authentication';
         hideStatus();
         clearChallengePolling();
     });
@@ -81,7 +89,7 @@
         passwordBtn.disabled = true;
         passwordBtn.classList.add('loading');
 
-        const email = document.getElementById('email').value;
+        const email = document.getElementById('email').value.trim();
         const password = document.getElementById('password').value;
 
         try {
@@ -97,18 +105,16 @@
             if (data.success && data.redirect) {
                 showStatus('Authentication successful! Redirecting...', 'success');
                 setTimeout(() => { window.location.href = data.redirect; }, 500);
-            } else if (data.success && data.rfidRequired && data.challengeId && data.challengeToken) {
+            } else if (data.success && data.rfidRequired && data.challengeId) {
                 pendingChallenge = {
                     challengeId: data.challengeId,
-                    challengeToken: data.challengeToken,
                     challengeExpiresAt: data.challengeExpiresAt,
                 };
 
                 showStatus('Password verified. Scan your RFID card now...', 'info');
                 authMethod.textContent = 'Password verified - waiting for RFID scan';
 
-                passwordSection.style.display = 'none';
-                rfidSection.style.display = 'block';
+                showRfidAuth();
 
                 startChallengePolling();
             } else {
@@ -129,7 +135,7 @@
                 const data = await res.json();
                 if (data.online) {
                     gwDot.className = 'dot online';
-                    gwStatus.textContent = 'Gateway online · ' + data.cards + ' card(s) registered';
+                    gwStatus.textContent = 'Gateway online - ' + data.cards + ' card(s) registered';
                     rfidBtn.disabled = false;
                     authMethod.textContent = 'RFID card or password';
                     return;
@@ -158,25 +164,27 @@
 
     async function handleRfidLogin() {
         hideStatus();
+
+        if (!pendingChallenge) {
+            showPasswordAuth();
+            authMethod.textContent = 'Password required before RFID verification';
+            showStatus('Enter your password to start hardware verification.', 'info');
+            document.getElementById('email').focus();
+            return;
+        }
+
         rfidBtn.disabled = true;
         rfidBtn.classList.add('loading');
 
         try {
-            if (!pendingChallenge) {
-                showStatus('Enter password first to create an RFID challenge.', 'error');
-                return;
-            }
+            const requestBody = { challengeId: pendingChallenge.challengeId };
+            showStatus('Completing RFID verification...', 'info');
 
-            showStatus('Waiting for RFID challenge approval...', 'info');
-
-            const response = await fetch('/signin/rfid', {
+            const response = await fetch('/signin/rfid/complete', {
                 method: 'POST',
                 headers: authHeaders(),
                 credentials: 'same-origin',
-                body: JSON.stringify({
-                    challengeId: pendingChallenge.challengeId,
-                    challengeToken: pendingChallenge.challengeToken
-                })
+                body: JSON.stringify(requestBody)
             });
 
             if (response.status === 202) {
@@ -216,8 +224,7 @@
             headers: authHeaders(),
             credentials: 'same-origin',
             body: JSON.stringify({
-                challengeId: pendingChallenge.challengeId,
-                challengeToken: pendingChallenge.challengeToken
+                challengeId: pendingChallenge.challengeId
             })
         });
 

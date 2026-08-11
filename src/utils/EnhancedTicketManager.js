@@ -352,15 +352,14 @@ class TicketManager {
                 }
             }
 
-            // Log ticket creation
-            if (config.log_channel_id) {
-                await this.logTicketAction(guild, 'created', {
-                    user,
-                    channel,
-                    category: categoryInfo.name,
-                    priority: categoryInfo.priority
-                });
-            }
+            // Route the real ticket event through the shared notification settings.
+            await this.logTicketAction(guild, 'created', {
+                ticketId,
+                user,
+                channel,
+                category: categoryInfo.name,
+                priority: categoryInfo.priority
+            });
 
             return { success: true, channel, ticketId };
         } catch (error) {
@@ -442,6 +441,43 @@ class TicketManager {
                 timeframe
             };
         }
+    }
+
+    async logTicketAction(guild, action, data = {}) {
+        if (this.bot.discordLogger) {
+            return this.bot.discordLogger.logTicket(guild, {
+                event: `ticket_${action}`,
+                title: `Ticket ${String(action).replace(/\b\w/g, char => char.toUpperCase())}`,
+                ticketId: data.ticketId,
+                user: data.user,
+                staff: data.staff,
+                channel: data.channel,
+                status: action,
+                reason: data.reason,
+                details: [data.category && `Category: ${data.category}`, data.priority && `Priority: ${data.priority}`]
+                    .filter(Boolean)
+                    .join('\n') || null
+            });
+        }
+
+        // Compatibility fallback for deployments where the central logger failed to initialize.
+        const config = await this.getConfig(guild.id).catch(() => null);
+        const channelId = config?.log_channel_id;
+        const logChannel = channelId ? guild.channels.cache.get(String(channelId)) : null;
+        if (!logChannel?.isTextBased?.()) return false;
+
+        const embed = new EmbedBuilder()
+            .setTitle(`Ticket ${String(action).replace(/\b\w/g, char => char.toUpperCase())}`)
+            .setColor('#5865c7')
+            .addFields(
+                { name: 'Ticket ID', value: data.ticketId ? `#${data.ticketId}` : 'Unknown', inline: true },
+                { name: 'User', value: data.user?.toString?.() || 'Unknown', inline: true },
+                { name: 'Channel', value: data.channel?.toString?.() || 'Unknown', inline: true }
+            )
+            .setFooter({ text: 'DarkLock Tickets' })
+            .setTimestamp();
+        await logChannel.send({ embeds: [embed] });
+        return true;
     }
 
     // Utility methods

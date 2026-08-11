@@ -278,7 +278,8 @@
         .good { color: var(--status-good); background: rgba(34, 197, 94, 0.11); }
         .warn { color: var(--status-warn); background: rgba(245, 158, 11, 0.11); }
         .bad  { color: var(--status-bad);  background: rgba(239, 68, 68, 0.11); }
-        .info { color: var(--status-info); background: rgba(129, 140, 248, 0.11); }
+        .info,
+        .unknown { color: var(--status-info); background: rgba(129, 140, 248, 0.11); }
 
         .mini {
             font-size: 0.73rem;
@@ -289,24 +290,26 @@
             margin-top: 1rem;
         }
 
-        .uptime-bar {
+        .snapshot-bar {
             display: grid;
-            grid-template-columns: repeat(90, 1fr);
-            gap: 2px;
+            grid-template-columns: repeat(auto-fit, minmax(14px, 1fr));
+            gap: 4px;
             background: rgba(255, 255, 255, 0.03);
             padding: 4px;
             border-radius: 10px;
         }
 
-        .uptime-day {
+        .snapshot-segment {
             height: 14px;
             border-radius: 3px;
-            background: var(--status-good);
             opacity: 0.88;
         }
 
-        .uptime-day.warn { background: var(--status-warn); }
-        .uptime-day.bad { background: var(--status-bad); }
+        .snapshot-segment.good { background: var(--status-good); }
+        .snapshot-segment.warn { background: var(--status-warn); }
+        .snapshot-segment.bad { background: var(--status-bad); }
+        .snapshot-segment.info,
+        .snapshot-segment.unknown { background: var(--status-info); }
 
         .legend {
             margin-top: 0.5rem;
@@ -357,6 +360,7 @@
     </style>
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <nav class="nav" id="mainNav">
         <div class="nav-inner">
             <a href="/platform" class="nav-brand">
@@ -374,12 +378,12 @@
         </div>
     </nav>
 
-    <main class="status-shell">
+    <main class="status-shell" id="main">
         <section class="status-hero reveal">
             <div class="hero-main">
-                <div class="hero-kicker"><span class="live-dot"></span> Live Infrastructure Telemetry</div>
-                <h1 class="hero-title" id="hero-title">Darklock Platform Status</h1>
-                <p class="hero-sub" id="hero-sub">Real-time service state, endpoint checks, and health diagnostics.</p>
+                <div class="hero-kicker"><span class="live-dot"></span> <span data-i18n="publicContent.status.kicker">Live Infrastructure Telemetry</span></div>
+                <h1 class="hero-title" id="hero-title" data-i18n="publicContent.status.title">Darklock Platform Status</h1>
+                <p class="hero-sub" id="hero-sub" data-i18n="publicContent.status.lead">Real-time service state, endpoint checks, and health diagnostics.</p>
             </div>
             <div class="hero-side">
                 <div class="hero-row"><span>Overall</span><strong id="overall-text">Checking...</strong></div>
@@ -418,27 +422,28 @@
 
         <section class="grid">
             <article class="panel reveal glow-track">
-                <h2>Live Endpoint Checks</h2>
+                <h2 data-i18n="publicContent.status.liveChecks">Live Endpoint Checks</h2>
                 <div class="checks-list" id="checks-list"></div>
                 <div class="uptime-wrap">
-                    <h2 style="margin-bottom:0.6rem;">90-Day Uptime Pattern</h2>
-                    <div class="uptime-bar" id="uptime-bar"></div>
-                    <div class="legend"><span>90 days ago</span><span>today</span></div>
+                    <h2 style="margin-bottom:0.6rem;" data-i18n="publicContent.status.uptimePattern">Current Check Snapshot</h2>
+                    <div class="snapshot-bar" id="snapshot-bar" role="img" aria-describedby="snapshot-summary"></div>
+                    <p class="sr-only" id="snapshot-summary">Current service observations are loading.</p>
+                    <div class="legend"><span>Observed components</span><span>Current refresh</span></div>
                 </div>
             </article>
 
             <article class="panel reveal glow-track">
-                <h2>Platform Services</h2>
+                <h2 data-i18n="publicContent.status.platformServices">Platform Services</h2>
                 <div class="services-list" id="services-list"></div>
             </article>
         </section>
 
         <section class="panel reveal">
-            <h2>Announcements and Incidents</h2>
+            <h2 data-i18n="publicContent.status.announcements">Announcements and Incidents</h2>
             <div class="alerts-list" id="alerts-list"></div>
         </section>
 
-        <footer class="foot">
+        <footer class="foot" data-i18n="publicContent.status.footerNote">
             Status data updates automatically every 12 seconds using live platform APIs.
         </footer>
     </main>
@@ -454,7 +459,7 @@
         function el(id) { return document.getElementById(id); }
 
         function esc(s) {
-            return (s || '')
+            return String(s == null ? '' : s)
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;')
@@ -472,19 +477,20 @@
         }
 
         function normStatus(raw) {
-            var s = (raw || '').toLowerCase();
+            var s = String(raw || '').toLowerCase();
             if (['online', 'ok', 'up', 'operational', 'healthy'].indexOf(s) !== -1) return 'good';
             if (['degraded', 'partial_outage', 'warning'].indexOf(s) !== -1) return 'warn';
             if (['offline', 'down', 'major_outage', 'outage', 'unhealthy'].indexOf(s) !== -1) return 'bad';
             if (['maintenance'].indexOf(s) !== -1) return 'info';
-            return 'info';
+            return 'unknown';
         }
 
         function statusLabel(level) {
             if (level === 'good') return 'Operational';
             if (level === 'warn') return 'Degraded';
             if (level === 'bad') return 'Outage';
-            return 'Info';
+            if (level === 'info') return 'Maintenance';
+            return 'Unknown';
         }
 
         function fetchJson(url, timeoutMs) {
@@ -559,7 +565,7 @@
 
         function normalizeStatusPayload(raw) {
             if (!raw) {
-                return { services: [], announcements: [], maintenance: false, maintenanceMessage: null };
+                return { services: [], announcements: [], maintenance: false, maintenanceMessage: null, partial: true };
             }
 
             if (Array.isArray(raw.services)) {
@@ -567,28 +573,12 @@
                     services: raw.services,
                     announcements: Array.isArray(raw.announcements) ? raw.announcements : [],
                     maintenance: !!raw.maintenance,
-                    maintenanceMessage: raw.maintenanceMessage || null
+                    maintenanceMessage: raw.maintenanceMessage || null,
+                    partial: raw.partial === true
                 };
             }
 
-            if (raw.success && Array.isArray(raw.services)) {
-                return {
-                    services: raw.services.map(function (s) {
-                        return {
-                            service_name: s.service_name || s.name || 'service',
-                            display_name: s.display_name || s.name || s.service_name || 'Service',
-                            status: s.status,
-                            status_message: s.latency != null ? ('Latency: ' + s.latency + 'ms') : null,
-                            last_check: s.last_check || s.lastCheck || null
-                        };
-                    }),
-                    announcements: [],
-                    maintenance: false,
-                    maintenanceMessage: null
-                };
-            }
-
-            return { services: [], announcements: [], maintenance: false, maintenanceMessage: null };
+            return { services: [], announcements: [], maintenance: false, maintenanceMessage: null, partial: true };
         }
 
         function renderChecks(items) {
@@ -640,7 +630,7 @@
             }).join('');
         }
 
-        function renderAlerts(maintenance, maintenanceMessage, announcements) {
+        function renderAlerts(maintenance, maintenanceMessage, announcements, partial) {
             var root = el('alerts-list');
             var rows = [];
 
@@ -672,40 +662,57 @@
             }
 
             if (!rows.length) {
-                rows.push('<div class="row"><div class="row-title">No active notices</div><div class="row-sub">All monitored services are clear right now.</div></div>');
+                rows.push(partial
+                    ? '<div class="row"><div class="row-title">Notice feed partially available</div><div class="row-sub">No current notice was returned, but one or more status sources are unavailable.</div></div>'
+                    : '<div class="row"><div class="row-title">No active notices</div><div class="row-sub">No maintenance or incident notice is currently published.</div></div>');
             }
 
             root.innerHTML = rows.join('');
         }
 
-        function renderUptime(services, checks) {
-            var root = el('uptime-bar');
-            var lastClass = 'good';
+        function renderSnapshot(services, checks) {
+            var root = el('snapshot-bar');
+            var observations = [];
+            (services || []).forEach(function (service) {
+                observations.push({
+                    name: service.display_name || service.service_name || 'Service',
+                    level: normStatus(service.status)
+                });
+            });
+            (checks || []).forEach(function (check) {
+                observations.push({ name: check.name || 'Endpoint check', level: check.level || 'unknown' });
+            });
+            if (!observations.length) observations.push({ name: 'Status sources', level: 'unknown' });
 
-            var hasBadService = (services || []).some(function (s) { return normStatus(s.status) === 'bad'; });
-            var hasWarnService = (services || []).some(function (s) { return normStatus(s.status) === 'warn'; });
-            var failedChecks = (checks || []).filter(function (c) { return c.level === 'bad'; }).length;
+            root.innerHTML = observations.map(function (observation) {
+                return '<div class="snapshot-segment ' + esc(observation.level) + '" title="'
+                    + esc(observation.name + ': ' + statusLabel(observation.level)) + '" aria-hidden="true"></div>';
+            }).join('');
 
-            if (hasBadService || failedChecks > 0) lastClass = 'bad';
-            else if (hasWarnService) lastClass = 'warn';
-
-            var blocks = [];
-            for (var i = 0; i < 90; i++) {
-                var cls = i === 89 ? (' ' + lastClass) : '';
-                blocks.push('<div class="uptime-day' + cls + '"></div>');
-            }
-            root.innerHTML = blocks.join('');
+            var counts = observations.reduce(function (result, observation) {
+                result[observation.level] = (result[observation.level] || 0) + 1;
+                return result;
+            }, {});
+            var summary = observations.length + ' current observations: '
+                + (counts.good || 0) + ' operational, '
+                + (counts.warn || 0) + ' degraded, '
+                + (counts.bad || 0) + ' unavailable, and '
+                + ((counts.unknown || 0) + (counts.info || 0)) + ' unknown or in maintenance.';
+            root.setAttribute('aria-label', summary);
+            el('snapshot-summary').textContent = summary;
         }
 
-        function updateTopStatus(maintenance, services, checks) {
+        function updateTopStatus(maintenance, services, checks, partial) {
             var overall = 'good';
             var label = 'All Systems Operational';
             var sub = 'All critical paths are passing checks.';
 
             var hasBadService = (services || []).some(function (s) { return normStatus(s.status) === 'bad'; });
             var hasWarnService = (services || []).some(function (s) { return normStatus(s.status) === 'warn'; });
+            var hasUnknownService = (services || []).some(function (s) { return normStatus(s.status) === 'unknown'; });
             var badChecks = (checks || []).filter(function (c) { return c.level === 'bad'; }).length;
             var warnChecks = (checks || []).filter(function (c) { return c.level === 'warn'; }).length;
+            var unknownChecks = (checks || []).filter(function (c) { return c.level === 'unknown'; }).length;
 
             if (maintenance) {
                 overall = 'info';
@@ -719,6 +726,10 @@
                 overall = 'warn';
                 label = 'Degraded Performance';
                 sub = 'Some systems are responding but not fully healthy.';
+            } else if (partial || hasUnknownService || unknownChecks > 0) {
+                overall = 'info';
+                label = 'Status Partially Available';
+                sub = 'Some current observations are unavailable, so overall health cannot be confirmed.';
             }
 
             el('hero-title').textContent = label;
@@ -731,14 +742,18 @@
             else if (overall === 'warn') pill.classList.add('pill-warn');
             else if (overall === 'bad') pill.classList.add('pill-bad');
             else pill.classList.add('pill-info');
-            pill.innerHTML = '<span class="dot"></span>' + label;
+            pill.innerHTML = '<span class="dot" aria-hidden="true"></span>' + label;
         }
 
         function updateMetrics(health, services, stats) {
             if (health) {
                 var healthLevel = normStatus(health.status);
-                el('stat-api').textContent = health.status ? health.status.toUpperCase() : 'HEALTHY';
-                el('stat-api').style.color = healthLevel === 'bad' ? 'var(--status-bad)' : (healthLevel === 'warn' ? 'var(--status-warn)' : 'var(--status-good)');
+                el('stat-api').textContent = health.status ? String(health.status).toUpperCase() : 'UNKNOWN';
+                el('stat-api').style.color = healthLevel === 'bad'
+                    ? 'var(--status-bad)'
+                    : (healthLevel === 'warn'
+                        ? 'var(--status-warn)'
+                        : (healthLevel === 'good' ? 'var(--status-good)' : 'var(--status-info)'));
                 el('stat-api-sub').textContent = 'API health endpoint is responding';
 
                 el('stat-uptime').textContent = fmtUptime(health.uptime);
@@ -753,11 +768,17 @@
             var total = (services || []).length;
             var good = (services || []).filter(function (s) { return normStatus(s.status) === 'good'; }).length;
             el('stat-services').textContent = total ? (good + '/' + total) : '--';
-            el('stat-services-sub').textContent = total ? 'Tracked service components online' : 'No service rows returned';
+            el('stat-services-sub').textContent = total ? 'Tracked components currently operational' : 'No service rows returned';
 
-            if (stats && typeof stats.servers === 'number' && typeof stats.users === 'number') {
-                el('stat-reach').textContent = stats.servers + ' srv';
-                el('stat-reach-sub').textContent = stats.users + ' users across monitored servers';
+            var connectedGuilds = stats && typeof stats.connectedGuilds === 'number'
+                ? stats.connectedGuilds
+                : (stats && typeof stats.servers === 'number' ? stats.servers : null);
+            var guildMemberships = stats && typeof stats.guildMemberships === 'number'
+                ? stats.guildMemberships
+                : (stats && typeof stats.users === 'number' ? stats.users : null);
+            if (connectedGuilds !== null && guildMemberships !== null) {
+                el('stat-reach').textContent = connectedGuilds + ' srv';
+                el('stat-reach-sub').textContent = guildMemberships + ' guild memberships from ' + (stats.source || 'available') + ' telemetry';
             } else {
                 el('stat-reach').textContent = '--';
                 el('stat-reach-sub').textContent = 'Bot reach metrics unavailable';
@@ -766,7 +787,7 @@
 
         function runChecks() {
             return Promise.all([
-                fetchFallback(['/platform/api/public/status', '/api/public/status', '/api/status']),
+                fetchFallback(['/platform/api/public/status', '/api/public/status']),
                 fetchFallback(['/platform/api/health', '/api/health']),
                 fetchFallback(['/platform/api/stats', '/api/stats']),
                 fetchFallback(['/platform/maintenance/status?scope=platform', '/api/maintenance/status?scope=platform']),
@@ -780,14 +801,23 @@
 
                 var statusPayload = normalizeStatusPayload(statusRes.ok ? statusRes.data : null);
                 var maintenanceFromEndpoint = maintenanceRes.ok && maintenanceRes.data && maintenanceRes.data.maintenance && maintenanceRes.data.maintenance.enabled;
+                var hasUnknownService = statusPayload.services.some(function (service) {
+                    return normStatus(service.status) === 'unknown';
+                });
+                var statusPartial = !statusRes.ok || statusPayload.partial || hasUnknownService;
+                var statsHasReach = statsRes.ok && statsRes.data
+                    && (typeof statsRes.data.connectedGuilds === 'number' || typeof statsRes.data.servers === 'number')
+                    && (typeof statsRes.data.guildMemberships === 'number' || typeof statsRes.data.users === 'number');
 
                 var checks = [
                     {
                         name: 'Public Status Feed',
-                        level: statusRes.ok ? 'good' : 'bad',
+                        level: statusRes.ok ? (statusPartial ? 'unknown' : 'good') : 'bad',
                         latency: statusRes.latency,
                         path: statusRes.url,
-                        message: statusRes.ok ? ('Received ' + statusPayload.services.length + ' service records') : 'Could not load status feed'
+                        message: statusRes.ok
+                            ? ('Received ' + statusPayload.services.length + ' service records' + (statusPartial ? ' with partial availability' : ''))
+                            : 'Could not load status feed'
                     },
                     {
                         name: 'API Health Endpoint',
@@ -803,10 +833,12 @@
                     },
                     {
                         name: 'Metrics Stream',
-                        level: statsRes.ok ? 'good' : 'warn',
+                        level: statsHasReach ? (statsRes.data.partial ? 'unknown' : 'good') : 'unknown',
                         latency: statsRes.latency,
                         path: statsRes.url,
-                        message: statsRes.ok ? 'Live server and user counts available' : 'Metrics endpoint unavailable'
+                        message: statsHasReach
+                            ? ('Guild reach is available from ' + (statsRes.data.source || 'current') + ' telemetry')
+                            : 'Current guild reach metrics are unavailable'
                     },
                     {
                         name: 'Maintenance API',
@@ -830,6 +862,7 @@
                     statsData: statsRes.ok ? statsRes.data : null,
                     maintenanceActive: statusPayload.maintenance || !!maintenanceFromEndpoint,
                     maintenanceMessage: statusPayload.maintenanceMessage || null,
+                    partial: statusPartial || !statsHasReach,
                     checks: checks
                 };
             });
@@ -841,9 +874,9 @@
 
             renderChecks(payload.checks);
             renderServices(services);
-            renderAlerts(payload.maintenanceActive, payload.maintenanceMessage, announcements);
-            renderUptime(services, payload.checks);
-            updateTopStatus(payload.maintenanceActive, services, payload.checks);
+            renderAlerts(payload.maintenanceActive, payload.maintenanceMessage, announcements, payload.partial);
+            renderSnapshot(services, payload.checks);
+            updateTopStatus(payload.maintenanceActive, services, payload.checks, payload.partial);
             updateMetrics(payload.healthData, services, payload.statsData);
 
             var now = new Date().toLocaleTimeString();
@@ -851,12 +884,29 @@
         }
 
         function load() {
+            var refreshButton = el('refresh-btn');
+            refreshButton.disabled = true;
+            refreshButton.setAttribute('aria-busy', 'true');
+            ['checks-list', 'services-list', 'alerts-list'].forEach(function (id) {
+                el(id).setAttribute('aria-busy', 'true');
+            });
             return runChecks()
                 .then(renderAll)
                 .catch(function () {
                     el('overall-pill').className = 'overall-pill pill-bad';
-                    el('overall-pill').innerHTML = '<span class="dot"></span>Unable to fetch live status data';
+                    el('overall-pill').innerHTML = '<span class="dot" aria-hidden="true"></span>Unable to fetch live status data';
+                    el('overall-text').textContent = 'Status Unavailable';
+                    el('hero-title').textContent = 'Live Status Unavailable';
+                    el('hero-sub').textContent = 'Current observations could not be loaded. No healthy state is being assumed.';
+                    renderSnapshot([], [{ name: 'Status refresh', level: 'bad' }]);
                     el('last-refresh').textContent = new Date().toLocaleTimeString();
+                })
+                .finally(function () {
+                    refreshButton.disabled = false;
+                    refreshButton.removeAttribute('aria-busy');
+                    ['checks-list', 'services-list', 'alerts-list'].forEach(function (id) {
+                        el(id).setAttribute('aria-busy', 'false');
+                    });
                 });
         }
 

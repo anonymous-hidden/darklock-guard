@@ -4,6 +4,7 @@ const ROOT_DIR = path.resolve(__dirname, '..', '..');
 
 const PATHS = {
     baseline: path.join(ROOT_DIR, 'file-protection', 'config', 'baseline.json'),
+    baselineApprovalCredential: path.join(ROOT_DIR, 'data', 'runtime', 'rfid-baseline-approval.json'),
     backups: path.join(ROOT_DIR, 'file-protection', 'backups'),
     quarantine: path.join(ROOT_DIR, 'file-protection', 'backups', 'quarantine'),
     logs: path.join(ROOT_DIR, 'file-protection', 'logs')

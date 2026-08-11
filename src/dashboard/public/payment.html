@@ -1,870 +1,139 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DarkLock Plans — Free, Pro & Enterprise</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <style>
-    *, *::before, *::after {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-
-    :root {
-      --bg-primary: #0a0a0f;
-      --bg-secondary: #12121a;
-      --bg-card: rgba(255, 255, 255, 0.03);
-      --border-color: rgba(255, 255, 255, 0.08);
-      --text-primary: #ffffff;
-      --text-secondary: rgba(255, 255, 255, 0.7);
-      --text-muted: rgba(255, 255, 255, 0.4);
-      --accent-primary: #00f0ff;
-      --accent-secondary: #7c3aed;
-      --accent-tertiary: #ec4899;
-      --success: #10b981;
-    }
-
-    body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-      background: var(--bg-primary);
-      color: var(--text-primary);
-      min-height: 100vh;
-      overflow-x: hidden;
-    }
-
-    /* Animated Background */
-    .bg-animation {
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 100%;
-      height: 100%;
-      z-index: -1;
-      overflow: hidden;
-    }
-
-    .bg-animation::before {
-      content: '';
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      background: 
-        radial-gradient(ellipse at 20% 20%, rgba(0, 240, 255, 0.08) 0%, transparent 50%),
-        radial-gradient(ellipse at 80% 80%, rgba(124, 58, 237, 0.08) 0%, transparent 50%),
-        radial-gradient(ellipse at 50% 50%, rgba(236, 72, 153, 0.05) 0%, transparent 50%);
-    }
-
-    .orb {
-      position: absolute;
-      border-radius: 50%;
-      filter: blur(80px);
-      opacity: 0.5;
-      animation: float 20s ease-in-out infinite;
-    }
-
-    .orb-1 {
-      width: 400px;
-      height: 400px;
-      background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-      top: -100px;
-      left: -100px;
-      animation-delay: 0s;
-    }
-
-    .orb-2 {
-      width: 350px;
-      height: 350px;
-      background: linear-gradient(135deg, var(--accent-secondary), var(--accent-tertiary));
-      bottom: -100px;
-      right: -100px;
-      animation-delay: -7s;
-    }
-
-    .orb-3 {
-      width: 250px;
-      height: 250px;
-      background: linear-gradient(135deg, var(--accent-tertiary), var(--accent-primary));
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
-      animation-delay: -14s;
-    }
-
-    @keyframes float {
-      0%, 100% { transform: translate(0, 0) scale(1); }
-      25% { transform: translate(30px, -30px) scale(1.05); }
-      50% { transform: translate(-20px, 20px) scale(0.95); }
-      75% { transform: translate(-30px, -20px) scale(1.02); }
-    }
-
-    /* Main Container */
-    .container {
-      max-width: 1100px;
-      margin: 0 auto;
-      padding: 3rem 1.5rem;
-    }
-
-    .back-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      color: var(--text-secondary);
-      text-decoration: none;
-      font-size: 0.9rem;
-      margin-bottom: 2rem;
-      transition: color 0.3s ease;
-    }
-
-    .back-link:hover {
-      color: var(--accent-primary);
-    }
-
-    /* Hero Section */
-    .hero {
-      text-align: center;
-      margin-bottom: 3rem;
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      padding: 0.5rem 1rem;
-      background: rgba(0, 240, 255, 0.1);
-      border: 1px solid rgba(0, 240, 255, 0.2);
-      border-radius: 50px;
-      font-size: 0.85rem;
-      color: var(--accent-primary);
-      margin-bottom: 1.5rem;
-    }
-
-    .hero h1 {
-      font-size: 2.5rem;
-      font-weight: 800;
-      margin-bottom: 1rem;
-      background: linear-gradient(135deg, var(--text-primary), var(--accent-primary));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-    }
-
-    .hero p {
-      font-size: 1.1rem;
-      color: var(--text-secondary);
-    }
-
-    /* Plans Grid */
-    .plans {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 2rem;
-      margin-top: 2rem;
-      max-width: 1200px;
-      margin-left: auto;
-      margin-right: auto;
-    }
-
-    @media (max-width: 1100px) {
-      .plans {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        max-width: 900px;
-      }
-    }
-
-    .plan-card {
-      background: var(--bg-card);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 1px solid var(--border-color);
-      border-radius: 24px;
-      padding: 2.5rem;
-      position: relative;
-      transition: all 0.3s ease;
-      overflow: hidden;
-    }
-
-    .plan-card::before {
-      content: '';
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 1px;
-      background: linear-gradient(90deg, transparent, var(--border-color), transparent);
-    }
-
-    .plan-card:hover {
-      transform: translateY(-8px);
-      border-color: rgba(0, 240, 255, 0.3);
-      box-shadow: 0 20px 60px rgba(0, 240, 255, 0.1);
-    }
-
-    .plan-card.popular {
-      border-color: var(--accent-primary);
-      box-shadow: 0 0 40px rgba(0, 240, 255, 0.15);
-    }
-
-    .plan-card.popular::before {
-      background: linear-gradient(90deg, transparent, var(--accent-primary), transparent);
-    }
-
-    .popular-badge {
-      position: absolute;
-      top: -1px;
-      right: 2rem;
-      background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-      color: white;
-      padding: 0.5rem 1rem;
-      border-radius: 0 0 12px 12px;
-      font-size: 0.75rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-
-    .plan-name {
-      font-size: 1.25rem;
-      font-weight: 600;
-      color: var(--text-secondary);
-      margin-bottom: 0.5rem;
-    }
-
-    .plan-price {
-      font-size: 2.4rem;
-      font-weight: 800;
-      background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-      margin: 1rem 0;
-      line-height: 1;
-    }
-
-    .plan-price span {
-      font-size: 1.25rem;
-      font-weight: 500;
-      opacity: 0.7;
-    }
-
-    .plan-desc {
-      font-size: 0.95rem;
-      color: var(--text-secondary);
-      margin-bottom: 2rem;
-    }
-
-    .plan-features {
-      list-style: none;
-      margin: 1.5rem 0;
-    }
-
-    .plan-features li {
-      padding: 0.75rem 0;
-      font-size: 0.95rem;
-      color: var(--text-secondary);
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      border-bottom: 1px solid var(--border-color);
-    }
-
-    .plan-features li:last-child {
-      border-bottom: none;
-    }
-
-    .plan-features li i {
-      color: var(--success);
-      font-size: 0.9rem;
-    }
-
-    .plan-btn {
-      width: 100%;
-      background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-      color: white;
-      border: none;
-      padding: 1rem;
-      border-radius: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      font-size: 1rem;
-      font-family: inherit;
-      margin-top: 1.5rem;
-      transition: all 0.3s ease;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 0.5rem;
-    }
-
-    .plan-btn:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 10px 30px rgba(0, 240, 255, 0.3);
-    }
-
-    .plan-btn:disabled {
-      background: var(--text-muted);
-      cursor: not-allowed;
-      transform: none;
-      box-shadow: none;
-    }
-
-    .secure-badge {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 0.5rem;
-      color: var(--success);
-      font-size: 0.85rem;
-      margin-top: 1rem;
-    }
-
-    .server-context,
-    .status-message {
-      border: 1px solid var(--border-color);
-      border-radius: 14px;
-      color: var(--text-secondary);
-      font-size: 0.95rem;
-      line-height: 1.6;
-      margin-top: 1.25rem;
-      padding: 1rem;
-    }
-
-    .server-context strong,
-    .status-message strong {
-      color: var(--text-primary);
-    }
-
-    .server-context.error,
-    .status-message.error {
-      border-color: rgba(239, 68, 68, 0.35);
-      color: #fca5a5;
-    }
-
-    /* Info Panel */
-    .info-panel {
-      background: var(--bg-card);
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      border: 1px solid var(--border-color);
-      border-radius: 20px;
-      padding: 2rem;
-      margin-top: 3rem;
-    }
-
-    .info-panel h3 {
-      font-size: 1.25rem;
-      font-weight: 600;
-      margin-bottom: 1.25rem;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-    }
-
-    .info-panel h3 i {
-      color: var(--accent-primary);
-    }
-
-    .info-panel ol {
-      margin: 0;
-      padding-left: 1.5rem;
-      color: var(--text-secondary);
-    }
-
-    .info-panel li {
-      padding: 0.5rem 0;
-      line-height: 1.6;
-    }
-
-    .roadmap-note {
-      margin-top: 1.25rem;
-      border-top: 1px solid var(--border-color);
-      padding-top: 1rem;
-      color: var(--text-secondary);
-      line-height: 1.7;
-      font-size: 0.95rem;
-    }
-
-    .roadmap-note strong {
-      color: var(--text-primary);
-    }
-
-    .server-select {
-      width: 100%;
-      background: var(--bg-secondary);
-      color: var(--text-primary);
-      border: 1px solid var(--border-color);
-      border-radius: 10px;
-      padding: 0.75rem 1rem;
-      font-size: 0.9rem;
-      font-family: inherit;
-      margin-top: 1.25rem;
-      cursor: pointer;
-      -webkit-appearance: none;
-      appearance: none;
-    }
-
-    .server-select:focus {
-      outline: none;
-      border-color: rgba(0, 240, 255, 0.5);
-    }
-
-    .server-select option {
-      background: #12121a;
-    }
-
-    @media (max-width: 768px) {
-      .container {
-        padding: 2rem 1rem;
-      }
-
-      .hero h1 {
-        font-size: 2rem;
-      }
-
-      .plans {
-        grid-template-columns: 1fr;
-      }
-
-      .plan-price {
-        font-size: 2rem;
-      }
-    }
-
-    /* Comparison table */
-    .compare {
-      max-width: 980px;
-      margin: 3rem auto 0;
-    }
-    .compare h2 {
-      text-align: center;
-      font-size: 1.6rem;
-      font-weight: 700;
-      margin-bottom: 1.5rem;
-    }
-    .compare-wrap {
-      overflow-x: auto;
-      border: 1px solid var(--border-color);
-      border-radius: 14px;
-      background: var(--bg-card);
-    }
-    table.compare-table {
-      width: 100%;
-      border-collapse: collapse;
-      min-width: 560px;
-    }
-    .compare-table th,
-    .compare-table td {
-      padding: 0.85rem 1rem;
-      text-align: center;
-      border-bottom: 1px solid var(--border-color);
-      font-size: 0.92rem;
-    }
-    .compare-table thead th {
-      font-weight: 700;
-      color: var(--text-primary);
-      background: rgba(255, 255, 255, 0.03);
-    }
-    .compare-table thead th .price {
-      display: block;
-      font-size: 0.8rem;
-      color: var(--text-muted);
-      font-weight: 500;
-    }
-    .compare-table tbody th {
-      text-align: left;
-      font-weight: 500;
-      color: var(--text-secondary);
-    }
-    .compare-table td .fa-check { color: var(--success); }
-    .compare-table td .fa-xmark { color: var(--text-muted); }
-    .compare-table td.basic { color: var(--text-muted); font-size: 0.82rem; }
-    .compare-table tr:last-child th,
-    .compare-table tr:last-child td { border-bottom: none; }
-    .compare-table col.col-pro,
-    .compare-table th.col-pro { background: rgba(0, 240, 255, 0.04); }
-  </style>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Upgrade Darklock</title>
+    <meta name="description" content="Choose a verified Darklock plan and continue to secure Stripe checkout.">
+    <meta name="robots" content="noindex">
+    <meta name="theme-color" content="#0b0d12">
+    <link rel="icon" type="image/png" href="/site/images/darklock-logo.png">
+    <link rel="stylesheet" href="/css/payment-flow.css?v=20260810">
+    <script src="/js/payment-flow.js?v=20260810" defer></script>
 </head>
-<body>
-  <div class="bg-animation">
-    <div class="orb orb-1"></div>
-    <div class="orb orb-2"></div>
-    <div class="orb orb-3"></div>
-  </div>
+<body data-payment-page="checkout">
+    <a class="payment-skip-link" href="#main">Skip to checkout</a>
 
-  <div class="container">
-    <a href="/site/" class="back-link">
-      <i class="fas fa-arrow-left"></i> Back to Home
-    </a>
-
-    <div class="hero">
-      <div class="badge">
-        <i class="fas fa-sparkles"></i>
-        DarkLock Plans
-      </div>
-      <h1>Choose your DarkLock plan</h1>
-      <p>Start free, upgrade a single server with Pro, or cover everything with Enterprise.</p>
-    </div>
-
-    <div class="plans">
-      <!-- Free Plan -->
-      <div class="plan-card">
-        <div class="plan-name">DarkLock Free</div>
-        <div class="plan-price">$0<span>/mo</span></div>
-        <div class="plan-desc">Everything you need to keep a server safe and running.</div>
-        <ul class="plan-features">
-          <li><i class="fas fa-check"></i> Basic anti-nuke, anti-raid, anti-spam &amp; anti-phishing</li>
-          <li><i class="fas fa-check"></i> Basic ticket system</li>
-          <li><i class="fas fa-check"></i> Basic analytics (no chart building)</li>
-          <li><i class="fas fa-check"></i> XP &amp; leaderboard</li>
-          <li><i class="fas fa-check"></i> Core moderation &amp; welcome/goodbye</li>
-          <li><i class="fas fa-check"></i> Basic dashboard access</li>
-        </ul>
-        <div class="server-context">
-          Available to <strong>everyone</strong> — no payment required.
+    <header class="payment-topbar">
+        <div class="payment-topbar-inner">
+            <a class="payment-brand" href="https://darklock.net/site/">
+                <img src="/site/images/darklock-logo.png" alt="" width="27" height="27">
+                Darklock
+            </a>
+            <nav class="payment-nav" aria-label="Checkout navigation">
+                <a href="https://darklock.net/site/pricing">Pricing</a>
+                <a href="https://darklock.net/site/support">Support</a>
+                <a href="/dashboard">Dashboard</a>
+            </nav>
         </div>
-        <button class="plan-btn" type="button" onclick="window.location.href='/dashboard'">
-          <i class="fas fa-arrow-right"></i> Use DarkLock Free
-        </button>
-      </div>
+    </header>
 
-      <!-- Pro Plan: $5/month -->
-      <div class="plan-card">
-        <div class="plan-name">DarkLock Pro</div>
-        <div class="plan-price">$5<span>/mo</span></div>
-        <div class="plan-desc">Core protection and security for your Discord server.</div>
-        <ul class="plan-features">
-          <li><i class="fas fa-check"></i> Advanced anti-nuke, anti-raid &amp; anti-spam config</li>
-          <li><i class="fas fa-check"></i> Advanced automod &amp; webhook protection</li>
-          <li><i class="fas fa-check"></i> Full ticket system &amp; modmail</li>
-          <li><i class="fas fa-check"></i> Analytics charts, reports &amp; exports</li>
-          <li><i class="fas fa-check"></i> /setup, /admin &amp; config commands</li>
-          <li><i class="fas fa-check"></i> Server backups &amp; role management</li>
-          <li><i class="fas fa-check"></i> Applies to <strong>1 selected Discord server</strong></li>
-        </ul>
-        <select class="server-select" id="serverSelectPro" onchange="onServerSelect()">
-          <option value="">Loading your servers…</option>
-        </select>
-        <div class="status-message" id="serverContextPro" style="display:none"></div>
-        <button class="plan-btn" id="checkoutButtonPro" onclick="checkout('pro')" disabled>
-          <i class="fas fa-bolt"></i> Get Pro — $5/mo
-        </button>
-        <div class="secure-badge">
-          <i class="fas fa-lock"></i> Secure checkout with Stripe
+    <main class="payment-shell" id="main">
+        <header class="payment-heading">
+            <span class="payment-kicker">Secure upgrade</span>
+            <h1>Choose the protection that fits</h1>
+            <p>Pro upgrades one managed server. Enterprise follows your account and covers every eligible server you own or manage.</p>
+        </header>
+
+        <div class="payment-notice" id="paymentNotice" role="status" aria-live="polite" hidden>
+            <span id="paymentNoticeText"></span>
+            <a id="paymentSignInLink" href="/login" hidden>Sign in with Discord</a>
         </div>
-      </div>
 
-      <!-- Enterprise Plan: $50/month -->
-      <div class="plan-card popular">
-        <div class="popular-badge">Best Value</div>
-        <div class="plan-name">DarkLock Enterprise</div>
-        <div class="plan-price">$50<span>/mo</span></div>
-        <div class="plan-desc">Full access to every feature, command, and future addition.</div>
-        <ul class="plan-features">
-          <li><i class="fas fa-check"></i> Everything in Pro</li>
-          <li><i class="fas fa-check"></i> Advanced analytics dashboard</li>
-          <li><i class="fas fa-check"></i> Voice monitoring &amp; channel access control</li>
-          <li><i class="fas fa-check"></i> Trust score system</li>
-          <li><i class="fas fa-check"></i> Scheduled announcements</li>
-          <li><i class="fas fa-check"></i> XP &amp; leaderboard system</li>
-          <li><i class="fas fa-check"></i> Early access to beta features &amp; apps</li>
-          <li><i class="fas fa-check"></i> Priority support</li>
-        </ul>
-        <div class="server-context" id="serverContextEnterprise">
-          Enterprise covers <strong>every server you’re in</strong> — no selection needed.
+        <div class="payment-interval" role="group" aria-label="Billing interval">
+            <button type="button" data-billing-interval="monthly" aria-pressed="true">Monthly</button>
+            <button type="button" data-billing-interval="yearly" aria-pressed="false">Yearly</button>
         </div>
-        <button class="plan-btn" id="checkoutButtonEnterprise" onclick="checkout('enterprise')" disabled>
-          <i class="fas fa-crown"></i> Get Enterprise — $50/mo
-        </button>
-        <div class="secure-badge">
-          <i class="fas fa-lock"></i> Secure checkout with Stripe
-        </div>
-      </div>
-    </div>
 
-    <div class="compare">
-      <h2>Compare plans</h2>
-      <div class="compare-wrap">
-        <table class="compare-table">
-          <colgroup>
-            <col class="col-feature" />
-            <col class="col-free" />
-            <col class="col-pro" />
-            <col class="col-ent" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th>Feature</th>
-              <th>Free<span class="price">$0/mo</span></th>
-              <th class="col-pro">Pro<span class="price">$5/mo · 1 server</span></th>
-              <th>Enterprise<span class="price">$50/mo · all servers</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <th>Anti-nuke / raid / spam / phishing</th>
-              <td class="basic">Basic</td>
-              <td class="col-pro"><i class="fas fa-check"></i> Advanced + config</td>
-              <td><i class="fas fa-check"></i> Advanced + config</td>
-            </tr>
-            <tr>
-              <th>Ticket system</th>
-              <td class="basic">Basic</td>
-              <td class="col-pro"><i class="fas fa-check"></i> Full + modmail</td>
-              <td><i class="fas fa-check"></i> Full + modmail</td>
-            </tr>
-            <tr>
-              <th>Analytics</th>
-              <td class="basic">Basic (no charts)</td>
-              <td class="col-pro"><i class="fas fa-check"></i> Charts, reports, export</td>
-              <td><i class="fas fa-check"></i> Advanced dashboard</td>
-            </tr>
-            <tr>
-              <th>XP &amp; leaderboard</th>
-              <td class="basic">Basic</td>
-              <td class="col-pro"><i class="fas fa-check"></i> Advanced</td>
-              <td><i class="fas fa-check"></i> Advanced</td>
-            </tr>
-            <tr>
-              <th>Core moderation &amp; welcome</th>
-              <td><i class="fas fa-check"></i></td>
-              <td class="col-pro"><i class="fas fa-check"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>Advanced automod &amp; webhook protection</th>
-              <td><i class="fas fa-xmark"></i></td>
-              <td class="col-pro"><i class="fas fa-check"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>Server backups &amp; role tools</th>
-              <td><i class="fas fa-xmark"></i></td>
-              <td class="col-pro"><i class="fas fa-check"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>/setup, /admin &amp; advanced config</th>
-              <td><i class="fas fa-xmark"></i></td>
-              <td class="col-pro"><i class="fas fa-check"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>Voice monitoring &amp; channel access control</th>
-              <td><i class="fas fa-xmark"></i></td>
-              <td class="col-pro"><i class="fas fa-xmark"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>Trust score &amp; scheduled announcements</th>
-              <td><i class="fas fa-xmark"></i></td>
-              <td class="col-pro"><i class="fas fa-xmark"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>Beta updates, future apps &amp; priority support</th>
-              <td><i class="fas fa-xmark"></i></td>
-              <td class="col-pro"><i class="fas fa-xmark"></i></td>
-              <td><i class="fas fa-check"></i></td>
-            </tr>
-            <tr>
-              <th>Coverage</th>
-              <td>All servers (basic)</td>
-              <td class="col-pro">1 selected server</td>
-              <td>Every server you're in</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
+        <section class="payment-plans" aria-labelledby="plansHeading">
+            <h2 id="plansHeading" hidden>Available plans</h2>
 
-    <div class="info-panel">
-      <h3><i class="fas fa-info-circle"></i> How it works</h3>
-      <ol>
-        <li>Select the Discord server that should receive Pro</li>
-        
-        <li>Complete secure checkout through Stripe</li>
-        <li>Stripe webhooks sync the subscription to that server</li>
-        <li>Use the billing portal from the authenticated dashboard to manage billing</li>
-      </ol>
-      <p class="roadmap-note"><strong>Pro is per-server:</strong> each Pro subscription activates one selected Discord server. You can buy Pro for as many different servers as you like, but a server that already has Pro (or is covered by Enterprise) can't be purchased again. <strong>Enterprise</strong> covers every server you're in and includes beta updates, future feature releases, premium apps once built, and priority support.</p>
-    </div>
-  </div>
+            <article class="payment-plan" data-plan-card="free">
+                <h2>Free</h2>
+                <p class="payment-price">
+                    <span class="payment-price-value">$0</span>
+                    <span class="payment-price-period">forever</span>
+                </p>
+                <p class="payment-saving" aria-hidden="true"></p>
+                <p class="payment-plan-description">Core moderation and layered protection for every server Darklock joins.</p>
+                <ul class="payment-feature-list">
+                    <li>Basic anti-nuke, anti-raid and anti-spam</li>
+                    <li>Anti-phishing and verification</li>
+                    <li>Welcome tools and core moderation</li>
+                    <li>Basic dashboard analytics and XP</li>
+                </ul>
+                <a class="payment-button payment-button-secondary" href="/dashboard">Open dashboard</a>
+                <p class="payment-plan-footnote">No card required.</p>
+            </article>
 
-<script>
-  let serverList = [];
+            <article class="payment-plan is-featured" data-plan-card="pro">
+                <span class="payment-plan-label">Most popular</span>
+                <h2>Pro</h2>
+                <p class="payment-price">
+                    <span class="payment-price-value" data-price-value="pro">Loading price</span>
+                    <span class="payment-price-period" data-price-period="pro"></span>
+                </p>
+                <p class="payment-saving" data-price-saving="pro"></p>
+                <p class="payment-availability" data-price-availability="pro" role="status"></p>
+                <p class="payment-plan-description">Advanced protection and management tools for one Discord server.</p>
+                <ul class="payment-feature-list">
+                    <li>Advanced anti-nuke, anti-raid and anti-spam</li>
+                    <li>Webhook protection and server backups</li>
+                    <li>Setup wizard, onboarding and reaction roles</li>
+                    <li>Advanced tickets, analytics and XP controls</li>
+                    <li>25 protected roles and 50 custom filters</li>
+                </ul>
+                <div class="payment-field">
+                    <label for="serverSelectPro">Server to upgrade</label>
+                    <select id="serverSelectPro" disabled>
+                        <option value="">Sign in to load your servers</option>
+                    </select>
+                </div>
+                <button class="payment-button payment-button-primary" id="checkoutButtonPro" type="button" data-checkout-plan="pro" disabled>Continue to checkout</button>
+                <p class="payment-plan-footnote">One server per subscription. Server changes follow the dashboard cooldown policy.</p>
+            </article>
 
-  function getReturnTo() {
-    return encodeURIComponent(window.location.pathname + window.location.search);
-  }
+            <article class="payment-plan" data-plan-card="enterprise">
+                <h2>Enterprise</h2>
+                <p class="payment-price">
+                    <span class="payment-price-value" data-price-value="enterprise">Loading price</span>
+                    <span class="payment-price-period" data-price-period="enterprise"></span>
+                </p>
+                <p class="payment-saving" data-price-saving="enterprise"></p>
+                <p class="payment-availability" data-price-availability="enterprise" role="status"></p>
+                <p class="payment-plan-description">Account-wide coverage for eligible servers you own or manage.</p>
+                <ul class="payment-feature-list">
+                    <li>Everything in Pro across eligible managed servers</li>
+                    <li>Voice monitoring and channel access control</li>
+                    <li>Trust scores and scheduled announcements</li>
+                    <li>Unlimited protected roles, filters and backups</li>
+                    <li>Multi-server controls and priority support</li>
+                </ul>
+                <button class="payment-button payment-button-secondary" id="checkoutButtonEnterprise" type="button" data-checkout-plan="enterprise" disabled>Continue to checkout</button>
+                <p class="payment-plan-footnote">Coverage requires a real owner, Administrator or Manage Server relationship.</p>
+            </article>
+        </section>
 
-  function showAuthRequired(message) {
-    const sel = document.getElementById('serverSelectPro');
-    const proBtn = document.getElementById('checkoutButtonPro');
-    const entBtn = document.getElementById('checkoutButtonEnterprise');
-    const ctx = document.getElementById('serverContextPro');
+        <p class="payment-portal" id="paymentPortalRow" hidden>
+            Already subscribed?
+            <button type="button" id="paymentPortalButton">Manage billing in Stripe</button>
+        </p>
 
-    if (sel) {
-      sel.innerHTML = '<option value="">Sign in required to load servers</option>';
-      sel.disabled = true;
-    }
+        <section class="payment-explainer" aria-labelledby="activationHeading">
+            <h2 id="activationHeading">How activation works</h2>
+            <ol>
+                <li>Sign in so Darklock can verify the servers you manage.</li>
+                <li>Select a server for Pro, or choose account-wide Enterprise.</li>
+                <li>Review the exact amount and billing interval in Stripe Checkout.</li>
+                <li>Stripe confirms payment and Darklock applies the verified entitlement automatically.</li>
+            </ol>
+        </section>
 
-    if (proBtn) proBtn.disabled = true;
-    if (entBtn) entBtn.disabled = true;
-
-    if (ctx) {
-      ctx.style.display = 'block';
-      ctx.className = 'status-message';
-      ctx.innerHTML = `${message} <a href="/login?next=${getReturnTo()}" style="color:inherit;text-decoration:underline;">Sign in</a>`;
-    }
-  }
-
-  function onServerSelect() {
-    const sel = document.getElementById('serverSelectPro');
-    const btn = document.getElementById('checkoutButtonPro');
-    const ctx = document.getElementById('serverContextPro');
-    const val = sel?.value || '';
-    if (val) {
-      btn.disabled = false;
-      const name = sel.options[sel.selectedIndex]?.text || val;
-      ctx.style.display = 'block';
-      ctx.className = 'status-message';
-      ctx.innerHTML = `Pro will activate for <strong>${name}</strong>.`;
-    } else {
-      btn.disabled = true;
-      ctx.style.display = 'none';
-    }
-  }
-
-  function populateServerSelect(servers) {
-    const sel = document.getElementById('serverSelectPro');
-    if (!sel) return;
-    sel.disabled = false;
-    sel.innerHTML = '<option value="">-- Select a server --</option>';
-    for (const s of servers) {
-      const opt = document.createElement('option');
-      opt.value = s.id;
-      opt.textContent = s.name;
-      sel.appendChild(opt);
-    }
-    // Pre-select if coming from dashboard
-    const params = new URLSearchParams(window.location.search);
-    const preselect = params.get('guild') || params.get('guildId') || localStorage.getItem('selectedGuildId') || '';
-    if (preselect) {
-      const match = servers.find(s => s.id === preselect);
-      if (match) { sel.value = preselect; onServerSelect(); }
-    }
-  }
-
-  window.addEventListener('DOMContentLoaded', async () => {
-    async function tryFetchMe(attempt) {
-      const res = await fetch('/api/me', { credentials: 'include' });
-      if (res.ok) return res.json();
-      if (attempt < 2) {
-        // One retry after 800 ms in case the auth cookie was just written
-        await new Promise(r => setTimeout(r, 800));
-        return tryFetchMe(attempt + 1);
-      }
-      throw new Error('Unauthorized');
-    }
-
-    try {
-      const data = await tryFetchMe(1);
-      if (!data?.success) throw new Error('Unauthorized');
-
-      // Enable enterprise button immediately
-      const entBtn = document.getElementById('checkoutButtonEnterprise');
-      if (entBtn) entBtn.disabled = false;
-
-      // Load server list for Pro selector
-      const serversRes = await fetch('/api/servers/list', { credentials: 'include' });
-      if (!serversRes.ok) {
-        if (serversRes.status === 401 || serversRes.status === 403) {
-          showAuthRequired('Session expired.');
-          return;
-        }
-        const sel = document.getElementById('serverSelectPro');
-        if (sel) sel.innerHTML = '<option value="">Unable to load servers. Refresh and try again.</option>';
-        return;
-      }
-
-      const payload = await serversRes.json().catch(() => null);
-      const servers = Array.isArray(payload) ? payload : (Array.isArray(payload?.servers) ? payload.servers : []);
-      serverList = servers;
-
-      if (!servers.length) {
-        const sel = document.getElementById('serverSelectPro');
-        if (sel) {
-          sel.disabled = true;
-          sel.innerHTML = '<option value="">No manageable servers found</option>';
-        }
-        const ctx = document.getElementById('serverContextPro');
-        if (ctx) {
-          ctx.style.display = 'block';
-          ctx.className = 'status-message';
-          ctx.textContent = 'No eligible Discord servers were found for this account.';
-        }
-        return;
-      }
-
-      populateServerSelect(servers);
-    } catch (_) {
-      showAuthRequired('You need to sign in to continue.');
-    }
-  });
-
-  async function checkout(plan) {
-    try {
-      let guildId = '';
-      if (plan !== 'enterprise') {
-        const sel = document.getElementById('serverSelectPro');
-        guildId = sel?.value || '';
-        if (!guildId) {
-          alert('Select a Discord server before starting checkout.');
-          return;
-        }
-      }
-
-      const btnId = plan === 'enterprise' ? 'checkoutButtonEnterprise' : 'checkoutButtonPro';
-      const btn = document.getElementById(btnId);
-      const originalText = btn?.innerHTML;
-      if (btn) { btn.disabled = true; btn.textContent = 'Redirecting…'; }
-
-      const body = { plan };
-      if (guildId) body.guildId = guildId;
-
-      const response = await fetch('/api/stripe/create-checkout-session', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-        if (btn) { btn.disabled = false; btn.innerHTML = originalText; }
-        alert(errorData.error || 'Failed to create checkout session. Please try again.');
-        return;
-      }
-
-      const data = await response.json();
-      if (!data.url) {
-        if (btn) { btn.disabled = false; btn.innerHTML = originalText; }
-        alert('Failed to create checkout session. Please try again.');
-        return;
-      }
-
-      window.location.href = data.url;
-    } catch (error) {
-      console.error('Checkout error:', error);
-      alert('Payment system temporarily unavailable. Please try again later.');
-    }
-  }
-</script>
+        <p class="payment-security-note">
+            Stripe processes payment details; Darklock does not receive your card number.
+            <a href="https://darklock.net/site/terms">Terms</a> and
+            <a href="https://darklock.net/site/privacy">Privacy</a>
+        </p>
+    </main>
 </body>
 </html>

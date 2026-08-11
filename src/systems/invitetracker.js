@@ -481,6 +481,9 @@ class InviteTracker {
 
     // Log join to channel
     async logJoin(member, inviter, usedInvite, joinType, accountAge, isFake, config) {
+        // The central member logger runs immediately after invite tracking and can
+        // read the recorded inviter. Avoid a second, independently routed card.
+        if (this.bot.discordLogger) return;
         if (!config?.log_channel_id) return;
 
         const channel = await member.guild.channels.fetch(config.log_channel_id).catch(() => null);

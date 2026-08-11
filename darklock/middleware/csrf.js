@@ -16,6 +16,7 @@ const crypto = require('crypto');
 
 const CSRF_COOKIE_NAME = '_csrf_token';
 const CSRF_HEADER_NAME = 'x-csrf-token';
+const CSRF_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 
 /**
  * Generate a cryptographically secure CSRF token
@@ -29,7 +30,7 @@ function generateToken() {
  * Must run AFTER cookie-parser.
  */
 function csrfCookie(req, res, next) {
-    if (!req.cookies[CSRF_COOKIE_NAME]) {
+    if (!req.cookies?.[CSRF_COOKIE_NAME]) {
         const token = generateToken();
         res.cookie(CSRF_COOKIE_NAME, token, {
             httpOnly: false,  // Client JS needs to read this to send in header
@@ -57,10 +58,24 @@ function csrfProtection(req, res, next) {
         return next();
     }
 
-    const cookieToken = req.cookies[CSRF_COOKIE_NAME];
+    if (String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+        return res.status(403).json({
+            success: false,
+            error: 'Cross-site request blocked. Refresh Darklock and try again.'
+        });
+    }
+
+    const cookieToken = req.cookies?.[CSRF_COOKIE_NAME];
     const headerToken = req.headers[CSRF_HEADER_NAME] || req.body?._csrf;
 
-    if (!cookieToken || !headerToken || cookieToken !== headerToken) {
+    const cookieValid = typeof cookieToken === 'string' && CSRF_TOKEN_PATTERN.test(cookieToken);
+    const headerValid = typeof headerToken === 'string' && CSRF_TOKEN_PATTERN.test(headerToken);
+    const matches = cookieValid && headerValid && crypto.timingSafeEqual(
+        Buffer.from(cookieToken, 'hex'),
+        Buffer.from(headerToken, 'hex')
+    );
+
+    if (!matches) {
         return res.status(403).json({
             success: false,
             error: 'CSRF token validation failed. Please refresh and try again.'
@@ -83,5 +98,6 @@ module.exports = {
     csrfProtection,
     csrf,
     CSRF_COOKIE_NAME,
-    CSRF_HEADER_NAME
+    CSRF_HEADER_NAME,
+    CSRF_TOKEN_PATTERN
 };

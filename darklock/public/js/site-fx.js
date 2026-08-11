@@ -135,15 +135,18 @@
 
         function setMenu(open) {
             if (!toggle || !links) return;
+            var wasOpen = toggle.getAttribute('aria-expanded') === 'true';
             links.classList.toggle('nav-open', open);
             toggle.setAttribute('aria-expanded', String(open));
-            toggle.setAttribute('aria-label', open ? 'Close navigation menu' : 'Open navigation menu');
+            toggle.setAttribute('aria-label', open
+                ? localizedPublicText('publicContent.accessibility.closeNavigation', 'Close navigation menu')
+                : localizedPublicText('publicContent.accessibility.openNavigation', 'Open navigation menu'));
             document.body.classList.toggle('nav-open', open && mobileMenuActive());
             if (open) {
                 previousFocus = document.activeElement;
                 var first = links.querySelector('a[href], button:not([disabled])');
                 if (first) first.focus();
-            } else if (previousFocus && typeof previousFocus.focus === 'function') {
+            } else if (wasOpen && previousFocus && typeof previousFocus.focus === 'function') {
                 previousFocus.focus();
             }
         }
@@ -187,12 +190,13 @@
 
     var publicLanguages = [
         { code: 'en', label: 'English' },
-        { code: 'es', label: 'Espanol' },
-        { code: 'fr', label: 'Francais' },
+        { code: 'es', label: 'Español' },
+        { code: 'fr', label: 'Français' },
         { code: 'de', label: 'Deutsch' },
-        { code: 'pt', label: 'Portugues' }
+        { code: 'pt', label: 'Português' }
     ];
     var publicLanguageStorage = 'darklock-public-language';
+    var activePublicTranslations = null;
 
     function nestedValue(object, path) {
         return path.split('.').reduce(function (value, key) {
@@ -200,8 +204,13 @@
         }, object);
     }
 
+    function localizedPublicText(key, fallback) {
+        var value = activePublicTranslations ? nestedValue(activePublicTranslations, key) : null;
+        return typeof value === 'string' && value.trim() ? value : fallback;
+    }
+
     function applyPublicNavigation(translations, links) {
-        if (!links) return;
+        activePublicTranslations = translations;
         var routes = {
             '/platform': 'platform',
             '/site/': 'discordBot',
@@ -211,15 +220,17 @@
             '/platform/auth/signup': 'getStarted',
             '/platform/dashboard': 'dashboard'
         };
-        links.querySelectorAll('a').forEach(function (link) {
-            var key = link.getAttribute('data-public-i18n');
-            if (!key) {
-                try { key = routes[new URL(link.href, window.location.origin).pathname]; } catch (_) { key = null; }
-            }
-            if (!key) return;
-            var text = nestedValue(translations, 'publicNav.' + key);
-            if (typeof text === 'string' && text.trim()) link.textContent = text;
-        });
+        if (links) {
+            links.querySelectorAll('a').forEach(function (link) {
+                var key = link.getAttribute('data-public-i18n');
+                if (!key) {
+                    try { key = routes[new URL(link.href, window.location.origin).pathname]; } catch (_) { key = null; }
+                }
+                if (!key) return;
+                var text = nestedValue(translations, 'publicNav.' + key);
+                if (typeof text === 'string' && text.trim()) link.textContent = text;
+            });
+        }
         document.querySelectorAll('[data-public-i18n]').forEach(function (element) {
             var text = nestedValue(translations, 'publicNav.' + element.getAttribute('data-public-i18n'));
             if (typeof text === 'string' && text.trim()) {
@@ -232,6 +243,22 @@
                     element.textContent = text;
                 }
             }
+        });
+        document.querySelectorAll('[data-i18n]').forEach(function (element) {
+            var text = nestedValue(translations, element.getAttribute('data-i18n'));
+            if (typeof text === 'string' && text.trim()) element.textContent = text;
+        });
+        document.querySelectorAll('[data-i18n-content]').forEach(function (element) {
+            var text = nestedValue(translations, element.getAttribute('data-i18n-content'));
+            if (typeof text === 'string' && text.trim()) element.setAttribute('content', text);
+        });
+        document.querySelectorAll('[data-i18n-aria-label]').forEach(function (element) {
+            var text = nestedValue(translations, element.getAttribute('data-i18n-aria-label'));
+            if (typeof text === 'string' && text.trim()) element.setAttribute('aria-label', text);
+        });
+        document.querySelectorAll('[data-i18n-placeholder]').forEach(function (element) {
+            var text = nestedValue(translations, element.getAttribute('data-i18n-placeholder'));
+            if (typeof text === 'string' && text.trim()) element.setAttribute('placeholder', text);
         });
     }
 
@@ -270,9 +297,12 @@
         var trigger = document.createElement('button');
         trigger.type = 'button';
         trigger.className = 'language-trigger';
+        trigger.id = 'platform-language-trigger';
         trigger.setAttribute('aria-haspopup', 'menu');
         trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-controls', 'platform-language-menu');
         trigger.setAttribute('aria-label', 'Choose language');
+        trigger.setAttribute('data-i18n-aria-label', 'publicContent.accessibility.chooseLanguage');
         var globe = document.createElement('span');
         globe.setAttribute('aria-hidden', 'true');
         globe.textContent = '\u25ce';
@@ -281,7 +311,9 @@
         trigger.append(globe, currentLabel);
         var menu = document.createElement('div');
         menu.className = 'language-menu';
+        menu.id = 'platform-language-menu';
         menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-labelledby', trigger.id);
         menu.hidden = true;
 
         function closeMenu(restoreFocus) {
@@ -323,8 +355,32 @@
                 if (selected) selected.focus();
             }
         });
+        trigger.addEventListener('keydown', function (event) {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            menu.hidden = false;
+            trigger.setAttribute('aria-expanded', 'true');
+            var options = Array.from(menu.querySelectorAll('.language-option'));
+            var destination = event.key === 'ArrowUp' ? options[options.length - 1] : options[0];
+            if (destination) destination.focus();
+        });
         wrapper.addEventListener('keydown', function (event) {
-            if (event.key === 'Escape' && !menu.hidden) closeMenu(true);
+            if (event.key === 'Escape' && !menu.hidden) {
+                event.preventDefault();
+                closeMenu(true);
+                return;
+            }
+            if (menu.hidden || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+            var options = Array.from(menu.querySelectorAll('.language-option'));
+            if (!options.length) return;
+            event.preventDefault();
+            var currentIndex = options.indexOf(document.activeElement);
+            var nextIndex;
+            if (event.key === 'Home') nextIndex = 0;
+            else if (event.key === 'End') nextIndex = options.length - 1;
+            else if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1 + options.length) % options.length;
+            else nextIndex = (currentIndex - 1 + options.length) % options.length;
+            options[nextIndex].focus();
         });
         document.addEventListener('pointerdown', function (event) {
             if (!wrapper.contains(event.target)) closeMenu(false);

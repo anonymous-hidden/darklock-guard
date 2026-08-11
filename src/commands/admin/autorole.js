@@ -1,13 +1,9 @@
 const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
-const { getDeprecationNotice } = require('../handlers');
 
-// DEPRECATED: Use /setup roles instead
 module.exports = {
-    deprecated: true,
-    newCommand: '/setup roles',
     data: new SlashCommandBuilder()
         .setName('autorole')
-        .setDescription('⚠️ MOVED → Use /setup roles instead')
+        .setDescription('Manage roles automatically assigned to new members')
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
         .addSubcommand(subcommand =>
             subcommand

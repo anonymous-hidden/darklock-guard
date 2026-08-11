@@ -7,6 +7,7 @@ const FileEnumerator = require('./file-enumerator');
 const BaselineManager = require('./baseline-manager');
 const Protector = require('./protector');
 const { PATHS } = require('./constants');
+const { ensureBaselineApproval } = require('../rfid-approval');
 
 class BaselineGenerator {
     constructor(logger = console) {
@@ -37,6 +38,8 @@ class BaselineGenerator {
     }
 
     async run() {
+        await ensureBaselineApproval({ logger: this.logger });
+
         this.logger.log('\n=================================================');
         this.logger.log('🔒 Anti-Tampering Baseline Generator (HMAC-signed)');
         this.logger.log('=================================================\n');

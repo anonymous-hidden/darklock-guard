@@ -5,6 +5,10 @@ class AntiMaliciousLinks {
     constructor(bot) {
         this.bot = bot;
         this.urlCache = new Map(); // url -> { threat: boolean, lastChecked: timestamp }
+        // Per-guild custom domain lists (allow/block/phishing/ipLogger), refreshed on a
+        // TTL and invalidated immediately by the dashboard on save (guildDomainCache.delete).
+        this.guildDomainCache = new Map(); // guildId -> { lists, expiresAt }
+        this.guildDomainCacheTtlMs = 5 * 60 * 1000;
         this.shortenerDomains = new Set([
             'bit.ly', 'tinyurl.com', 'short.link', 'ow.ly', 'is.gd',
             't.co', 'goo.gl', 'buff.ly', 'adf.ly', 'cutt.ly',
@@ -36,14 +40,14 @@ class AntiMaliciousLinks {
     async checkMessage(message) {
         const content = message.content;
         const guildId = message.guildId;
-        
+
         try {
             // Feature toggle enforcement - check if anti-phishing is enabled
             const config = await this.bot.database.getGuildConfig(guildId);
             if (!config || (!config.anti_phishing_enabled && !config.antiphishing_enabled)) {
                 return { isBlocked: false, disabled: true };
             }
-            
+
             // Extract URLs from message
             const urls = this.extractUrls(content);
             if (urls.length === 0) return false;
@@ -53,7 +57,7 @@ class AntiMaliciousLinks {
 
             for (const url of urls) {
                 const threatInfo = await this.analyzeUrl(url, guildId);
-                
+
                 if (threatInfo.isThreat) {
                     maliciousDetected = true;
                     detectedThreats.push(threatInfo);
@@ -79,6 +83,86 @@ class AntiMaliciousLinks {
         return matches || [];
     }
 
+    /**
+     * Normalize a hostname/URL/list-entry down to a bare domain for comparison.
+     * Strips protocol, path/query/hash, userinfo, port, trailing dot, leading www.
+     */
+    normalizeDomain(hostname = '') {
+        let domain = String(hostname || '').trim().toLowerCase();
+        if (!domain) return '';
+        domain = domain.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+        domain = domain.split('/')[0].split('?')[0].split('#')[0];
+        if (domain.includes('@')) domain = domain.split('@').pop();
+        domain = domain.split(':')[0];
+        domain = domain.replace(/\.+$/, '');
+        if (domain.startsWith('www.')) domain = domain.slice(4);
+        return domain;
+    }
+
+    /**
+     * Match a domain against a Set of listed domains, honoring subdomains.
+     * `evil.com` in the list matches `evil.com` and `sub.evil.com`, but NOT
+     * `notevil.com` (avoids partial-string false positives).
+     */
+    matchesDomainList(domain, list) {
+        if (!domain || !list || list.size === 0) return false;
+        if (list.has(domain)) return true;
+        for (const entry of list) {
+            if (!entry) continue;
+            if (domain === entry) return true;
+            if (domain.endsWith(`.${entry}`)) return true;
+        }
+        return false;
+    }
+
+    parseDomainListColumn(raw) {
+        if (!raw) return [];
+        try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (_) {
+            // Legacy comma-separated format fallback
+            return String(raw).split(',').map(s => s.trim()).filter(Boolean);
+        }
+    }
+
+    /**
+     * Load and cache this guild's custom domain lists (dashboard + /anti-links
+     * command columns), normalized and subdomain-match-ready.
+     */
+    async getGuildDomainLists(guildId) {
+        if (!guildId) return { allowed: new Set(), blocked: new Set(), phishing: new Set(), ipLogger: new Set() };
+
+        const cached = this.guildDomainCache.get(guildId);
+        if (cached && cached.expiresAt > Date.now()) return cached.lists;
+
+        let lists = { allowed: new Set(), blocked: new Set(), phishing: new Set(), ipLogger: new Set() };
+        try {
+            const config = await this.bot.database.getGuildConfig(guildId);
+            const toSet = (...raws) => {
+                const set = new Set();
+                for (const raw of raws) {
+                    for (const entry of this.parseDomainListColumn(raw)) {
+                        const domain = this.normalizeDomain(entry);
+                        if (domain) set.add(domain);
+                    }
+                }
+                return set;
+            };
+            lists = {
+                allowed: toSet(config?.antilinks_allowed_domains, config?.phishing_whitelist_domains),
+                blocked: toSet(config?.antilinks_blocked_domains, config?.phishing_blacklist_domains),
+                phishing: toSet(config?.antilinks_phishing_domains),
+                ipLogger: toSet(config?.antilinks_iplogger_domains)
+            };
+        } catch (error) {
+            this.bot.logger?.warn && this.bot.logger.warn(`Failed to load custom domain lists for guild ${guildId}:`, error.message);
+        }
+
+        this.guildDomainCache.set(guildId, { lists, expiresAt: Date.now() + this.guildDomainCacheTtlMs });
+        return lists;
+    }
+
     async analyzeUrl(url, guildId) {
         try {
             // Check cache first
@@ -94,7 +178,28 @@ class AntiMaliciousLinks {
 
             // Parse URL
             const parsedUrl = new URL(url);
-            const domain = parsedUrl.hostname.toLowerCase();
+            const domain = this.normalizeDomain(parsedUrl.hostname);
+
+            // Per-guild custom domain lists take priority over everything else.
+            const domainLists = await this.getGuildDomainLists(guildId);
+            if (this.matchesDomainList(domain, domainLists.allowed)) {
+                return { url, isThreat: false, threatType: 'CUSTOM_ALLOWED_DOMAIN', confidence: 0 };
+            }
+            if (this.matchesDomainList(domain, domainLists.blocked)) {
+                const result = { url, isThreat: true, threatType: 'CUSTOM_BLOCKED_DOMAIN', confidence: 0.95 };
+                this.cacheResult(url, result);
+                return result;
+            }
+            if (this.matchesDomainList(domain, domainLists.phishing)) {
+                const result = { url, isThreat: true, threatType: 'CUSTOM_PHISHING_DOMAIN', confidence: 0.95 };
+                this.cacheResult(url, result);
+                return result;
+            }
+            if (this.matchesDomainList(domain, domainLists.ipLogger)) {
+                const result = { url, isThreat: true, threatType: 'CUSTOM_IP_LOGGER', confidence: 0.9 };
+                this.cacheResult(url, result);
+                return result;
+            }
 
             // Quick checks
             const quickResult = await this.performQuickChecks(url, domain, parsedUrl);
@@ -119,7 +224,7 @@ class AntiMaliciousLinks {
 
             // If no threat detected, cache as safe
             this.cacheResult(url, { isThreat: false, threatType: 'SAFE' });
-            
+
             return {
                 url: url,
                 isThreat: false,
@@ -289,15 +394,15 @@ class AntiMaliciousLinks {
     async checkDatabase(url, domain) {
         try {
             const result = await this.bot.database.get(`
-                SELECT * FROM malicious_links 
+                SELECT * FROM malicious_links
                 WHERE url = ? OR url LIKE ?
-                ORDER BY last_checked DESC 
+                ORDER BY last_checked DESC
                 LIMIT 1
             `, [url, `%${domain}%`]);
 
             if (result) {
                 const ageHours = (Date.now() - new Date(result.last_checked).getTime()) / (1000 * 60 * 60);
-                
+
                 // If record is recent (less than 24 hours) and verified
                 if (ageHours < 24 && result.verified) {
                     return {
@@ -319,7 +424,7 @@ class AntiMaliciousLinks {
 
     async checkExternalAPIs(url, domain) {
         const integrations = this.bot.config.getIntegrationsConfig();
-        
+
         try {
             // VirusTotal API check
             if (integrations.virusTotal?.enabled && integrations.virusTotal?.apiKey) {
@@ -350,7 +455,7 @@ class AntiMaliciousLinks {
     async checkVirusTotal(url, apiKey) {
         try {
             const urlId = Buffer.from(url).toString('base64url');
-            
+
             const response = await axios.get(`https://www.virustotal.com/api/v3/urls/${urlId}`, {
                 headers: {
                     'X-Apikey': apiKey
@@ -390,7 +495,7 @@ class AntiMaliciousLinks {
 
             // URLVoid returns XML, would need proper XML parsing
             // This is a simplified check
-            if (response.data.includes('<detections>') && 
+            if (response.data.includes('<detections>') &&
                 !response.data.includes('<detections>0</detections>')) {
                 return {
                     url: domain,
@@ -443,7 +548,7 @@ class AntiMaliciousLinks {
     async updateDatabase(url, threatInfo) {
         try {
             await this.bot.database.run(`
-                INSERT OR REPLACE INTO malicious_links 
+                INSERT OR REPLACE INTO malicious_links
                 (url, threat_type, severity, source, verified, last_checked)
                 VALUES (?, ?, ?, ?, ?, ?)
             `, [
@@ -471,7 +576,7 @@ class AntiMaliciousLinks {
         if (this.urlCache.size > 1000) {
             const entries = Array.from(this.urlCache.entries());
             entries.sort((a, b) => a[1].lastChecked - b[1].lastChecked);
-            
+
             // Remove oldest 200 entries
             for (let i = 0; i < 200; i++) {
                 this.urlCache.delete(entries[i][0]);
@@ -488,12 +593,19 @@ class AntiMaliciousLinks {
             await this.bot.database.logSecurityIncident(guildId, 'MALICIOUS_LINK', 'HIGH', {
                 userId: userId,
                 channelId: message.channelId,
+                action: 'Message deleted and configured punishment evaluated',
+                module: 'Anti-Links',
                 threats: detectedThreats,
                 messageContent: message.content
             });
 
             // Delete the message immediately
             try {
+                this.bot.discordLogger?.markMessageRemoval(message, {
+                    event: 'link_filter_message_deleted',
+                    title: 'Unsafe Link Removed',
+                    module: 'Anti-Links'
+                });
                 await message.delete();
             } catch (error) {
                 this.bot.logger.error(`Failed to delete malicious link message:`, error);
@@ -502,9 +614,9 @@ class AntiMaliciousLinks {
             // Update user record
             await this.bot.database.createOrUpdateUserRecord(guildId, userId, {
                 trust_score: Math.max(0, 20), // Very low trust score
-                flags: JSON.stringify({ 
-                    maliciousLinks: true, 
-                    threats: detectedThreats.map(t => t.threatType) 
+                flags: JSON.stringify({
+                    maliciousLinks: true,
+                    threats: detectedThreats.map(t => t.threatType)
                 })
             });
 
@@ -533,9 +645,9 @@ class AntiMaliciousLinks {
             if (hasHighThreat || maxConfidence > 0.8) {
                 // Immediate timeout for high-confidence threats
                 await message.member.timeout(24 * 60 * 60 * 1000, `Malicious link detected: ${detectedThreats[0].threatType}`);
-                
+
                 await this.bot.database.run(`
-                    INSERT INTO mod_actions 
+                    INSERT INTO mod_actions
                     (guild_id, action_type, target_user_id, moderator_id, reason, duration, expires_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 `, [
@@ -592,10 +704,10 @@ class AntiMaliciousLinks {
 
     async notifyModerators(message, detectedThreats) {
         try {
+            if (this.bot.discordLogger) return;
             const config = await this.bot.database.getGuildConfig(message.guildId);
-            const logChannel = config.log_channel_id ? 
-                message.guild.channels.cache.get(config.log_channel_id) : 
-                message.guild.channels.cache.find(c => c.name.includes('log') || c.name.includes('security'));
+            const { resolveSecurityLogChannel } = require('../utils/logChannel');
+            const logChannel = resolveSecurityLogChannel(message.guild, config, ['phishing_log_channel', 'mod_log_channel']);
 
             if (logChannel) {
                 const alertEmbed = {
@@ -614,7 +726,7 @@ class AntiMaliciousLinks {
                         },
                         {
                             name: 'Threats Detected',
-                            value: detectedThreats.map(t => 
+                            value: detectedThreats.map(t =>
                                 `• ${t.threatType.replace('_', ' ')} (${(t.confidence * 100).toFixed(0)}%)`
                             ).join('\n'),
                             inline: false
@@ -641,9 +753,9 @@ class AntiMaliciousLinks {
     async scanRecentMessages(guild, hours = 1) {
         try {
             const since = new Date(Date.now() - hours * 60 * 60 * 1000);
-            
+
             const messages = await this.bot.database.all(`
-                SELECT * FROM message_logs 
+                SELECT * FROM message_logs
                 WHERE guild_id = ? AND created_at > ? AND content LIKE '%http%'
                 ORDER BY created_at DESC
             `, [guild.id, since.toISOString()]);
@@ -653,14 +765,14 @@ class AntiMaliciousLinks {
 
             for (const msgData of messages) {
                 const urls = this.extractUrls(msgData.content);
-                
+
                 for (const url of urls) {
                     scannedCount++;
                     const result = await this.analyzeUrl(url, guild.id);
-                    
+
                     if (result.isThreat) {
                         threatsFound++;
-                        
+
                         // Log retrospective threat
                         await this.bot.database.logSecurityIncident(guild.id, 'RETROSPECTIVE_THREAT', 'MEDIUM', {
                             messageId: msgData.message_id,

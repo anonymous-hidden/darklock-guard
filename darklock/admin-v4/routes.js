@@ -21,7 +21,6 @@
 
 const express = require('express');
 const crypto  = require('crypto');
-const bcrypt  = require('bcrypt');
 const path    = require('path');
 const fs      = require('fs');
 const multer  = require('multer');
@@ -30,11 +29,50 @@ const router  = express.Router();
 const Q  = require('./db/queries');
 const MW = require('./middleware');
 const db = require('../utils/database');
+const {
+  assertCanPublishAnnouncement,
+  isPublishTransition,
+  normalizeAnnouncementStatus,
+} = require('./announcement-policy');
+const {
+  cancelPublishedAnnouncement,
+  enqueuePublishedAnnouncement,
+} = require('./announcement-outbox');
+const { createReleasePublisherAuth } = require('./release-auth');
+const { hashPassword } = require('../services/PasswordHasher');
+const {
+  ROLE_DEFINITIONS,
+  hasCapability,
+  normalizeCapability,
+  normalizeRole,
+  resolveCapabilities,
+} = require('../../src/core/capabilities');
+const {
+  UPDATE_FILE_MAX_BYTES,
+  UPDATE_MAX_FILES,
+  buildUpdateUploadAuditMetadata,
+  cleanupStagedRequest,
+  createPrivateUpdateStorage,
+  normalizeVersion,
+  parseExpectedHashes,
+  prepareUpdateUploadStaging,
+  promoteStagedUpdate,
+  publicUploadError,
+  removePromotedUpdate,
+} = require('../../src/security/UpdatePackageService');
 
 const TASK_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
-const TASK_STATUSES = ['requested', 'approved', 'open', 'in progress', 'blocked', 'complete', 'denied'];
+const TASK_TYPES = ['task', 'bug', 'content', 'security', 'maintenance', 'testing'];
+const TASK_SEVERITIES = ['none', 'low', 'medium', 'high', 'critical'];
+const TASK_STATUSES = [
+  'requested', 'approved', 'open', 'new', 'confirmed', 'in progress', 'blocked',
+  'needs testing', 'fixed', 'complete', 'closed', "won't fix", 'denied',
+];
 const POLL_STATUSES = ['draft', 'published', 'archived'];
 const UPDATE_CATEGORIES = ['update', 'bug fix', 'security', 'announcement', 'maintenance'];
+const BUG_REPORT_SOURCES = new Set(['site', 'app', 'admin']);
+const BUG_REPORT_STATUSES = new Set(['open', 'reviewing', 'resolved']);
+const BUG_REPORT_SEVERITIES = new Set(['low', 'medium', 'high', 'critical']);
 
 let _discordBotRef = null;
 
@@ -42,20 +80,179 @@ function setDiscordBot(bot) {
   _discordBotRef = bot || null;
 }
 
+async function queueGlobalAnnouncement(announcement, adminId) {
+  const result = await enqueuePublishedAnnouncement({
+    id: announcement.id,
+    title: announcement.title,
+    content: announcement.content,
+    version: announcement.version,
+    category: announcement.category,
+    publishedBy: adminId,
+    publishedAt: announcement.published_at,
+  });
+  _discordBotRef?.globalAnnouncementService?.wake?.();
+  return result;
+}
+
+async function cancelGlobalAnnouncement(announcementId) {
+  const outbox = await cancelPublishedAnnouncement(announcementId);
+  const deliveries = _discordBotRef?.globalAnnouncementService?.cancelPending
+    ? await _discordBotRef.globalAnnouncementService.cancelPending(announcementId)
+    : { canceled: 0 };
+  return { outbox, deliveries };
+}
+
+async function getGlobalDistributionSummaries(announcementIds) {
+  const ids = [...new Set((announcementIds || []).map(String).filter(Boolean))].slice(0, 100);
+  if (!ids.length || !_discordBotRef?.database?.all) return new Map();
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = await _discordBotRef.database.all(`
+    SELECT announcement_id, status, COUNT(*) AS count
+    FROM global_announcement_deliveries
+    WHERE announcement_id IN (${placeholders})
+    GROUP BY announcement_id, status
+  `, ids).catch(() => []);
+  const summaries = new Map();
+  for (const row of rows) {
+    const id = String(row.announcement_id);
+    if (!summaries.has(id)) summaries.set(id, {});
+    summaries.get(id)[String(row.status)] = Number(row.count || 0);
+  }
+  return summaries;
+}
+
 function roleCanManageUpdates(role) {
-  return ['owner', 'coowner', 'admin', 'pr'].includes(String(role || '').toLowerCase());
+  return hasCapability(role, 'platform_updates');
+}
+
+const RIDGELINE_RELEASE_KEYS = Object.freeze({
+  'ridgeline-release-2026-01': `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEABNhQOJDHMZmqlvrIRSujvKAH+qyc91NrTcDEPJCD4b0=
+-----END PUBLIC KEY-----`,
+  'ridgeline-recovery-2026-01': `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAL2IXfUnUfzEsWXf7rFhm4zqNxV5Ot+C5c9ozkvgCcSA=
+-----END PUBLIC KEY-----`,
+});
+const RIDGELINE_RECOVERY_KEY_IDS = new Set(['ridgeline-recovery-2026-01']);
+const RIDGELINE_REVOKED_KEY_IDS = new Set(
+  String(process.env.RIDGELINE_REVOKED_RELEASE_KEY_IDS || '').split(',').map(value => value.trim()).filter(Boolean),
+);
+const RIDGELINE_RELEASE_HOSTS = new Set(['releases.darklock.net', 'github.com', 'objects.githubusercontent.com']);
+const RIDGELINE_CHANNELS = new Set(['stable', 'beta', 'enterprise-preview', 'development']);
+const RIDGELINE_CLASSIFICATIONS = new Set(['patch', 'minor', 'major', 'security', 'hotfix']);
+const RIDGELINE_URGENCIES = new Set(['recommended', 'required', 'emergency']);
+const RIDGELINE_UPDATE_EVENTS = new Set([
+  'check_started', 'check_succeeded', 'no_update', 'update_available', 'download_started',
+  'download_completed', 'verification_failed', 'update_staged', 'restart_requested',
+  'installation_succeeded', 'installation_failed', 'release_notes_opened', 'release_notes_dismissed',
+]);
+
+function canonicalReleaseJson(value) {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalReleaseJson).join(',')}]`;
+  if (typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalReleaseJson(value[key])}`).join(',')}}`;
+  }
+  throw new Error('invalid_release_metadata');
+}
+
+const requireReleasePublisher = createReleasePublisherAuth().middleware;
+
+function validateSignedRidgelineEnvelope(envelope) {
+  if (!envelope || typeof envelope !== 'object' || !envelope.payload || typeof envelope.signature !== 'string') {
+    throw new Error('invalid_release_envelope');
+  }
+  const payload = envelope.payload;
+  if (payload.schemaVersion !== 1 || payload.app !== 'ridgeline') throw new Error('invalid_release_identity');
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(payload.version || '')) throw new Error('invalid_release_version');
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(payload.minimumSupportedVersion || '')) throw new Error('invalid_minimum_version');
+  if (!Number.isSafeInteger(payload.metadataSequence) || payload.metadataSequence < 1) throw new Error('invalid_metadata_sequence');
+  if (!RIDGELINE_CHANNELS.has(payload.channel) || !RIDGELINE_CLASSIFICATIONS.has(payload.classification)
+    || !RIDGELINE_URGENCIES.has(payload.urgency)) throw new Error('invalid_release_policy');
+  if (!payload.releaseId || payload.releaseId.length > 160 || !payload.rollout
+    || typeof payload.rollout.seed !== 'string' || !payload.rollout.seed || payload.rollout.seed.length > 160
+    || typeof payload.rollout.paused !== 'boolean' || ![1, 5, 25, 50, 100].includes(payload.rollout.percentage)) {
+    throw new Error('invalid_rollout_policy');
+  }
+  if (typeof payload.revoked !== 'boolean') throw new Error('invalid_revocation_policy');
+  const notes = payload.releaseNotes;
+  const noteLists = notes ? [notes.highlights, notes.fixes, notes.security] : [];
+  if (!notes || typeof notes.title !== 'string' || notes.title.length > 160
+    || typeof notes.summary !== 'string' || notes.summary.length > 1000
+    || noteLists.some(items => !Array.isArray(items) || items.length > 50 || items.some(item => typeof item !== 'string' || item.length > 500))) {
+    throw new Error('invalid_release_notes');
+  }
+  const publishedAt = Date.parse(payload.publishedAt);
+  const expiresAt = Date.parse(payload.expiresAt);
+  if (!Number.isFinite(publishedAt) || !Number.isFinite(expiresAt) || expiresAt <= publishedAt || expiresAt <= Date.now()) {
+    throw new Error('invalid_release_expiry');
+  }
+  if (!Array.isArray(payload.artifacts) || payload.artifacts.length === 0) throw new Error('missing_release_artifacts');
+  for (const artifact of payload.artifacts) {
+    const url = new URL(artifact.url);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
+      || !RIDGELINE_RELEASE_HOSTS.has(url.hostname.toLowerCase())) throw new Error('unapproved_release_host');
+    if (!['win32', 'darwin', 'linux'].includes(artifact.platform) || !['x64', 'arm64', 'ia32'].includes(artifact.arch)
+      || !['nsis', 'zip', 'appimage', 'deb', 'rpm'].includes(artifact.installerType)) throw new Error('invalid_artifact_target');
+    if (!Number.isSafeInteger(artifact.size) || artifact.size <= 0 || artifact.size > 1024 * 1024 * 1024) throw new Error('invalid_artifact_size');
+    if (!/^[a-f0-9]{64}$/i.test(artifact.sha256 || '') || !/^[A-Za-z0-9+/]{86}==$/.test(artifact.sha512 || '')) {
+      throw new Error('invalid_artifact_digest');
+    }
+  }
+  if (RIDGELINE_REVOKED_KEY_IDS.has(payload.keyId)) throw new Error('revoked_release_key');
+  const publicKey = RIDGELINE_RELEASE_KEYS[payload.keyId];
+  if (!publicKey) throw new Error('unknown_release_key');
+  const signature = Buffer.from(envelope.signature, 'base64');
+  if (signature.length !== 64 || !crypto.verify(null, Buffer.from(canonicalReleaseJson(payload)), publicKey, signature)) {
+    throw new Error('invalid_release_signature');
+  }
+  if (RIDGELINE_RECOVERY_KEY_IDS.has(payload.keyId)) {
+    const emergencyRecovery = ['security', 'hotfix'].includes(payload.classification)
+      && payload.urgency === 'emergency'
+      && payload.rollout.percentage === 100
+      && payload.rollout.paused === false;
+    if (process.env.RIDGELINE_RECOVERY_PUBLISH_ENABLED !== 'true' || !emergencyRecovery) {
+      throw new Error('recovery_release_not_authorized');
+    }
+  }
+  return payload;
+}
+
+async function publishSignedRidgelineEnvelope(envelope, sourceCommit, actor, ipAddress, authorization = null) {
+  const payload = validateSignedRidgelineEnvelope(envelope);
+  if (!/^[a-f0-9]{40,64}$/i.test(sourceCommit || '')) throw new Error('invalid_source_commit');
+  const previous = await db.get(`SELECT metadata_sequence FROM app_updates WHERE app = 'ridgeline' AND version = ?`, [payload.version]);
+  if (previous && payload.metadataSequence <= Number(previous.metadata_sequence || 0)) throw new Error('stale_metadata_sequence');
+  const update = await Q.upsertSignedRidgelineUpdate({ envelope, sourceCommit, publishedBy: actor });
+  await Q.logAudit({
+    admin_id: actor, admin_email: actor, action: payload.revoked ? 'revoke_signed_release' : 'publish_signed_release',
+    category: 'app_updates', target_type: 'signed_release', target_id: payload.releaseId,
+    new_value: {
+      version: payload.version, metadataSequence: payload.metadataSequence, channel: payload.channel,
+      classification: payload.classification, urgency: payload.urgency, rollout: payload.rollout,
+      sourceCommit, keyId: payload.keyId, artifactHashes: payload.artifacts.map(item => item.sha256),
+      publicationAuthorization: authorization ? {
+        method: authorization.method,
+        id: authorization.authorizationId,
+        expiresAt: authorization.expiresAt,
+        repository: authorization.repository || null,
+        ref: authorization.ref || null,
+        workflowRef: authorization.workflowRef || null,
+        environment: authorization.environment || null,
+      } : { method: 'admin-session' },
+    },
+    ip_address: ipAddress,
+  });
+  return update;
 }
 
 function roleCanPublishPolls(role) {
-  return ['owner', 'coowner', 'admin'].includes(String(role || '').toLowerCase());
-}
-
-function roleCanCreateTasks(role) {
-  return ['owner', 'coowner'].includes(String(role || '').toLowerCase());
+  return hasCapability(role, 'polls');
 }
 
 function roleCanManageServers(role) {
-  return ['owner', 'coowner', 'admin'].includes(String(role || '').toLowerCase());
+  return hasCapability(role, 'server');
 }
 
 function computePremiumExpiry(duration, customDate) {
@@ -113,6 +310,7 @@ function canViewTaskForRole(admin, task) {
   const role = String(admin.role || '').toLowerCase();
   if (['owner', 'coowner'].includes(role)) return true;
 
+  if (task.requested_by === admin.id || task.created_by === admin.id) return true;
   if (task.assigned_user_id && task.assigned_user_id === admin.id) return true;
   if (task.assigned_role && task.assigned_role === role) return true;
 
@@ -130,6 +328,138 @@ function canViewTaskForRole(admin, task) {
 
   if (role === 'admin') return true;
   return false;
+}
+
+function inputError(message) {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+}
+
+function boundedText(value, field, maxLength, { required = false } = {}) {
+  if (value === undefined || value === null) {
+    if (required) throw inputError(`${field} is required`);
+    return null;
+  }
+  if (typeof value !== 'string') throw inputError(`${field} must be text`);
+  const text = value.trim();
+  if (required && !text) throw inputError(`${field} is required`);
+  if (text.length > maxLength) throw inputError(`${field} is too long`);
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(text)) {
+    throw inputError(`${field} contains unsupported characters`);
+  }
+  return text || null;
+}
+
+function normalizedDate(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string') throw inputError(`${field} must be a date`);
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw inputError(`${field} must be a valid date`);
+  return date.toISOString();
+}
+
+function normalizedHttpsLinks(value, field, maxItems = 8) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw inputError(`${field} must contain at most ${maxItems} links`);
+  }
+  const links = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length > 500) throw inputError(`${field} contains an invalid link`);
+    let parsed;
+    try { parsed = new URL(item.trim()); } catch (_) { throw inputError(`${field} contains an invalid link`); }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      throw inputError(`${field} links must use HTTPS without embedded credentials`);
+    }
+    links.push(parsed.toString());
+  }
+  return [...new Set(links)];
+}
+
+function normalizeTaskPayload(body, { partial = false, allowAssignment = false } = {}) {
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const owns = key => Object.prototype.hasOwnProperty.call(source, key);
+  const task = {};
+
+  if (!partial || owns('title')) task.title = boundedText(source.title, 'Task title', 160, { required: true });
+  if (!partial || owns('description')) task.description = boundedText(source.description || '', 'Task description', 12000) || '';
+  if (!partial || owns('task_type')) {
+    const taskType = String(source.task_type || 'task').trim().toLowerCase();
+    if (!TASK_TYPES.includes(taskType)) throw inputError('Invalid task type');
+    task.task_type = taskType;
+  }
+  if (!partial || owns('severity')) {
+    const severity = String(source.severity || 'none').trim().toLowerCase();
+    if (!TASK_SEVERITIES.includes(severity)) throw inputError('Invalid task severity');
+    task.severity = severity;
+  }
+  if (!partial || owns('priority')) {
+    const priority = String(source.priority || 'normal').trim().toLowerCase();
+    if (!TASK_PRIORITIES.includes(priority)) throw inputError('Invalid task priority');
+    task.priority = priority;
+  }
+  if (owns('status')) {
+    const status = String(source.status || '').trim().toLowerCase();
+    if (!TASK_STATUSES.includes(status)) throw inputError('Invalid task status');
+    task.status = status;
+  }
+  if (!partial || owns('category')) {
+    const category = boundedText(source.category || '', 'Task category', 64);
+    if (category && !/^[a-z0-9][a-z0-9 _.-]*$/i.test(category)) throw inputError('Task category contains unsupported characters');
+    task.category = category;
+  }
+  if (!partial || owns('links')) task.links = normalizedHttpsLinks(source.links, 'Task links');
+  if (!partial || owns('due_date')) task.due_date = normalizedDate(source.due_date, 'Due date');
+
+  if (allowAssignment) {
+    if (owns('assigned_role')) {
+      const assignedRole = source.assigned_role ? normalizeRole(source.assigned_role) : null;
+      if (source.assigned_role && (!assignedRole || assignedRole === 'owner')) throw inputError('Invalid assigned role');
+      task.assigned_role = assignedRole;
+    }
+    if (owns('assigned_user_id')) {
+      task.assigned_user_id = boundedText(source.assigned_user_id || '', 'Assigned user', 128);
+    }
+  }
+
+  return task;
+}
+
+function normalizeBugSubmission(body) {
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const severity = String(source.severity || 'medium').trim().toLowerCase();
+  if (!BUG_REPORT_SEVERITIES.has(severity)) throw inputError('Invalid report severity');
+  return {
+    title: boundedText(source.title, 'Bug title', 160, { required: true }),
+    description: boundedText(source.description, 'Bug description', 12000, { required: true }),
+    severity,
+    app_version: boundedText(source.app_version || '', 'App version', 80),
+    environment: boundedText(source.environment || '', 'Environment', 500),
+    reproduction_steps: boundedText(source.reproduction_steps || '', 'Reproduction steps', 8000),
+    expected_result: boundedText(source.expected_result || '', 'Expected result', 8000),
+    actual_result: boundedText(source.actual_result || '', 'Actual result', 8000),
+    browser: boundedText(source.browser || '', 'Browser', 160),
+    device: boundedText(source.device || '', 'Device', 160),
+    attachment_urls: normalizedHttpsLinks(source.attachment_urls, 'Attachment links', 5),
+    logs: boundedText(source.logs || '', 'Logs', 12000),
+  };
+}
+
+function sendInputFailure(res, error, fallback) {
+  if (error?.statusCode === 400) {
+    return res.status(400).json({ success: false, error: error.message });
+  }
+  return res.status(500).json({ success: false, error: fallback });
+}
+
+async function requireTaskAssignee(adminId) {
+  if (!adminId) return null;
+  const admin = await Q.getAdminById(adminId);
+  if (!admin || !admin.active || !hasCapability(admin.role, 'tasks')) {
+    throw inputError('Selected assignee cannot access tasks');
+  }
+  return admin.id;
 }
 
 function isDiscordWebhookUrl(value) {
@@ -193,45 +523,72 @@ async function sendAnnouncementToDiscordWebhook({ title, content, version, visib
 }
 
 // ── File upload config for update packages ──────────────────────────────────────
-const UPDATES_DIR = path.join(__dirname, '../downloads/updates');
-if (!fs.existsSync(UPDATES_DIR)) fs.mkdirSync(UPDATES_DIR, { recursive: true });
+const UPDATES_DIR = path.resolve(__dirname, '../downloads/updates');
+const configuredPrivateDataRoot = process.env.DARKLOCK_PRIVATE_DATA_DIR;
+if (configuredPrivateDataRoot && !path.isAbsolute(configuredPrivateDataRoot)) {
+  throw new Error('FATAL: DARKLOCK_PRIVATE_DATA_DIR must be an absolute path');
+}
+const PRIVATE_DATA_ROOT = configuredPrivateDataRoot || path.resolve(__dirname, '../../data/private');
+const UPDATE_STAGING_DIR = path.join(PRIVATE_DATA_ROOT, 'admin-update-staging');
+if (!fs.existsSync(UPDATES_DIR)) fs.mkdirSync(UPDATES_DIR, { recursive: true, mode: 0o750 });
 
-const updateStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    // Sanitize version to prevent path traversal (only allow alphanumeric, dots, hyphens)
-    const version = (req.body.version || 'unknown').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const versionDir = path.join(UPDATES_DIR, version);
-    // Verify resolved path stays within UPDATES_DIR
-    const resolved = path.resolve(versionDir);
-    if (!resolved.startsWith(path.resolve(UPDATES_DIR))) {
-      return cb(new Error('Invalid version path'));
-    }
-    if (!fs.existsSync(versionDir)) fs.mkdirSync(versionDir, { recursive: true });
-    cb(null, versionDir);
-  },
-  filename: (req, file, cb) => {
-    // Keep original filename but sanitize
-    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    cb(null, safeName);
-  },
-});
+const updateStorage = createPrivateUpdateStorage({ stagingRoot: UPDATE_STAGING_DIR });
 const uploadUpdate = multer({
   storage: updateStorage,
-  limits: { fileSize: 500 * 1024 * 1024 }, // 500MB max
-  fileFilter: (req, file, cb) => {
-    const allowed = ['.exe', '.msi', '.deb', '.AppImage', '.dmg', '.tar.gz', '.zip', '.sig'];
-    const ext = path.extname(file.originalname).toLowerCase();
-    // Also allow .tar.gz which has .gz ext
-    if (allowed.some(a => file.originalname.toLowerCase().endsWith(a))) cb(null, true);
-    else cb(new Error(`File type ${ext} not allowed. Allowed: ${allowed.join(', ')}`));
+  limits: {
+    fileSize: UPDATE_FILE_MAX_BYTES,
+    files: UPDATE_MAX_FILES,
+    fields: 8,
+    fieldNameSize: 64,
+    fieldSize: 32 * 1024,
+    parts: UPDATE_MAX_FILES + 8,
   },
 });
 
+function updateUploadFingerprint(req) {
+  const clientAddress = MW.getClientIP(req);
+  const secret = process.env.ADMIN_JWT_SECRET;
+  if (!secret || !clientAddress) return null;
+  return `hmac:${crypto.createHmac('sha256', secret).update(clientAddress).digest('hex').slice(0, 24)}`;
+}
+
+async function logUpdateUploadAttempt(req, outcome, reason, files, app, version) {
+  if (!req.admin?.id) return;
+  const metadata = buildUpdateUploadAuditMetadata({ outcome, reason, files, app, version });
+  await Q.logAudit({
+    admin_id: req.admin.id,
+    admin_email: null,
+    action: outcome === 'accepted' ? 'upload_update_files' : 'reject_update_files',
+    category: 'app_updates',
+    target_type: 'update_files',
+    target_id: metadata.version,
+    new_value: metadata,
+    ip_address: updateUploadFingerprint(req),
+  });
+}
+
+async function cleanupUpdateUploadRequest(req) {
+  if (!req.updateUploadRequestId) return;
+  await cleanupStagedRequest(
+    UPDATE_STAGING_DIR,
+    path.join(UPDATE_STAGING_DIR, req.updateUploadRequestId),
+  ).catch(() => {});
+}
+
 // ── Public endpoint (no auth) — app update polling ──────────────────────────────
+router.use(MW.attachRequestContext);
+
 router.get('/app/latest-update', async (req, res) => {
   try {
-    const channel = req.query.channel === 'beta' ? 'beta' : 'stable';
+    const requestedChannel = String(req.query.channel || 'stable');
+    const channel = RIDGELINE_CHANNELS.has(requestedChannel) ? requestedChannel : 'stable';
     const app = req.query.app || 'secure-guard';
+    if (app === 'ridgeline' && req.query.format === 'signed-v1') {
+      const signed = await Q.getLatestSignedRidgelineUpdate(channel);
+      res.set('Cache-Control', 'no-store');
+      if (!signed) return res.json({ available: false });
+      return res.json({ payload: JSON.parse(signed.metadata_json), signature: signed.metadata_signature });
+    }
     const update = await Q.getLatestAppUpdate(channel, app);
     if (!update) return res.json({ available: false });
     res.json({
@@ -284,6 +641,19 @@ router.get('/app/update-history/:app', async (req, res) => {
     const app = req.params.app;
     const limit = Math.min(Number(req.query.limit) || 20, 50);
     const updates = await Q.getAppUpdateHistory(app, limit);
+    if (app === 'ridgeline') {
+      return res.json({ success: true, updates: updates.filter(u => u.metadata_json).map(u => {
+        const payload = JSON.parse(u.metadata_json);
+        return {
+          version: payload.version,
+          channel: payload.channel,
+          classification: payload.classification,
+          urgency: payload.urgency,
+          publishedAt: payload.publishedAt,
+          releaseNotes: payload.releaseNotes,
+        };
+      }) });
+    }
     res.json({ success: true, updates: updates.map(u => ({
       version: u.version,
       title: u.title,
@@ -339,6 +709,43 @@ router.get('/shop/public', async (req, res) => {
   }
 });
 
+// CI-only release publication. Bearer authentication is independent from the
+// browser admin session and the route is deliberately declared before admin auth.
+router.post('/app/publish-signed', MW.sensitiveActionLimiter, requireReleasePublisher, async (req, res) => {
+  try {
+    const publisher = req.releasePublisher;
+    const update = await publishSignedRidgelineEnvelope(
+      req.body?.envelope,
+      req.body?.sourceCommit,
+      publisher?.actor || 'ridgeline-release-ci',
+      MW.getClientIP(req),
+      publisher,
+    );
+    res.status(201).json({ success: true, releaseId: update.release_id, version: update.version });
+  } catch (err) {
+    console.error('[Admin v4] Signed release publication rejected:', err.message);
+    res.status(400).json({ success: false, error: 'Signed release publication rejected' });
+  }
+});
+
+router.post('/app/update-telemetry', MW.apiLimiter, async (req, res) => {
+  try {
+    const { version, event, errorCode, platform, architecture } = req.body || {};
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version || '') || !RIDGELINE_UPDATE_EVENTS.has(event)) {
+      return res.status(400).json({ success: false, error: 'Invalid update event' });
+    }
+    const safeError = typeof errorCode === 'string' && /^[a-z0-9_]{1,64}$/.test(errorCode) ? errorCode : null;
+    await Q.recordAppUpdateEvent({
+      id: crypto.randomUUID(), app: 'ridgeline', version, event, errorCode: safeError,
+      platform: ['win32', 'darwin', 'linux'].includes(platform) ? platform : null,
+      architecture: ['x64', 'arm64', 'ia32'].includes(architecture) ? architecture : null,
+    });
+    res.status(202).json({ success: true });
+  } catch {
+    res.status(202).json({ success: true });
+  }
+});
+
 // ═══════════════════════════════════════════════════════════════════════════════
 //  ALL ROUTES BELOW REQUIRE ADMIN AUTH + CSRF
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -357,50 +764,34 @@ router.use(MW.requireCSRF);      // Validates X-CSRF-Token on POST/PUT/PATCH/DEL
 // ── Shell data (sidebar, admin info, permissions) ───────────────────────────────
 router.get('/shell', async (req, res) => {
   try {
-    const { ROLE_HIERARCHY } = require('./db/schema');
     const level = req.admin.level;
-    const role = String(req.admin.role || '').toLowerCase();
-
-    const canSee = {
-      overview: true,
-      tickets: ['owner', 'coowner', 'admin', 'mod'].includes(role),
-      announcements: ['owner', 'coowner', 'admin', 'pr'].includes(role),
-      accounts: ['owner', 'coowner', 'admin'].includes(role),
-      roles: ['owner', 'coowner'].includes(role),
-      app_updates: ['owner', 'coowner', 'admin'].includes(role),
-      shop: ['owner', 'coowner', 'admin'].includes(role),
-      server: ['owner', 'coowner', 'admin'].includes(role),
-      polls: ['owner', 'coowner', 'admin'].includes(role),
-      tasks: ['owner', 'coowner', 'admin', 'mod', 'bug_tester', 'pr'].includes(role),
-      bug_reports: ['owner', 'coowner', 'admin', 'mod', 'bug_tester', 'helper'].includes(role),
-      system_logs: ['owner', 'coowner', 'admin', 'mod'].includes(role),
-      maintenance: ['owner', 'coowner', 'admin'].includes(role),
-      settings: ['owner', 'coowner', 'admin'].includes(role),
-      analytics: ['owner', 'coowner', 'admin', 'mod'].includes(role),
-    };
+    const role = normalizeRole(req.admin.role);
+    const permissionRows = await Q.getRolePermissions(role || req.admin.role);
+    const capabilities = new Set(resolveCapabilities(role, permissionRows));
 
     const tabs = [
-      { id: 'overview',       label: 'Overview',              icon: 'layout-dashboard', minLevel: 0 },
-      { id: 'tickets',        label: 'Tickets',               icon: 'ticket',           minLevel: 30 },
-      { id: 'announcements',  label: 'Platform Updates',      icon: 'megaphone',        minLevel: 50 },
-      { id: 'accounts',       label: 'Accounts',              icon: 'users',            minLevel: 50 },
-      { id: 'roles',          label: 'Role & Access',         icon: 'shield-check',     minLevel: 90 },
-      { id: 'app-updates',    label: 'App Updates',           icon: 'download-cloud',   minLevel: 50 },
-      { id: 'shop',           label: 'Shop',                  icon: 'shopping-bag',     minLevel: 50 },
-      { id: 'server',         label: 'Server',                icon: 'server',           minLevel: 70 },
-      { id: 'polls',          label: 'Polls',                 icon: 'bar-chart-3',      minLevel: 50 },
-      { id: 'tasks',          label: 'Tasks',                 icon: 'check-square',     minLevel: 30 },
-      { id: 'bug-reports',    label: 'Bug Reports',           icon: 'bug',              minLevel: 30 },
-      { id: 'system-logs',    label: 'System Logs',           icon: 'file-text',        minLevel: 30 },
-      { id: 'maintenance',    label: 'Maintenance',           icon: 'tool',             minLevel: 70 },
-      { id: 'settings',       label: 'Platform Settings',     icon: 'settings',         minLevel: 50 },
-      { id: 'analytics',      label: 'Analytics',             icon: 'chart-bar',        minLevel: 30 },
-    ].filter(t => level >= t.minLevel && canSee[t.id.replace('-', '_')] !== false);
+      { id: 'overview',       label: 'Overview',              icon: 'layout-dashboard', capability: 'overview' },
+      { id: 'tickets',        label: 'Tickets',               icon: 'ticket',           capability: 'tickets' },
+      { id: 'announcements',  label: 'Platform Updates',      icon: 'megaphone',        capability: 'platform_updates' },
+      { id: 'accounts',       label: 'Accounts',              icon: 'users',            capability: 'accounts' },
+      { id: 'roles',          label: 'Role & Access',         icon: 'shield-check',     capability: 'roles' },
+      { id: 'app-updates',    label: 'App Updates',           icon: 'download-cloud',   capability: 'app_updates' },
+      { id: 'shop',           label: 'Shop',                  icon: 'shopping-bag',     capability: 'shop' },
+      { id: 'server',         label: 'Server',                icon: 'server',           capability: 'server' },
+      { id: 'polls',          label: 'Polls',                 icon: 'bar-chart-3',      capability: 'polls' },
+      { id: 'tasks',          label: 'Tasks',                 icon: 'check-square',     capability: 'tasks' },
+      { id: 'bug-reports',    label: 'Bug Reports',           icon: 'bug',              capability: 'bug_reports' },
+      { id: 'system-logs',    label: 'System Logs',           icon: 'file-text',        capability: 'system_logs' },
+      { id: 'maintenance',    label: 'Maintenance',           icon: 'tool',             capability: 'maintenance' },
+      { id: 'settings',       label: 'Platform Settings',     icon: 'settings',         capability: 'settings' },
+      { id: 'analytics',      label: 'Analytics',             icon: 'chart-bar',        capability: 'analytics' },
+    ].filter(tab => capabilities.has(tab.capability));
 
     res.json({
       success: true,
       admin: { id: req.admin.id, email: req.admin.email, name: req.admin.name, role: req.admin.role, level },
       tabs,
+      capabilities: [...capabilities].sort(),
     });
   } catch (err) {
     console.error('[Admin v4] Shell error:', err);
@@ -411,7 +802,7 @@ router.get('/shell', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  1) OVERVIEW
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/overview', MW.helperOrAbove, async (req, res) => {
+router.get('/overview', MW.requirePermission('overview'), async (req, res) => {
   try {
     const stats = await Q.getOverviewStats();
     const sessions = await Q.getActiveSessions();
@@ -434,19 +825,23 @@ router.get('/overview', MW.helperOrAbove, async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  2) ANNOUNCEMENTS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/announcements', MW.helperOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
+router.get('/announcements', MW.requirePermission('platform_updates'), MW.helperOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
   try {
     const data = await Q.getAnnouncements({
       limit: Number(req.query.limit) || 50,
       offset: Number(req.query.offset) || 0,
     });
-    res.json({ success: true, announcements: data });
+    const summaries = await getGlobalDistributionSummaries(data.map(item => item.id));
+    res.json({
+      success: true,
+      announcements: data.map(item => ({ ...item, distribution: summaries.get(String(item.id)) || null }))
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to load announcements' });
   }
 });
 
-router.post('/announcements', MW.helperOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
+router.post('/announcements', MW.requirePermission('platform_updates'), MW.helperOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     if (!roleCanManageUpdates(role)) {
@@ -460,14 +855,13 @@ router.post('/announcements', MW.helperOrAbove, MW.auditLog('platform_updates'),
       ? String(category).toLowerCase()
       : 'update';
 
-    const requestedStatus = String(status || 'published').toLowerCase();
-    if (!['draft', 'published', 'archived'].includes(requestedStatus)) {
-      return res.status(400).json({ success: false, error: 'Invalid status for platform update' });
+    let finalStatus;
+    try {
+      finalStatus = normalizeAnnouncementStatus(status, 'draft');
+      if (finalStatus === 'published') assertCanPublishAnnouncement(role);
+    } catch (error) {
+      return res.status(error.status || 400).json({ success: false, error: error.message });
     }
-
-    const finalStatus = requestedStatus === 'published' && !['owner', 'coowner', 'admin', 'pr'].includes(role)
-      ? 'draft'
-      : requestedStatus;
 
     const autoVersion = version || await Q.getNextAnnouncementVersion();
 
@@ -490,38 +884,48 @@ router.post('/announcements', MW.helperOrAbove, MW.auditLog('platform_updates'),
       published_at: finalStatus === 'published' ? new Date().toISOString() : null,
     });
 
-    // Also push to the updates table so it appears on /platform/update
-    try {
-      const _db = require('../utils/database');
-      const _now = new Date().toISOString();
-      await _db.run(`
-        INSERT OR IGNORE INTO updates (id, title, version, type, content, published_at, created_by, created_at)
-        VALUES (?, ?, ?, 'minor', ?, ?, ?, ?)
-      `, [id, title, autoVersion, content, _now, req.admin.id, _now]);
-    } catch (e) { console.error('[Admin v4] updates sync error:', e.message); /* non-critical */ }
+    let distribution = null;
+    if (finalStatus === 'published') {
+      // Drafts are private admin records. Only a publish action may create
+      // public update records or notify external Discord destinations.
+      try {
+        const _db = require('../utils/database');
+        const _now = announcement.published_at || new Date().toISOString();
+        await _db.run(`
+          INSERT OR REPLACE INTO updates (id, title, version, type, content, published_at, created_by, created_at)
+          VALUES (?, ?, ?, 'minor', ?, ?, ?, COALESCE((SELECT created_at FROM updates WHERE id = ?), ?))
+        `, [id, title, autoVersion, content, _now, req.admin.id, id, _now]);
+        distribution = await queueGlobalAnnouncement(announcement, req.admin.id);
+      } catch (error) {
+        await db.run(`DELETE FROM updates WHERE id = ?`, [id]).catch(() => {});
+        await Q.deleteAnnouncement(id).catch(() => {});
+        throw new Error(`Could not publish platform update: ${error.message}`);
+      }
 
-    // Optional Discord announcement mirror (non-blocking for admin UX).
-    try {
-      await sendAnnouncementToDiscordWebhook({
-        title,
-        content,
-        version: autoVersion,
-        visibility: visibility || 'public',
-        pinned: !!pinned,
-        authorEmail: req.admin.email,
-      });
-    } catch (e) {
-      console.error('[Admin v4] Discord announcement webhook error:', e.message || e);
+      // The webhook is an optional mirror. A failed mirror is reported in the
+      // server logs without turning a durable publication into a false failure.
+      try {
+        await sendAnnouncementToDiscordWebhook({
+          title,
+          content,
+          version: autoVersion,
+          visibility: visibility || 'public',
+          pinned: !!pinned,
+          authorEmail: req.admin.email,
+        });
+      } catch (error) {
+        console.error('[Admin v4] Discord announcement webhook error:', error.message || error);
+      }
     }
 
-    res.json({ success: true, announcement });
+    res.json({ success: true, announcement, distribution });
   } catch (err) {
     console.error('[Admin v4] Create announcement error:', err);
     res.status(500).json({ success: false, error: 'Failed to create announcement' });
   }
 });
 
-router.put('/announcements/:id', MW.helperOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
+router.put('/announcements/:id', MW.requirePermission('platform_updates'), MW.helperOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
   try {
     const existing = await Q.getAnnouncementById(req.params.id);
     if (!existing) return res.status(404).json({ success: false, error: 'Not found' });
@@ -536,19 +940,20 @@ router.put('/announcements/:id', MW.helperOrAbove, MW.auditLog('platform_updates
       return res.status(400).json({ success: false, error: 'Invalid update category' });
     }
 
-    if (patch.status) {
-      const nextStatus = String(patch.status).toLowerCase();
-      if (!['draft', 'published', 'archived'].includes(nextStatus)) {
-        return res.status(400).json({ success: false, error: 'Invalid update status' });
+    if (patch.status !== undefined) {
+      try {
+        patch.status = normalizeAnnouncementStatus(patch.status);
+        if (patch.status === 'published') assertCanPublishAnnouncement(role);
+      } catch (error) {
+        return res.status(error.status || 400).json({ success: false, error: error.message });
       }
-      patch.status = nextStatus;
-      if (nextStatus === 'published' && !existing.published_at) {
-        patch.published_at = new Date().toISOString();
-      }
+      if (isPublishTransition(existing.status, patch.status)) patch.published_at = new Date().toISOString();
     }
 
     const updated = await Q.updateAnnouncement(req.params.id, patch);
 
+    const newlyPublished = isPublishTransition(existing.status, updated?.status);
+    let distribution = null;
     if (updated?.status === 'published') {
       try {
         const _db = require('../utils/database');
@@ -567,17 +972,53 @@ router.put('/announcements/:id', MW.helperOrAbove, MW.auditLog('platform_updates
           updated.id,
           _now,
         ]);
-      } catch (_) { /* non-critical */ }
+      } catch (error) {
+        return res.status(500).json({ success: false, error: 'Announcement saved, but public update synchronization failed' });
+      }
+
+      if (newlyPublished) {
+        try {
+          distribution = await queueGlobalAnnouncement(updated, req.admin.id);
+        } catch (error) {
+          await Q.updateAnnouncement(updated.id, { status: 'draft' }).catch(() => {});
+          await db.run(`DELETE FROM updates WHERE id = ?`, [updated.id]).catch(() => {});
+          return res.status(500).json({
+            success: false,
+            error: 'Announcement was returned to draft because guild delivery could not be queued'
+          });
+        }
+        try {
+          await sendAnnouncementToDiscordWebhook({
+            title: updated.title,
+            content: updated.content,
+            version: updated.version,
+            visibility: updated.visibility,
+            pinned: !!updated.pinned,
+            authorEmail: req.admin.email,
+          });
+        } catch (error) {
+          console.error('[Admin v4] Discord announcement webhook error:', error.message || error);
+        }
+      }
+    } else if (existing.status === 'published') {
+      try {
+        const _db = require('../utils/database');
+        await _db.run(`DELETE FROM updates WHERE id = ?`, [updated.id]);
+        await cancelGlobalAnnouncement(updated.id);
+      } catch (error) {
+        return res.status(500).json({ success: false, error: 'Announcement saved, but public update removal failed' });
+      }
     }
 
-    res.json({ success: true, announcement: updated });
+    res.json({ success: true, announcement: updated, distribution });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Failed to update announcement' });
   }
 });
 
-router.delete('/announcements/:id', MW.adminOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
+router.delete('/announcements/:id', MW.requirePermission('platform_updates'), MW.adminOrAbove, MW.auditLog('platform_updates'), async (req, res) => {
   try {
+    await cancelGlobalAnnouncement(req.params.id);
     await Q.deleteAnnouncement(req.params.id);
     try {
       const _db = require('../utils/database');
@@ -592,7 +1033,7 @@ router.delete('/announcements/:id', MW.adminOrAbove, MW.auditLog('platform_updat
 // ═══════════════════════════════════════════════════════════════════════════════
 //  3) ACCOUNTS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/accounts', MW.modOrAbove, MW.auditLog('accounts'), async (req, res) => {
+router.get('/accounts', MW.requirePermission('accounts'), MW.modOrAbove, MW.auditLog('accounts'), async (req, res) => {
   try {
     const { search, filter, limit, offset } = req.query;
     const data = await Q.getAccounts({ search, filter, limit: Number(limit) || 50, offset: Number(offset) || 0 });
@@ -602,7 +1043,7 @@ router.get('/accounts', MW.modOrAbove, MW.auditLog('accounts'), async (req, res)
   }
 });
 
-router.get('/accounts/summary', MW.modOrAbove, MW.auditLog('accounts'), async (req, res) => {
+router.get('/accounts/summary', MW.requirePermission('accounts'), MW.modOrAbove, MW.auditLog('accounts'), async (req, res) => {
   try {
     const accountSearch = String(req.query.accountSearch || req.query.search || '').trim();
     const accountFilter = String(req.query.accountFilter || '').trim();
@@ -705,7 +1146,7 @@ router.get('/accounts/summary', MW.modOrAbove, MW.auditLog('accounts'), async (r
   }
 });
 
-router.get('/accounts/:id', MW.modOrAbove, async (req, res) => {
+router.get('/accounts/:id', MW.requirePermission('accounts'), MW.modOrAbove, async (req, res) => {
   try {
     const account = await Q.getAccountById(req.params.id);
     if (!account) return res.status(404).json({ success: false, error: 'Account not found' });
@@ -717,7 +1158,7 @@ router.get('/accounts/:id', MW.modOrAbove, async (req, res) => {
   }
 });
 
-router.post('/accounts/:id/set-plan', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/:id/set-plan', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     const nextPlan = normalizeUserPlan(req.body?.plan);
     if (!nextPlan) {
@@ -758,7 +1199,7 @@ router.post('/accounts/:id/set-plan', MW.adminOrAbove, MW.sensitiveActionLimiter
   }
 });
 
-router.post('/accounts/:id/grant-premium', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/:id/grant-premium', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
   try {
     const updated = await Q.setAccountPlan(req.params.id, 'pro', req.admin.email);
     let mirror = { mirrored: false, discordId: null };
@@ -770,7 +1211,7 @@ router.post('/accounts/:id/grant-premium', MW.adminOrAbove, MW.sensitiveActionLi
   }
 });
 
-router.post('/accounts/:id/remove-premium', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/:id/remove-premium', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
   try {
     const updated = await Q.setAccountPlan(req.params.id, 'free', req.admin.email);
     let mirror = { mirrored: false, discordId: null };
@@ -787,7 +1228,7 @@ router.post('/accounts/:id/remove-premium', MW.adminOrAbove, MW.sensitiveActionL
 // which is what actually gates bot features and the Discord dashboard. Platform
 // account plans (set-plan above) do NOT link to Discord IDs, so these routes are
 // the correct way to grant Pro/Enterprise to a real Discord user or server.
-router.post('/accounts/discord-grant', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/discord-grant', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     if (!_discordBotRef?.database?.setManualPlanGrant) {
       return res.status(503).json({ success: false, error: 'Discord bot database is not available' });
@@ -836,7 +1277,7 @@ router.post('/accounts/discord-grant', MW.adminOrAbove, MW.sensitiveActionLimite
   }
 });
 
-router.post('/accounts/discord-revoke', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/discord-revoke', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
   try {
     if (!_discordBotRef?.database?.setManualPlanGrant) {
       return res.status(503).json({ success: false, error: 'Discord bot database is not available' });
@@ -879,7 +1320,7 @@ router.post('/accounts/discord-revoke', MW.adminOrAbove, MW.sensitiveActionLimit
   }
 });
 
-router.get('/accounts/servers/search', MW.adminOrAbove, MW.auditLog('accounts'), async (req, res) => {
+router.get('/accounts/servers/search', MW.requirePermission('accounts.server_lookup'), MW.adminOrAbove, MW.auditLog('accounts'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     if (!roleCanManageServers(role)) {
@@ -896,7 +1337,7 @@ router.get('/accounts/servers/search', MW.adminOrAbove, MW.auditLog('accounts'),
   }
 });
 
-router.get('/accounts/servers/:serverId', MW.adminOrAbove, MW.auditLog('accounts'), async (req, res) => {
+router.get('/accounts/servers/:serverId', MW.requirePermission('accounts.server_lookup'), MW.adminOrAbove, MW.auditLog('accounts'), async (req, res) => {
   try {
     const serverId = String(req.params.serverId || '').trim();
     const row = await Q.getServerAccountById(serverId);
@@ -947,7 +1388,7 @@ router.get('/accounts/servers/:serverId', MW.adminOrAbove, MW.auditLog('accounts
   }
 });
 
-router.post('/accounts/servers/:serverId/sync', MW.adminOrAbove, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/servers/:serverId/sync', MW.requirePermission('accounts.server_lookup'), MW.adminOrAbove, MW.auditLog('accounts'), async (req, res) => {
   try {
     const { server_name, owner_user_id, bot_joined, notes } = req.body || {};
     const updated = await Q.upsertServerAccount({
@@ -964,7 +1405,7 @@ router.post('/accounts/servers/:serverId/sync', MW.adminOrAbove, MW.auditLog('ac
   }
 });
 
-router.post('/accounts/servers/:serverId/grant-premium', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/servers/:serverId/grant-premium', MW.requirePermission('accounts.server_premium'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     if (!['owner', 'coowner', 'admin'].includes(role)) {
@@ -998,7 +1439,7 @@ router.post('/accounts/servers/:serverId/grant-premium', MW.adminOrAbove, MW.sen
   }
 });
 
-router.post('/accounts/servers/:serverId/remove-premium', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/servers/:serverId/remove-premium', MW.requirePermission('accounts.server_premium'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     if (!['owner', 'coowner', 'admin'].includes(role)) {
@@ -1029,7 +1470,7 @@ router.post('/accounts/servers/:serverId/remove-premium', MW.adminOrAbove, MW.se
   }
 });
 
-router.post('/accounts/servers/:serverId/block', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/servers/:serverId/block', MW.requirePermission('accounts.server_block'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     if (!['owner', 'coowner', 'admin'].includes(role)) {
@@ -1061,7 +1502,7 @@ router.post('/accounts/servers/:serverId/block', MW.adminOrAbove, MW.sensitiveAc
   }
 });
 
-router.post('/accounts/servers/:serverId/unblock', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/servers/:serverId/unblock', MW.requirePermission('accounts.server_block'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     if (!['owner', 'coowner', 'admin'].includes(role)) {
@@ -1091,7 +1532,7 @@ router.post('/accounts/servers/:serverId/unblock', MW.adminOrAbove, MW.sensitive
   }
 });
 
-router.post('/accounts/:id/ban', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/:id/ban', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     await Q.banAccount(req.params.id);
     await Q.logAudit({ admin_id: req.admin.id, admin_email: req.admin.email, action: 'ban_account', category: 'accounts', target_type: 'user', target_id: req.params.id, ip_address: MW.getClientIP(req) });
@@ -1101,7 +1542,7 @@ router.post('/accounts/:id/ban', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.
   }
 });
 
-router.post('/accounts/:id/unban', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/:id/unban', MW.requirePermission('accounts'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('accounts'), async (req, res) => {
   try {
     await Q.unbanAccount(req.params.id);
     await Q.logAudit({ admin_id: req.admin.id, admin_email: req.admin.email, action: 'unban_account', category: 'accounts', target_type: 'user', target_id: req.params.id, ip_address: MW.getClientIP(req) });
@@ -1111,10 +1552,10 @@ router.post('/accounts/:id/unban', MW.adminOrAbove, MW.sensitiveActionLimiter, M
   }
 });
 
-router.post('/accounts/:id/reset-password', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.post('/accounts/:id/reset-password', MW.requirePermission('accounts'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     const tempPassword = crypto.randomBytes(12).toString('base64url');
-    const hash = await bcrypt.hash(tempPassword, 12);
+    const hash = await hashPassword(tempPassword);
     await Q.resetAccountPassword(req.params.id, hash);
     await Q.logAudit({ admin_id: req.admin.id, admin_email: req.admin.email, action: 'reset_password', category: 'accounts', target_type: 'user', target_id: req.params.id, ip_address: MW.getClientIP(req) });
     res.json({ success: true, temporaryPassword: tempPassword, message: 'Password reset. Share this temporary password securely.' });
@@ -1123,7 +1564,7 @@ router.post('/accounts/:id/reset-password', MW.ownerOrCoowner, MW.sensitiveActio
   }
 });
 
-router.delete('/accounts/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
+router.delete('/accounts/:id', MW.requirePermission('accounts'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('accounts'), async (req, res) => {
   try {
     await Q.deleteAccount(req.params.id);
     await Q.logAudit({ admin_id: req.admin.id, admin_email: req.admin.email, action: 'delete_account', category: 'accounts', target_type: 'user', target_id: req.params.id, ip_address: MW.getClientIP(req) });
@@ -1136,7 +1577,7 @@ router.delete('/accounts/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.
 // ═══════════════════════════════════════════════════════════════════════════════
 //  4) ROLES & ACCESS MANAGEMENT
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/roles/admins', MW.ownerOrCoowner, async (req, res) => {
+router.get('/roles/admins', MW.requirePermission('roles'), MW.ownerOrCoowner, async (req, res) => {
   try {
     const admins = await Q.getAdminUsers();
     res.json({ success: true, admins });
@@ -1145,7 +1586,7 @@ router.get('/roles/admins', MW.ownerOrCoowner, async (req, res) => {
   }
 });
 
-router.get('/roles/definitions', MW.ownerOrCoowner, async (req, res) => {
+router.get('/roles/definitions', MW.requirePermission('roles'), MW.ownerOrCoowner, async (req, res) => {
   try {
     const roles = await Q.getRoles();
     const permsMap = {};
@@ -1158,7 +1599,7 @@ router.get('/roles/definitions', MW.ownerOrCoowner, async (req, res) => {
   }
 });
 
-router.post('/roles/admins', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('roles'), async (req, res) => {
+router.post('/roles/admins', MW.requirePermission('roles.create'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('roles'), async (req, res) => {
   try {
     const { email, password, role, display_name } = req.body;
     if (!email || !password) return res.status(400).json({ success: false, error: 'Email and password required' });
@@ -1170,7 +1611,7 @@ router.post('/roles/admins', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.au
     }
     if (!validRoles.includes(role)) return res.status(400).json({ success: false, error: 'Invalid role' });
 
-    const hash = await bcrypt.hash(password, 12);
+    const hash = await hashPassword(password);
     const id = crypto.randomBytes(16).toString('hex');
 
     const db = require('../utils/database');
@@ -1188,20 +1629,20 @@ router.post('/roles/admins', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.au
   }
 });
 
-router.put('/roles/admins/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('roles'), async (req, res) => {
+router.put('/roles/admins/:id', MW.requirePermission('roles.edit'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('roles'), async (req, res) => {
   try {
     const { role } = req.body;
     const target = await Q.getAdminById(req.params.id);
     if (!target) return res.status(404).json({ success: false, error: 'Admin not found' });
 
-    // Protect owner from demotion by non-owner
-    if (target.role === 'owner' && req.admin.role !== 'owner') {
-      return res.status(403).json({ success: false, error: 'Cannot modify owner account' });
-    }
-
-    const validRoles = ['helper', 'bug_tester', 'pr', 'mod', 'admin', 'coowner', 'owner'];
+    const validRoles = Object.keys(ROLE_DEFINITIONS);
     if (!validRoles.includes(role)) return res.status(400).json({ success: false, error: 'Invalid role' });
-    if (role === 'owner' && req.admin.role !== 'owner') return res.status(403).json({ success: false, error: 'Only owner can assign owner role' });
+    if (target.role === 'owner' || role === 'owner') {
+      return res.status(403).json({ success: false, error: 'Owner transfer requires the dedicated recovery process' });
+    }
+    if (req.admin.role !== 'owner' && (target.role === 'coowner' || role === 'coowner')) {
+      return res.status(403).json({ success: false, error: 'Only owner can modify co-owner access' });
+    }
 
     await Q.updateAdminRole(req.params.id, role);
     await Q.logAudit({ admin_id: req.admin.id, admin_email: req.admin.email, action: 'change_role', category: 'roles', target_type: 'admin', target_id: req.params.id, old_value: { role: target.role }, new_value: { role }, ip_address: MW.getClientIP(req) });
@@ -1211,7 +1652,7 @@ router.put('/roles/admins/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW
   }
 });
 
-router.delete('/roles/admins/:id', MW.ownerOnly, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('roles'), async (req, res) => {
+router.delete('/roles/admins/:id', MW.requirePermission('roles.remove'), MW.ownerOnly, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('roles'), async (req, res) => {
   try {
     const target = await Q.getAdminById(req.params.id);
     if (!target) return res.status(404).json({ success: false, error: 'Admin not found' });
@@ -1226,13 +1667,19 @@ router.delete('/roles/admins/:id', MW.ownerOnly, MW.sensitiveActionLimiter, MW.r
   }
 });
 
-router.put('/roles/permissions/:roleId', MW.ownerOnly, MW.sensitiveActionLimiter, MW.auditLog('roles'), async (req, res) => {
+router.put('/roles/permissions/:roleId', MW.requirePermission('roles.edit'), MW.ownerOnly, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('roles'), async (req, res) => {
   try {
     const { permissions } = req.body;
     if (!permissions || typeof permissions !== 'object') return res.status(400).json({ success: false, error: 'permissions object required' });
+    const roleId = normalizeRole(req.params.roleId);
+    if (!roleId) return res.status(400).json({ success: false, error: 'Invalid role' });
 
     for (const [perm, granted] of Object.entries(permissions)) {
-      await Q.setRolePermission(req.params.roleId, perm, granted);
+      const capability = normalizeCapability(perm);
+      if (!capability || typeof granted !== 'boolean') {
+        return res.status(400).json({ success: false, error: 'Invalid capability update' });
+      }
+      await Q.setRolePermission(roleId, capability, granted);
     }
     res.json({ success: true, message: 'Permissions updated' });
   } catch (err) {
@@ -1243,7 +1690,21 @@ router.put('/roles/permissions/:roleId', MW.ownerOnly, MW.sensitiveActionLimiter
 // ═══════════════════════════════════════════════════════════════════════════════
 //  5) APP UPDATES
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/app-updates', MW.modOrAbove, async (req, res) => {
+router.post('/app-updates/signed-control', MW.requirePermission('app_updates'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, async (req, res) => {
+  try {
+    const update = await publishSignedRidgelineEnvelope(
+      req.body?.envelope,
+      req.body?.sourceCommit,
+      req.admin.email,
+      MW.getClientIP(req),
+    );
+    res.json({ success: true, releaseId: update.release_id, version: update.version });
+  } catch (err) {
+    res.status(400).json({ success: false, error: 'A newer valid signed release record is required' });
+  }
+});
+
+router.get('/app-updates', MW.requirePermission('app_updates'), MW.modOrAbove, async (req, res) => {
   try {
     const data = await Q.getAppUpdates({
       limit: Number(req.query.limit) || 50,
@@ -1253,9 +1714,10 @@ router.get('/app-updates', MW.modOrAbove, async (req, res) => {
     });
     // Enrich with file info
     const enriched = data.map(u => {
-      const versionDir = path.join(UPDATES_DIR, (u.app || 'secure-guard'), u.version);
+      let versionDir = null;
+      try { versionDir = path.join(UPDATES_DIR, normalizeVersion(u.version)); } catch { /* legacy invalid row */ }
       let files = [];
-      if (fs.existsSync(versionDir)) {
+      if (versionDir && fs.existsSync(versionDir)) {
         files = fs.readdirSync(versionDir).map(f => {
           const stat = fs.statSync(path.join(versionDir, f));
           return { name: f, size: stat.size, uploaded: stat.mtime.toISOString() };
@@ -1269,26 +1731,68 @@ router.get('/app-updates', MW.modOrAbove, async (req, res) => {
   }
 });
 
+router.get('/app-updates/telemetry', MW.requirePermission('app_updates'), MW.adminOrAbove, async (req, res) => {
+  try {
+    const version = typeof req.query.version === 'string' ? req.query.version : null;
+    const summary = await Q.getAppUpdateEventSummary(version);
+    res.json({ success: true, summary });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to load update telemetry' });
+  }
+});
+
 // Upload files for an update version
-router.post('/app-updates/upload', MW.adminOrAbove, (req, res, next) => {
-  uploadUpdate.array('files', 10)(req, res, (err) => {
-    if (err) return res.status(400).json({ success: false, error: err.message });
+router.post('/app-updates/upload', MW.adminOrAbove, MW.requirePermission('app_updates'), MW.sensitiveActionLimiter, async (req, res, next) => {
+  try {
+    await prepareUpdateUploadStaging(UPDATE_STAGING_DIR);
+    req.once('aborted', () => { void cleanupUpdateUploadRequest(req); });
+    next();
+  } catch (err) {
+    console.error('[Admin v4] Update staging initialization failed:', err.message);
+    res.status(503).json({ success: false, error: 'Secure upload staging is unavailable', code: 'staging_unavailable' });
+  }
+}, (req, res, next) => {
+  uploadUpdate.array('files', UPDATE_MAX_FILES)(req, res, (err) => {
+    if (err) {
+      void cleanupUpdateUploadRequest(req);
+      const isLimit = String(err.code || '').startsWith('LIMIT_') || err.code === 'request_too_large';
+      const status = isLimit ? 413 : 400;
+      void logUpdateUploadAttempt(req, 'rejected', isLimit ? 'upload_limit_exceeded' : 'multipart_rejected', req.files, req.body?.app, req.body?.version).catch(() => {});
+      return res.status(status).json({
+        success: false,
+        error: isLimit ? 'Update upload exceeds an allowed limit' : 'Update upload could not be processed',
+        code: isLimit ? 'upload_limit_exceeded' : 'multipart_rejected',
+      });
+    }
     next();
   });
 }, async (req, res) => {
+  let promoted = null;
+  let existing = null;
+  let app = null;
+  let version = null;
   try {
-    const version = req.body.version;
-    if (!version) return res.status(400).json({ success: false, error: 'Version is required' });
-    if (!req.files || req.files.length === 0) return res.status(400).json({ success: false, error: 'No files uploaded' });
+    version = normalizeVersion(req.body?.version);
+    if (!req.files || req.files.length === 0) {
+      const error = new Error('No files uploaded');
+      error.code = 'no_files';
+      throw error;
+    }
 
-    const uploaded = req.files.map(f => ({
-      name: f.filename,
-      size: f.size,
-      path: f.path,
-    }));
+    existing = await db.get(`SELECT id, app, platform, download_url FROM app_updates WHERE version = ?`, [version]);
+    app = String(existing?.app || req.body?.app || 'secure-guard').toLowerCase();
+    const expectedHashes = parseExpectedHashes(req.body?.hashes);
+    promoted = await promoteStagedUpdate({
+      files: req.files,
+      version,
+      app,
+      platform: existing?.platform || req.body?.platform,
+      expectedHashes,
+      stagingRoot: UPDATE_STAGING_DIR,
+      targetRoot: UPDATES_DIR,
+    });
 
     // Auto-generate download_url for the update record if it exists
-    const existing = await db.get(`SELECT id FROM app_updates WHERE version = ?`, [version]);
     if (existing) {
       // Set download_url to our hosted files endpoint
       const baseUrl = req.protocol + '://' + req.get('host');
@@ -1296,25 +1800,33 @@ router.post('/app-updates/upload', MW.adminOrAbove, (req, res, next) => {
         [`${baseUrl}/platform/api/updates/download/${version}`, version]);
     }
 
-    await Q.logAudit({
-      admin_id: req.admin.id, admin_email: req.admin.email,
-      action: 'upload_update_files', category: 'app_updates',
-      target_type: 'update_files', target_id: version,
-      new_value: { files: uploaded.map(f => f.name) },
-      ip_address: MW.getClientIP(req),
-    });
-
-    res.json({ success: true, files: uploaded });
+    await logUpdateUploadAttempt(req, 'accepted', 'validated_and_promoted', promoted.files, app, version);
+    res.json({ success: true, files: promoted.files });
   } catch (err) {
-    console.error('[Admin v4] Upload error:', err);
-    res.status(500).json({ success: false, error: 'Upload failed' });
+    if (promoted?.version) {
+      await removePromotedUpdate(UPDATES_DIR, promoted.version).catch(() => {});
+      if (existing) {
+        await db.run(`UPDATE app_updates SET download_url = ? WHERE id = ?`, [existing.download_url, existing.id]).catch(() => {});
+      }
+    } else {
+      await cleanupUpdateUploadRequest(req);
+    }
+    const uploadError = publicUploadError(err);
+    const reason = err.code === 'no_files' ? 'no_files' : uploadError.code;
+    await logUpdateUploadAttempt(req, 'rejected', reason, req.files, app, version).catch(() => {});
+    if (uploadError.status >= 500) console.error('[Admin v4] Update upload failed:', uploadError.code);
+    res.status(err.code === 'no_files' ? 400 : uploadError.status).json({
+      success: false,
+      error: err.code === 'no_files' ? 'No files uploaded' : uploadError.message,
+      code: reason,
+    });
   }
 });
 
 // List files for a specific version
-router.get('/app-updates/files/:version', MW.modOrAbove, async (req, res) => {
+router.get('/app-updates/files/:version', MW.modOrAbove, MW.requirePermission('app_updates'), async (req, res) => {
   try {
-    const versionDir = path.join(UPDATES_DIR, req.params.version);
+    const versionDir = path.join(UPDATES_DIR, normalizeVersion(req.params.version));
     if (!fs.existsSync(versionDir)) return res.json({ success: true, files: [] });
     const files = fs.readdirSync(versionDir).map(f => {
       const stat = fs.statSync(path.join(versionDir, f));
@@ -1327,9 +1839,14 @@ router.get('/app-updates/files/:version', MW.modOrAbove, async (req, res) => {
 });
 
 // Delete a specific update file
-router.delete('/app-updates/files/:version/:filename', MW.adminOrAbove, async (req, res) => {
+router.delete('/app-updates/files/:version/:filename', MW.adminOrAbove, MW.requirePermission('app_updates'), MW.sensitiveActionLimiter, MW.auditLog('app_updates'), async (req, res) => {
   try {
-    const filePath = path.join(UPDATES_DIR, req.params.version, req.params.filename);
+    const version = normalizeVersion(req.params.version);
+    const filename = path.basename(req.params.filename);
+    if (filename !== req.params.filename || !/^[a-f0-9-]+(?:\.[a-z0-9]+){1,2}$/i.test(filename)) {
+      return res.status(400).json({ success: false, error: 'Invalid update filename' });
+    }
+    const filePath = path.join(UPDATES_DIR, version, filename);
     if (!fs.existsSync(filePath)) return res.status(404).json({ success: false, error: 'File not found' });
     fs.unlinkSync(filePath);
     res.json({ success: true });
@@ -1338,7 +1855,7 @@ router.delete('/app-updates/files/:version/:filename', MW.adminOrAbove, async (r
   }
 });
 
-router.post('/app-updates', MW.adminOrAbove, MW.auditLog('app_updates'), async (req, res) => {
+router.post('/app-updates', MW.adminOrAbove, MW.requirePermission('app_updates'), MW.sensitiveActionLimiter, MW.auditLog('app_updates'), async (req, res) => {
   try {
     const { app, version, title, changelog, download_url, force_update, min_version, channel, platform, file_size } = req.body;
     if (!version || !title) return res.status(400).json({ success: false, error: 'Version and title are required' });
@@ -1346,6 +1863,9 @@ router.post('/app-updates', MW.adminOrAbove, MW.auditLog('app_updates'), async (
 
     const validApps = ['ridgeline', 'secure-guard', 'secure-channel', 'secure-notes'];
     if (!validApps.includes(app)) return res.status(400).json({ success: false, error: 'Invalid app. Must be: ridgeline, secure-guard, secure-channel, or secure-notes' });
+    if (app === 'ridgeline') {
+      return res.status(403).json({ success: false, error: 'Ridgeline releases must be produced by the signed release pipeline' });
+    }
 
     if (!/^\d+\.\d+\.\d+$/.test(version)) {
       return res.status(400).json({ success: false, error: 'Version must be semantic (e.g., 2.1.0)' });
@@ -1354,10 +1874,10 @@ router.post('/app-updates', MW.adminOrAbove, MW.auditLog('app_updates'), async (
     // Auto-detect download URL from uploaded files if not provided
     let finalDownloadUrl = download_url;
     if (!finalDownloadUrl) {
-      const versionDir = path.join(UPDATES_DIR, app, version);
+      const versionDir = path.join(UPDATES_DIR, version);
       if (fs.existsSync(versionDir) && fs.readdirSync(versionDir).length > 0) {
         const baseUrl = req.protocol + '://' + req.get('host');
-        finalDownloadUrl = `${baseUrl}/platform/api/updates/download/${app}/${version}`;
+        finalDownloadUrl = `${baseUrl}/platform/api/updates/download/${version}`;
       }
     }
 
@@ -1392,10 +1912,13 @@ router.post('/app-updates', MW.adminOrAbove, MW.auditLog('app_updates'), async (
   }
 });
 
-router.delete('/app-updates/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('app_updates'), async (req, res) => {
+router.delete('/app-updates/:id', MW.requirePermission('app_updates'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('app_updates'), async (req, res) => {
   try {
     // Get version to clean up files
     const update = await Q.getAppUpdateById(req.params.id);
+    if (update?.app === 'ridgeline') {
+      return res.status(409).json({ success: false, error: 'Ridgeline releases must be revoked with a newer signed release record' });
+    }
     if (update) {
       const versionDir = path.join(UPDATES_DIR, update.version);
       if (fs.existsSync(versionDir)) {
@@ -1412,7 +1935,7 @@ router.delete('/app-updates/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  5b) POLLS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/polls', MW.modOrAbove, MW.auditLog('polls'), async (req, res) => {
+router.get('/polls', MW.requirePermission('polls'), MW.modOrAbove, MW.auditLog('polls'), async (req, res) => {
   try {
     const status = req.query.status ? String(req.query.status).toLowerCase() : undefined;
     if (status && !POLL_STATUSES.includes(status)) {
@@ -1427,7 +1950,7 @@ router.get('/polls', MW.modOrAbove, MW.auditLog('polls'), async (req, res) => {
   }
 });
 
-router.get('/polls/:id', MW.modOrAbove, MW.auditLog('polls'), async (req, res) => {
+router.get('/polls/:id', MW.requirePermission('polls'), MW.modOrAbove, MW.auditLog('polls'), async (req, res) => {
   try {
     const poll = await Q.getPollById(req.params.id);
     if (!poll) return res.status(404).json({ success: false, error: 'Poll not found' });
@@ -1437,7 +1960,7 @@ router.get('/polls/:id', MW.modOrAbove, MW.auditLog('polls'), async (req, res) =
   }
 });
 
-router.post('/polls', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('polls'), async (req, res) => {
+router.post('/polls', MW.requirePermission('polls'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('polls'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     const { title, description, type, status, options } = req.body || {};
@@ -1485,7 +2008,7 @@ router.post('/polls', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConf
   }
 });
 
-router.put('/polls/:id', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('polls'), async (req, res) => {
+router.put('/polls/:id', MW.requirePermission('polls'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('polls'), async (req, res) => {
   try {
     const role = String(req.admin.role || '').toLowerCase();
     const existing = await Q.getPollById(req.params.id);
@@ -1522,7 +2045,7 @@ router.put('/polls/:id', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireC
   }
 });
 
-router.delete('/polls/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('polls'), async (req, res) => {
+router.delete('/polls/:id', MW.requirePermission('polls'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('polls'), async (req, res) => {
   try {
     await Q.deletePoll(req.params.id);
     res.json({ success: true });
@@ -1534,18 +2057,32 @@ router.delete('/polls/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.req
 // ═══════════════════════════════════════════════════════════════════════════════
 //  5bb) TASKS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/tasks', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
+router.get('/tasks', MW.requirePermission('tasks'), MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
   try {
     const status = req.query.status ? String(req.query.status).toLowerCase() : undefined;
     const assigned_role = req.query.assigned_role ? String(req.query.assigned_role).toLowerCase() : undefined;
+    const task_type = req.query.task_type ? String(req.query.task_type).toLowerCase() : undefined;
+    const severity = req.query.severity ? String(req.query.severity).toLowerCase() : undefined;
+    const priority = req.query.priority ? String(req.query.priority).toLowerCase() : undefined;
+    const date_from = req.query.date_from ? normalizedDate(String(req.query.date_from), 'Start date') : undefined;
+    const date_to = req.query.date_to ? normalizedDate(String(req.query.date_to), 'End date') : undefined;
     const limit = Math.min(Number(req.query.limit) || 100, 500);
     const offset = Number(req.query.offset) || 0;
 
     if (status && !TASK_STATUSES.includes(status)) {
       return res.status(400).json({ success: false, error: 'Invalid task status filter' });
     }
+    if (task_type && !TASK_TYPES.includes(task_type)) {
+      return res.status(400).json({ success: false, error: 'Invalid task type filter' });
+    }
+    if (severity && !TASK_SEVERITIES.includes(severity)) {
+      return res.status(400).json({ success: false, error: 'Invalid task severity filter' });
+    }
+    if (priority && !TASK_PRIORITIES.includes(priority)) {
+      return res.status(400).json({ success: false, error: 'Invalid task priority filter' });
+    }
 
-    const data = await Q.getTasks({ status, assigned_role, limit, offset });
+    const data = await Q.getTasks({ status, assigned_role, task_type, severity, priority, date_from, date_to, limit, offset });
     const role = String(req.admin.role || '').toLowerCase();
     const visibleTasks = data.tasks.filter(t => canViewTaskForRole(req.admin, t));
 
@@ -1567,11 +2104,11 @@ router.get('/tasks', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) =>
       dashboardTaskMap,
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to load tasks' });
+    sendInputFailure(res, err, 'Failed to load tasks');
   }
 });
 
-router.get('/tasks/:id', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
+router.get('/tasks/:id', MW.requirePermission('tasks'), MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
   try {
     const task = await Q.getTaskById(req.params.id);
     if (!task) return res.status(404).json({ success: false, error: 'Task not found' });
@@ -1584,26 +2121,16 @@ router.get('/tasks/:id', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res
   }
 });
 
-router.post('/tasks/request', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
+router.post('/tasks/request', MW.requirePermission('tasks.request'), MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
   try {
-    const { title, description, category, priority, due_date } = req.body || {};
-    if (!title) return res.status(400).json({ success: false, error: 'Task title is required' });
-
-    const normalizedPriority = String(priority || 'normal').toLowerCase();
-    if (!TASK_PRIORITIES.includes(normalizedPriority)) {
-      return res.status(400).json({ success: false, error: 'Invalid priority value' });
-    }
+    const taskInput = normalizeTaskPayload(req.body);
 
     const task = await Q.createTask({
       id: crypto.randomUUID(),
-      title: String(title).trim(),
-      description: description ? String(description).trim() : null,
-      priority: normalizedPriority,
+      ...taskInput,
       status: 'requested',
-      category: category ? String(category).trim() : null,
       requested_by: req.admin.id,
       created_by: req.admin.id,
-      due_date: due_date || null,
     });
 
     await Q.addTaskComment({
@@ -1618,46 +2145,30 @@ router.post('/tasks/request', MW.helperOrAbove, MW.auditLog('tasks'), async (req
 
     res.json({ success: true, task });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to request task' });
+    sendInputFailure(res, err, 'Failed to request task');
   }
 });
 
-router.post('/tasks', MW.helperOrAbove, MW.sensitiveActionLimiter, MW.auditLog('tasks'), async (req, res) => {
+router.post('/tasks', MW.requirePermission('tasks.create'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('tasks'), async (req, res) => {
   try {
-    const role = String(req.admin.role || '').toLowerCase();
-    if (!roleCanCreateTasks(role)) {
-      return res.status(403).json({ success: false, error: 'Only owner/co-owner can create direct tasks' });
-    }
-
-    const { title, description, category, priority, assigned_role, assigned_user_id, due_date } = req.body || {};
-    if (!title) return res.status(400).json({ success: false, error: 'Task title is required' });
-
-    const normalizedPriority = String(priority || 'normal').toLowerCase();
-    if (!TASK_PRIORITIES.includes(normalizedPriority)) {
-      return res.status(400).json({ success: false, error: 'Invalid priority value' });
-    }
+    const taskInput = normalizeTaskPayload(req.body, { allowAssignment: true });
+    await requireTaskAssignee(taskInput.assigned_user_id);
 
     const task = await Q.createTask({
       id: crypto.randomUUID(),
-      title: String(title).trim(),
-      description: description ? String(description).trim() : null,
-      category: category ? String(category).trim() : null,
-      priority: normalizedPriority,
-      status: 'approved',
-      assigned_role: assigned_role ? String(assigned_role).toLowerCase() : null,
-      assigned_user_id: assigned_user_id || null,
+      ...taskInput,
+      status: 'new',
       requested_by: req.admin.id,
       created_by: req.admin.id,
-      due_date: due_date || null,
     });
 
     res.json({ success: true, task });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to create task' });
+    sendInputFailure(res, err, 'Failed to create task');
   }
 });
 
-router.post('/tasks/:id/approve', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('tasks'), async (req, res) => {
+router.post('/tasks/:id/approve', MW.requirePermission('tasks.assign'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('tasks'), async (req, res) => {
   try {
     const task = await Q.getTaskById(req.params.id);
     if (!task) return res.status(404).json({ success: false, error: 'Task not found' });
@@ -1666,12 +2177,15 @@ router.post('/tasks/:id/approve', MW.ownerOrCoowner, MW.sensitiveActionLimiter, 
       return res.status(400).json({ success: false, error: 'Only requested tasks can be approved' });
     }
 
+    const assignment = normalizeTaskPayload(req.body, { partial: true, allowAssignment: true });
+    await requireTaskAssignee(assignment.assigned_user_id);
+
     const updated = await Q.updateTask(req.params.id, {
       status: 'approved',
       approved_by: req.admin.id,
-      assigned_role: req.body?.assigned_role ? String(req.body.assigned_role).toLowerCase() : task.assigned_role,
-      assigned_user_id: req.body?.assigned_user_id || task.assigned_user_id,
-      due_date: req.body?.due_date || task.due_date,
+      assigned_role: assignment.assigned_role || task.assigned_role,
+      assigned_user_id: assignment.assigned_user_id || task.assigned_user_id,
+      due_date: assignment.due_date || task.due_date,
     });
 
     await Q.addTaskComment({
@@ -1679,27 +2193,29 @@ router.post('/tasks/:id/approve', MW.ownerOrCoowner, MW.sensitiveActionLimiter, 
       task_id: task.id,
       admin_id: req.admin.id,
       admin_email: req.admin.email,
-      comment: req.body?.comment ? String(req.body.comment).trim() : 'Task approved',
+      comment: boundedText(req.body?.comment || '', 'Task comment', 4000) || 'Task approved',
       old_status: task.status,
       new_status: 'approved',
     });
 
     res.json({ success: true, task: updated });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to approve task' });
+    sendInputFailure(res, err, 'Failed to approve task');
   }
 });
 
-router.post('/tasks/:id/assign', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('tasks'), async (req, res) => {
+router.post('/tasks/:id/assign', MW.requirePermission('tasks.assign'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.auditLog('tasks'), async (req, res) => {
   try {
     const task = await Q.getTaskById(req.params.id);
     if (!task) return res.status(404).json({ success: false, error: 'Task not found' });
 
-    const assigned_role = req.body?.assigned_role ? String(req.body.assigned_role).toLowerCase() : null;
-    const assigned_user_id = req.body?.assigned_user_id || null;
+    const assignment = normalizeTaskPayload(req.body, { partial: true, allowAssignment: true });
+    const assigned_role = assignment.assigned_role || null;
+    const assigned_user_id = assignment.assigned_user_id || null;
     if (!assigned_role && !assigned_user_id) {
       return res.status(400).json({ success: false, error: 'assigned_role or assigned_user_id is required' });
     }
+    await requireTaskAssignee(assigned_user_id);
 
     const nextStatus = task.status === 'approved' ? 'open' : task.status;
     const updated = await Q.updateTask(req.params.id, { assigned_role, assigned_user_id, status: nextStatus });
@@ -1709,18 +2225,18 @@ router.post('/tasks/:id/assign', MW.ownerOrCoowner, MW.sensitiveActionLimiter, M
       task_id: task.id,
       admin_id: req.admin.id,
       admin_email: req.admin.email,
-      comment: req.body?.comment ? String(req.body.comment).trim() : 'Task reassigned',
+      comment: boundedText(req.body?.comment || '', 'Task comment', 4000) || 'Task reassigned',
       old_status: task.status,
       new_status: nextStatus,
     });
 
     res.json({ success: true, task: updated });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to assign task' });
+    sendInputFailure(res, err, 'Failed to assign task');
   }
 });
 
-router.put('/tasks/:id', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
+router.put('/tasks/:id', MW.requirePermission('tasks'), MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
   try {
     const task = await Q.getTaskById(req.params.id);
     if (!task) return res.status(404).json({ success: false, error: 'Task not found' });
@@ -1728,34 +2244,21 @@ router.put('/tasks/:id', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res
       return res.status(403).json({ success: false, error: 'Insufficient permissions for this task' });
     }
 
-    const role = String(req.admin.role || '').toLowerCase();
-    const patch = { ...req.body };
-    if (patch.status) {
-      patch.status = String(patch.status).toLowerCase();
-      if (!TASK_STATUSES.includes(patch.status)) {
-        return res.status(400).json({ success: false, error: 'Invalid task status' });
-      }
-    }
-
-    if (patch.priority) {
-      patch.priority = String(patch.priority).toLowerCase();
-      if (!TASK_PRIORITIES.includes(patch.priority)) {
-        return res.status(400).json({ success: false, error: 'Invalid task priority' });
-      }
-    }
-
+    const role = normalizeRole(req.admin.role);
     const privileged = ['owner', 'coowner'].includes(role);
+    const patch = normalizeTaskPayload(req.body, { partial: true, allowAssignment: privileged });
+    if (privileged) await requireTaskAssignee(patch.assigned_user_id);
+
     if (!privileged) {
-      delete patch.assigned_role;
-      delete patch.assigned_user_id;
-      delete patch.approved_by;
       if (task.assigned_user_id && task.assigned_user_id !== req.admin.id && task.assigned_role !== role) {
         return res.status(403).json({ success: false, error: 'Only assigned members can edit this task' });
       }
+      for (const field of ['title', 'description', 'task_type', 'severity', 'category', 'links', 'due_date']) {
+        delete patch[field];
+      }
     }
 
-    const comment = patch.comment ? String(patch.comment).trim() : null;
-    delete patch.comment;
+    const comment = boundedText(req.body?.comment || '', 'Task comment', 4000);
     const updated = await Q.updateTask(req.params.id, patch);
 
     if (comment) {
@@ -1772,11 +2275,11 @@ router.put('/tasks/:id', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res
 
     res.json({ success: true, task: updated });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to update task' });
+    sendInputFailure(res, err, 'Failed to update task');
   }
 });
 
-router.post('/tasks/:id/comment', MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
+router.post('/tasks/:id/comment', MW.requirePermission('tasks'), MW.helperOrAbove, MW.auditLog('tasks'), async (req, res) => {
   try {
     const task = await Q.getTaskById(req.params.id);
     if (!task) return res.status(404).json({ success: false, error: 'Task not found' });
@@ -1784,8 +2287,7 @@ router.post('/tasks/:id/comment', MW.helperOrAbove, MW.auditLog('tasks'), async 
       return res.status(403).json({ success: false, error: 'Insufficient permissions for this task' });
     }
 
-    const comment = String(req.body?.comment || '').trim();
-    if (!comment) return res.status(400).json({ success: false, error: 'Comment is required' });
+    const comment = boundedText(req.body?.comment, 'Comment', 4000, { required: true });
 
     const row = await Q.addTaskComment({
       id: crypto.randomUUID(),
@@ -1798,11 +2300,11 @@ router.post('/tasks/:id/comment', MW.helperOrAbove, MW.auditLog('tasks'), async 
     });
     res.json({ success: true, comment: row });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to add task comment' });
+    sendInputFailure(res, err, 'Failed to add task comment');
   }
 });
 
-router.delete('/tasks/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('tasks'), async (req, res) => {
+router.delete('/tasks/:id', MW.requirePermission('tasks.delete'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('tasks'), async (req, res) => {
   try {
     await Q.deleteTask(req.params.id);
     res.json({ success: true });
@@ -1814,7 +2316,7 @@ router.delete('/tasks/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.req
 // ═══════════════════════════════════════════════════════════════════════════════
 //  5c) SHOP CATALOG (Ridgeline)
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/shop/items', MW.modOrAbove, async (req, res) => {
+router.get('/shop/items', MW.requirePermission('shop'), MW.modOrAbove, async (req, res) => {
   try {
     const includeUnpublished = req.query.includeUnpublished !== 'false';
     const app = req.query.app || 'ridgeline';
@@ -1831,7 +2333,7 @@ router.get('/shop/items', MW.modOrAbove, async (req, res) => {
   }
 });
 
-router.post('/shop/items', MW.adminOrAbove, MW.auditLog('shop'), async (req, res) => {
+router.post('/shop/items', MW.requirePermission('shop'), MW.adminOrAbove, MW.auditLog('shop'), async (req, res) => {
   try {
     const {
       app,
@@ -1904,7 +2406,7 @@ router.post('/shop/items', MW.adminOrAbove, MW.auditLog('shop'), async (req, res
   }
 });
 
-router.put('/shop/items/:id', MW.adminOrAbove, MW.auditLog('shop'), async (req, res) => {
+router.put('/shop/items/:id', MW.requirePermission('shop'), MW.adminOrAbove, MW.auditLog('shop'), async (req, res) => {
   try {
     const patch = { ...req.body };
     if (patch.price_cents !== undefined) {
@@ -1948,7 +2450,7 @@ router.put('/shop/items/:id', MW.adminOrAbove, MW.auditLog('shop'), async (req, 
   }
 });
 
-router.post('/shop/items/:id/publish', MW.adminOrAbove, MW.auditLog('shop'), async (req, res) => {
+router.post('/shop/items/:id/publish', MW.requirePermission('shop'), MW.adminOrAbove, MW.auditLog('shop'), async (req, res) => {
   try {
     const published = !!req.body?.published;
     const item = await Q.setShopProductPublished(req.params.id, published, req.admin.email);
@@ -1974,7 +2476,7 @@ router.post('/shop/items/:id/publish', MW.adminOrAbove, MW.auditLog('shop'), asy
   }
 });
 
-router.delete('/shop/items/:id', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('shop'), async (req, res) => {
+router.delete('/shop/items/:id', MW.requirePermission('shop'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('shop'), async (req, res) => {
   try {
     await Q.deleteShopProduct(req.params.id);
 
@@ -2038,7 +2540,7 @@ function fmtUptime(seconds) {
 }
 
 // GET /server/status — local OS metrics (uptime, load, memory, disk)
-router.get('/server/status', MW.adminOrAbove, async (req, res) => {
+router.get('/server/status', MW.requirePermission('server'), MW.adminOrAbove, async (req, res) => {
   try {
     const totalMem = os.totalmem();
     const freeMem  = os.freemem();
@@ -2093,7 +2595,7 @@ router.get('/server/status', MW.adminOrAbove, async (req, res) => {
 
 // GET /server/services — systemctl status for the allow-listed darklock units.
 // systemctl show/is-active are unprivileged on systemd — safe to call as user.
-router.get('/server/services', MW.adminOrAbove, async (req, res) => {
+router.get('/server/services', MW.requirePermission('server'), MW.adminOrAbove, async (req, res) => {
   try {
     const results = await Promise.all(DARKLOCK_SERVICES.map(async (name) => {
       const [isActive, show] = await Promise.all([
@@ -2132,18 +2634,66 @@ router.get('/server/services', MW.adminOrAbove, async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  6) BUG REPORTS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/bug-reports', MW.helperOrAbove, async (req, res) => {
+router.get('/bug-reports', MW.requirePermission('bug_reports'), MW.helperOrAbove, async (req, res) => {
   try {
-    const { source, status, severity, limit, offset } = req.query;
-    const data = await Q.getBugReports({ source, status, severity, limit: Number(limit) || 50, offset: Number(offset) || 0 });
+    const { source, status, severity, assigned_to, limit, offset } = req.query;
+    if (source && !BUG_REPORT_SOURCES.has(String(source))) {
+      return res.status(400).json({ success: false, error: 'Invalid report source' });
+    }
+    if (status && !BUG_REPORT_STATUSES.has(String(status))) {
+      return res.status(400).json({ success: false, error: 'Invalid report status' });
+    }
+    if (severity && !BUG_REPORT_SEVERITIES.has(String(severity))) {
+      return res.status(400).json({ success: false, error: 'Invalid report severity' });
+    }
+    const requestedLimit = Number.parseInt(limit, 10);
+    const requestedOffset = Number.parseInt(offset, 10);
+    const assignedTo = assigned_to ? boundedText(String(assigned_to), 'Assignee', 128) : undefined;
+    const data = await Q.getBugReports({
+      source,
+      status,
+      severity,
+      assigned_to: assignedTo,
+      limit: Number.isFinite(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 50,
+      offset: Number.isFinite(requestedOffset) ? Math.max(requestedOffset, 0) : 0,
+    });
     res.json({ success: true, ...data });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to load bug reports' });
+    sendInputFailure(res, err, 'Failed to load bug reports');
   }
 });
 
-router.get('/bug-reports/:id', MW.helperOrAbove, async (req, res) => {
+router.post('/bug-reports', MW.requirePermission('bug_reports'), MW.helperOrAbove, MW.auditLog('bug_reports'), async (req, res) => {
   try {
+    const reportInput = normalizeBugSubmission(req.body);
+    const report = await Q.createBugReport({
+      ...reportInput,
+      source: 'admin',
+      reporter: req.admin.name || req.admin.id,
+      email: req.admin.email,
+      user_agent: boundedText(req.get('user-agent') || '', 'User agent', 500),
+      ip_address: MW.getClientIP(req),
+    });
+    res.status(201).json({ success: true, report });
+  } catch (err) {
+    sendInputFailure(res, err, 'Failed to create bug report');
+  }
+});
+
+router.get('/bug-reports/assignees', MW.requirePermission('bug_reports.assign'), MW.adminOrAbove, async (req, res) => {
+  try {
+    const assignees = await Q.getBugReportAssignees();
+    res.json({ success: true, assignees: assignees || [] });
+  } catch (_) {
+    res.status(500).json({ success: false, error: 'Failed to load bug report assignees' });
+  }
+});
+
+router.get('/bug-reports/:id', MW.requirePermission('bug_reports'), MW.helperOrAbove, async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid report identifier' });
+    }
     const report = await Q.getBugReportById(req.params.id);
     if (!report) return res.status(404).json({ success: false, error: 'Report not found' });
     res.json({ success: true, report });
@@ -2152,19 +2702,86 @@ router.get('/bug-reports/:id', MW.helperOrAbove, async (req, res) => {
   }
 });
 
-router.put('/bug-reports/:id', MW.modOrAbove, MW.auditLog('bug_reports'), async (req, res) => {
+router.put('/bug-reports/:id', MW.requirePermission('bug_reports.manage'), MW.helperOrAbove, MW.auditLog('bug_reports'), async (req, res) => {
   try {
-    const { status, internal_notes, assigned_to, severity } = req.body;
+    if (!/^\d+$/.test(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid report identifier' });
+    }
+    const report = await Q.getBugReportById(req.params.id);
+    if (!report) return res.status(404).json({ success: false, error: 'Report not found' });
+
+    const role = normalizeRole(req.admin.role);
+    const canAssign = ['owner', 'coowner', 'admin'].includes(role);
+    const isAssignedTester = role === 'bug_tester'
+      && [req.admin.id, req.admin.email].includes(report.assigned_to);
+    if (!canAssign && !isAssignedTester) {
+      return res.status(403).json({ success: false, error: 'Only assigned bug testers can update this report' });
+    }
+
+    const hasUpdate = ['status', 'internal_notes', 'assigned_to', 'severity']
+      .some(field => Object.prototype.hasOwnProperty.call(req.body || {}, field));
+    if (!hasUpdate) {
+      return res.status(400).json({ success: false, error: 'No supported report changes supplied' });
+    }
+
+    if (!canAssign && (req.body.assigned_to !== undefined || req.body.severity !== undefined)) {
+      return res.status(403).json({ success: false, error: 'Assigned bug testers cannot change assignment or severity' });
+    }
+
+    const status = req.body.status === undefined ? null : String(req.body.status).trim().toLowerCase();
+    const severity = req.body.severity === undefined ? null : String(req.body.severity).trim().toLowerCase();
+    if (status !== null && !BUG_REPORT_STATUSES.has(status)) {
+      return res.status(400).json({ success: false, error: 'Invalid report status' });
+    }
+    if (severity !== null && !BUG_REPORT_SEVERITIES.has(severity)) {
+      return res.status(400).json({ success: false, error: 'Invalid report severity' });
+    }
+    const internal_notes = req.body.internal_notes === undefined
+      ? null
+      : (boundedText(req.body.internal_notes || '', 'Internal notes', 8000) || '');
+    let assigned_to = null;
+    if (req.body.assigned_to !== undefined) {
+      assigned_to = boundedText(req.body.assigned_to || '', 'Assignee', 128) || '';
+      if (assigned_to) {
+        const assignee = await Q.getAdminById(assigned_to);
+        if (!assignee || !assignee.active || !hasCapability(assignee.role, 'bug_reports')) {
+          return res.status(400).json({ success: false, error: 'Selected assignee cannot access bug reports' });
+        }
+      }
+    }
     const updated = await Q.updateBugReport(req.params.id, { status, internal_notes, assigned_to, severity });
-    if (!updated) return res.status(404).json({ success: false, error: 'Report not found' });
     res.json({ success: true, report: updated });
   } catch (err) {
-    res.status(500).json({ success: false, error: 'Failed to update report' });
+    sendInputFailure(res, err, 'Failed to update report');
   }
 });
 
-router.delete('/bug-reports/:id', MW.adminOrAbove, MW.sensitiveActionLimiter, MW.auditLog('bug_reports'), async (req, res) => {
+router.post('/bug-reports/:id/comments', MW.requirePermission('bug_reports'), MW.helperOrAbove, MW.auditLog('bug_reports'), async (req, res) => {
   try {
+    if (!/^\d+$/.test(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid report identifier' });
+    }
+    const report = await Q.getBugReportById(req.params.id);
+    if (!report) return res.status(404).json({ success: false, error: 'Report not found' });
+    const comment = boundedText(req.body?.comment, 'Comment', 4000, { required: true });
+    const row = await Q.addBugReportComment({
+      id: crypto.randomUUID(),
+      bug_report_id: Number(req.params.id),
+      admin_id: req.admin.id,
+      admin_email: req.admin.email,
+      comment,
+    });
+    res.status(201).json({ success: true, comment: row });
+  } catch (err) {
+    sendInputFailure(res, err, 'Failed to add bug report comment');
+  }
+});
+
+router.delete('/bug-reports/:id', MW.requirePermission('bug_reports.delete'), MW.adminOrAbove, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('bug_reports'), async (req, res) => {
+  try {
+    if (!/^\d+$/.test(req.params.id)) {
+      return res.status(400).json({ success: false, error: 'Invalid report identifier' });
+    }
     await Q.deleteBugReport(req.params.id);
     res.json({ success: true });
   } catch (err) {
@@ -2175,7 +2792,7 @@ router.delete('/bug-reports/:id', MW.adminOrAbove, MW.sensitiveActionLimiter, MW
 // ═══════════════════════════════════════════════════════════════════════════════
 //  7) SYSTEM LOGS (AUDIT TRAIL)
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/audit-logs', MW.helperOrAbove, async (req, res) => {
+router.get('/audit-logs', MW.requirePermission('system_logs'), MW.helperOrAbove, async (req, res) => {
   try {
     const { category, search, limit, offset } = req.query;
     const logs = await Q.getAuditLogs({ category, search, limit: Number(limit) || 100, offset: Number(offset) || 0 });
@@ -2188,7 +2805,7 @@ router.get('/audit-logs', MW.helperOrAbove, async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  8) SECURITY SETTINGS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/security', MW.adminOrAbove, async (req, res) => {
+router.get('/security', MW.requirePermission('security'), MW.adminOrAbove, async (req, res) => {
   try {
     const config = await Q.getConfig();
     const sessions = await Q.getActiveSessions();
@@ -2211,7 +2828,7 @@ router.get('/security', MW.adminOrAbove, async (req, res) => {
   }
 });
 
-router.post('/security/maintenance', MW.adminOrAbove, MW.auditLog('security'), async (req, res) => {
+router.post('/security/maintenance', MW.requirePermission('security'), MW.adminOrAbove, MW.auditLog('security'), async (req, res) => {
   try {
     const { enabled, message } = req.body;
     const now = new Date().toISOString();
@@ -2237,7 +2854,7 @@ router.post('/security/maintenance', MW.adminOrAbove, MW.auditLog('security'), a
   }
 });
 
-router.post('/security/force-logout', MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('security'), async (req, res) => {
+router.post('/security/force-logout', MW.requirePermission('security'), MW.ownerOrCoowner, MW.sensitiveActionLimiter, MW.requireConfirmation, MW.auditLog('security'), async (req, res) => {
   try {
     await Q.forceLogoutAllUsers();
     await Q.logAudit({ admin_id: req.admin.id, admin_email: req.admin.email, action: 'force_logout_all', category: 'security', ip_address: MW.getClientIP(req) });
@@ -2247,7 +2864,7 @@ router.post('/security/force-logout', MW.ownerOrCoowner, MW.sensitiveActionLimit
   }
 });
 
-router.post('/security/toggle-registration', MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
+router.post('/security/toggle-registration', MW.requirePermission('security'), MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
   try {
     const { enabled } = req.body;
     await Q.setConfig('registration_enabled', String(!!enabled), req.admin.email);
@@ -2258,7 +2875,7 @@ router.post('/security/toggle-registration', MW.ownerOrCoowner, MW.auditLog('sec
   }
 });
 
-router.post('/security/toggle-email-verification', MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
+router.post('/security/toggle-email-verification', MW.requirePermission('security'), MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
   try {
     const { enabled } = req.body;
     await Q.setConfig('email_verification', String(!!enabled), req.admin.email);
@@ -2291,7 +2908,7 @@ function spawnDetached(cmd, args, logFile) {
 }
 
 // POST /security/lockdown  — activate soft / medium / hard lockdown
-router.post('/security/lockdown', MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
+router.post('/security/lockdown', MW.requirePermission('security'), MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
   try {
     const { level } = req.body;
     if (!['soft', 'medium', 'hard'].includes(level)) {
@@ -2344,7 +2961,7 @@ router.post('/security/lockdown', MW.ownerOrCoowner, MW.auditLog('security'), as
 });
 
 // POST /security/lockdown/release  — lift lockdown and restore services
-router.post('/security/lockdown/release', MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
+router.post('/security/lockdown/release', MW.requirePermission('security'), MW.ownerOrCoowner, MW.auditLog('security'), async (req, res) => {
   try {
     const config = await Q.getConfig();
     const level = config.lockdown_level?.value || 'soft';
@@ -2386,7 +3003,7 @@ router.post('/security/lockdown/release', MW.ownerOrCoowner, MW.auditLog('securi
 // ═══════════════════════════════════════════════════════════════════════════════
 //  9) PLATFORM SETTINGS
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/settings', MW.modOrAbove, async (req, res) => {
+router.get('/settings', MW.requirePermission('settings'), MW.modOrAbove, async (req, res) => {
   try {
     const config = await Q.getConfig();
     res.json({ success: true, config });
@@ -2395,7 +3012,7 @@ router.get('/settings', MW.modOrAbove, async (req, res) => {
   }
 });
 
-router.put('/settings/:key', MW.adminOrAbove, MW.auditLog('settings'), async (req, res) => {
+router.put('/settings/:key', MW.requirePermission('settings'), MW.adminOrAbove, MW.auditLog('settings'), async (req, res) => {
   try {
     const { value } = req.body;
     if (value === undefined) return res.status(400).json({ success: false, error: 'value is required' });
@@ -2410,7 +3027,7 @@ router.put('/settings/:key', MW.adminOrAbove, MW.auditLog('settings'), async (re
 // ═══════════════════════════════════════════════════════════════════════════════
 //  10) THEMES
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/themes', MW.modOrAbove, async (req, res) => {
+router.get('/themes', MW.requirePermission('settings'), MW.modOrAbove, async (req, res) => {
   try {
     const themeManager = require('../utils/theme-manager');
     const themes = themeManager.getAllThemes();
@@ -2430,7 +3047,7 @@ router.get('/themes', MW.modOrAbove, async (req, res) => {
   }
 });
 
-router.post('/themes/set', MW.adminOrAbove, MW.auditLog('themes'), async (req, res) => {
+router.post('/themes/set', MW.requirePermission('settings'), MW.adminOrAbove, MW.auditLog('themes'), async (req, res) => {
   try {
     const { theme } = req.body;
     if (!theme) return res.status(400).json({ success: false, error: 'Theme name is required' });
@@ -2444,7 +3061,7 @@ router.post('/themes/set', MW.adminOrAbove, MW.auditLog('themes'), async (req, r
   }
 });
 
-router.post('/themes/auto-holiday', MW.adminOrAbove, MW.auditLog('themes'), async (req, res) => {
+router.post('/themes/auto-holiday', MW.requirePermission('settings'), MW.adminOrAbove, MW.auditLog('themes'), async (req, res) => {
   try {
     const { enabled } = req.body;
     const themeManager = require('../utils/theme-manager');
@@ -2460,7 +3077,7 @@ router.post('/themes/auto-holiday', MW.adminOrAbove, MW.auditLog('themes'), asyn
 // ═══════════════════════════════════════════════════════════════════════════════
 //  11) MAINTENANCE
 // ═══════════════════════════════════════════════════════════════════════════════
-router.get('/maintenance', MW.modOrAbove, async (req, res) => {
+router.get('/maintenance', MW.requirePermission('maintenance'), MW.modOrAbove, async (req, res) => {
   try {
     const db = require('../utils/database');
     const states = await db.all(`SELECT * FROM maintenance_state ORDER BY scope`).catch(() => []);
@@ -2478,7 +3095,7 @@ router.get('/maintenance', MW.modOrAbove, async (req, res) => {
   }
 });
 
-router.post('/maintenance/update', MW.adminOrAbove, MW.auditLog('maintenance'), async (req, res) => {
+router.post('/maintenance/update', MW.requirePermission('maintenance'), MW.adminOrAbove, MW.auditLog('maintenance'), async (req, res) => {
   try {
     console.log('[Admin v4] Maintenance update called with body:', JSON.stringify(req.body));
     const db = require('../utils/database');
@@ -2540,7 +3157,7 @@ router.post('/maintenance/update', MW.adminOrAbove, MW.auditLog('maintenance'), 
   }
 });
 
-router.post('/maintenance/toggle-all', MW.adminOrAbove, MW.auditLog('maintenance'), async (req, res) => {
+router.post('/maintenance/toggle-all', MW.requirePermission('maintenance'), MW.adminOrAbove, MW.auditLog('maintenance'), async (req, res) => {
   try {
     const db = require('../utils/database');
     const { enabled, title, message } = req.body;
@@ -2566,11 +3183,11 @@ router.post('/maintenance/toggle-all', MW.adminOrAbove, MW.auditLog('maintenance
 
 // ── Analytics sub-router ────────────────────────────────────────────────────────
 const analyticsRoutes = require('./analytics-routes');
-router.use('/analytics', MW.requireAuth, MW.auditLog('analytics'), analyticsRoutes);
+router.use('/analytics', MW.requirePermission('analytics'), MW.auditLog('analytics'), analyticsRoutes);
 
 // ── Tickets sub-router ─────────────────────────────────────────────────────────
 const ticketRoutes = require('./tickets-routes');
-router.use('/tickets', MW.helperOrAbove, ticketRoutes);
+router.use('/tickets', MW.requirePermission('tickets'), ticketRoutes);
 
 module.exports = router;
 module.exports.setDiscordBot = setDiscordBot;

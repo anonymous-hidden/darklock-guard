@@ -7,80 +7,34 @@
 const express = require('express');
 const router = express.Router();
 const { requireAdminAuth } = require('./admin-auth');
+const adminMiddleware = require('../admin-v4/middleware');
 const db = require('../utils/database');
+const { buildStructuredLogEvent, sanitizeForLog } = require('../../src/security/LogSanitizer');
+const {
+    TEAM_PERMISSION_CAPABILITIES,
+    getLegacyTeamRoleHierarchy,
+    getLegacyTeamRolePresets
+} = require('../../src/core/capabilities');
 
-// Role hierarchy (higher = more power)
-const ROLE_HIERARCHY = {
-    'helper': 1,
-    'mod': 2,
-    'admin': 3,
-    'co-owner': 4,
-    'owner': 5
-};
-
-const ROLE_PRESETS = {
-    'helper': {
-        canViewLogs: true,
-        canManageTickets: true,
-        canWarnUsers: true,
-        canKickUsers: false,
-        canBanUsers: false,
-        canManageRoles: false,
-        canManageServer: false,
-        canAccessDashboard: true,
-        canViewAnalytics: false,
-        canManageBot: false
-    },
-    'mod': {
-        canViewLogs: true,
-        canManageTickets: true,
-        canWarnUsers: true,
-        canKickUsers: true,
-        canBanUsers: true,
-        canManageRoles: false,
-        canManageServer: false,
-        canAccessDashboard: true,
-        canViewAnalytics: true,
-        canManageBot: false
-    },
-    'admin': {
-        canViewLogs: true,
-        canManageTickets: true,
-        canWarnUsers: true,
-        canKickUsers: true,
-        canBanUsers: true,
-        canManageRoles: true,
-        canManageServer: true,
-        canAccessDashboard: true,
-        canViewAnalytics: true,
-        canManageBot: false
-    },
-    'co-owner': {
-        canViewLogs: true,
-        canManageTickets: true,
-        canWarnUsers: true,
-        canKickUsers: true,
-        canBanUsers: true,
-        canManageRoles: true,
-        canManageServer: true, canAccessDashboard: true,
-        canViewAnalytics: true,
-        canManageBot: true
-    },
-    'owner': {
-        canViewLogs: true,
-        canManageTickets: true,
-        canWarnUsers: true,
-        canKickUsers: true,
-        canBanUsers: true,
-        canManageRoles: true,
-        canManageServer: true,
-        canAccessDashboard: true,
-        canViewAnalytics: true,
-        canManageBot: true
-    }
-};
+const ROLE_HIERARCHY = getLegacyTeamRoleHierarchy();
+const ROLE_PRESETS = getLegacyTeamRolePresets();
 
 const TEAM_ROLE_PERMISSIONS_TABLE = 'team_role_permissions';
+
+function logTeamError(event, error, req) {
+    console.error(JSON.stringify(buildStructuredLogEvent(event, {
+        error: sanitizeForLog(error),
+    }, { correlationId: req?.correlationId })));
+}
+
+router.use(
+    adminMiddleware.attachRequestContext,
+    requireAdminAuth,
+    adminMiddleware.apiLimiter,
+    adminMiddleware.setCSRFCookie,
+    adminMiddleware.requireCSRF,
+    adminMiddleware.auditLog('team_management')
+);
 
 /**
  * Initialize team management schema
@@ -155,40 +109,40 @@ async function initializeTeamSchema() {
 
         console.log('[Team Management] Schema initialized');
     } catch (error) {
-        console.error('[Team Management] Schema error:', error);
+        logTeamError('admin.team.schema_failed', error);
     }
 }
 
-// Middleware to check if user can manage team
-async function canManageTeam(req, res, next) {
-    const userEmail = req.admin?.email;
-    if (!userEmail) {
-        return res.status(401).json({ error: 'Unauthorized' });
-    }
-
-    const member = await db.get('SELECT * FROM team_members WHERE email = ? AND is_active = 1', [userEmail]);
-    if (!member || ROLE_HIERARCHY[member.role] < ROLE_HIERARCHY['admin']) {
+function attachCanonicalTeamRole(req, res, next) {
+    const role = req.admin?.role === 'coowner' ? 'co-owner' : req.admin?.role;
+    if (!Object.prototype.hasOwnProperty.call(ROLE_HIERARCHY, role)) {
         return res.status(403).json({ error: 'Insufficient permissions' });
     }
 
-    req.userRole = member.role;
-    req.userEmail = userEmail;
+    req.userRole = role;
     next();
 }
 
 // GET /api/team - List all team members
-router.get('/', requireAdminAuth, async (req, res) => {
+router.get('/', adminMiddleware.requirePermission('roles'), async (req, res) => {
     try {
         const members = await db.all('SELECT * FROM team_members WHERE is_active = 1 ORDER BY id ASC');
         res.json({ success: true, members });
     } catch (error) {
-        console.error('[Team API] List error:', error);
+        logTeamError('admin.team.list_failed', error, req);
         res.status(500).json({ error: 'Failed to fetch team members' });
     }
 });
 
 // POST /api/team - Add team member
-router.post('/', requireAdminAuth, canManageTeam, async (req, res) => {
+router.post(
+    '/',
+    adminMiddleware.requirePermission('roles.create'),
+    adminMiddleware.ownerOrCoowner,
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    attachCanonicalTeamRole,
+    async (req, res) => {
     try {
         const { email, username, role, discord_id } = req.body;
 
@@ -220,18 +174,26 @@ router.post('/', requireAdminAuth, canManageTeam, async (req, res) => {
         const now = new Date().toISOString();
         await db.run(
             'INSERT INTO team_members (email, username, role, discord_id, added_by, added_at, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)',
-            [email, username, role, discord_id || null, req.userEmail, now]
+            [email, username, role, discord_id || null, req.admin.id, now]
         );
 
         res.json({ success: true, message: 'Team member added successfully' });
     } catch (error) {
-        console.error('[Team API] Add error:', error);
+        logTeamError('admin.team.create_failed', error, req);
         res.status(500).json({ error: 'Failed to add team member' });
     }
-});
+    }
+);
 
 // PUT /api/team/:id - Update team member
-router.put('/:id', requireAdminAuth, canManageTeam, async (req, res) => {
+router.put(
+    '/:id(\\d+)',
+    adminMiddleware.requirePermission('roles.edit'),
+    adminMiddleware.ownerOrCoowner,
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    attachCanonicalTeamRole,
+    async (req, res) => {
     try {
         const { id } = req.params;
         const { role, username, discord_id } = req.body;
@@ -285,13 +247,21 @@ router.put('/:id', requireAdminAuth, canManageTeam, async (req, res) => {
 
         res.json({ success: true, message: 'Team member updated successfully' });
     } catch (error) {
-        console.error('[Team API] Update error:', error);
+        logTeamError('admin.team.update_failed', error, req);
         res.status(500).json({ error: 'Failed to update team member' });
     }
-});
+    }
+);
 
 // DELETE /api/team/:id - Remove team member
-router.delete('/:id', requireAdminAuth, canManageTeam, async (req, res) => {
+router.delete(
+    '/:id(\\d+)',
+    adminMiddleware.requirePermission('roles.remove'),
+    adminMiddleware.ownerOrCoowner,
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    attachCanonicalTeamRole,
+    async (req, res) => {
     try {
         const { id } = req.params;
 
@@ -314,13 +284,14 @@ router.delete('/:id', requireAdminAuth, canManageTeam, async (req, res) => {
 
         res.json({ success: true, message: 'Team member removed successfully' });
     } catch (error) {
-        console.error('[Team API] Delete error:', error);
+        logTeamError('admin.team.delete_failed', error, req);
         res.status(500).json({ error: 'Failed to remove team member' });
     }
-});
+    }
+);
 
 // GET /api/team/permissions - Get all role permissions
-router.get('/permissions', requireAdminAuth, async (req, res) => {
+router.get('/permissions', adminMiddleware.requirePermission('roles'), async (req, res) => {
     try {
         const permissions = await db.all(`SELECT * FROM ${TEAM_ROLE_PERMISSIONS_TABLE} ORDER BY role ASC`);
         const formatted = {};
@@ -329,13 +300,20 @@ router.get('/permissions', requireAdminAuth, async (req, res) => {
         }
         res.json({ success: true, permissions: formatted });
     } catch (error) {
-        console.error('[Team API] Get permissions error:', error);
+        logTeamError('admin.team.permissions_read_failed', error, req);
         res.status(500).json({ error: 'Failed to fetch permissions' });
     }
 });
 
 // PUT /api/team/permissions - Update role permissions
-router.put('/permissions', requireAdminAuth, canManageTeam, async (req, res) => {
+router.put(
+    '/permissions',
+    adminMiddleware.requirePermission('roles.edit'),
+    adminMiddleware.ownerOnly,
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    attachCanonicalTeamRole,
+    async (req, res) => {
     try {
         const { role, permission, value } = req.body;
 
@@ -364,32 +342,29 @@ router.put('/permissions', requireAdminAuth, canManageTeam, async (req, res) => 
         }
 
         // Validate permission key against allowed values to prevent prototype pollution
-        const ALLOWED_PERMISSIONS = new Set([
-            'read', 'write', 'delete', 'manage', 'admin',
-            'view_members', 'manage_members', 'view_tickets', 'manage_tickets',
-            'view_settings', 'manage_settings', 'view_security', 'manage_security',
-            'view_analytics', 'manage_billing'
-        ]);
+        const ALLOWED_PERMISSIONS = new Set(Object.keys(TEAM_PERMISSION_CAPABILITIES));
         if (!ALLOWED_PERMISSIONS.has(permission)) {
             return res.status(400).json({ error: 'Invalid permission key' });
+        }
+        if (typeof value !== 'boolean') {
+            return res.status(400).json({ error: 'Permission value must be a boolean' });
         }
 
         const permissions = JSON.parse(existing.permissions);
         permissions[permission] = value;
 
         const now = new Date().toISOString();
-        const userEmail = req.admin?.email || req.userEmail || 'admin';
-        
         await db.run(
             `UPDATE ${TEAM_ROLE_PERMISSIONS_TABLE} SET permissions = ?, updated_by = ?, updated_at = ? WHERE role = ?`,
-            [JSON.stringify(permissions), userEmail, now, role]
+            [JSON.stringify(permissions), req.admin.id, now, role]
         );
 
         res.json({ success: true, message: 'Permission updated successfully' });
     } catch (error) {
-        console.error('[Team API] Update permissions error:', error);
+        logTeamError('admin.team.permissions_update_failed', error, req);
         res.status(500).json({ error: 'Failed to update permissions' });
     }
-});
+    }
+);
 
 module.exports = { router, initializeTeamSchema };

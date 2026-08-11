@@ -132,7 +132,7 @@ module.exports = {
                 c => c.name === 'mod-logs' || c.name === 'audit-logs'
             );
 
-            if (logChannel && logChannel.id !== interaction.channel.id) {
+            if (!bot.discordLogger && logChannel && logChannel.id !== interaction.channel.id) {
                 const logEmbed = new EmbedBuilder()
                     .setTitle('🗑️ Messages Purged')
                     .addFields(

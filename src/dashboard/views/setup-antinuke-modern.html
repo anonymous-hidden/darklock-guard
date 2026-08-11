@@ -490,6 +490,7 @@
         .backup-detail-row span:first-child { color: var(--ds-text-muted); }
         .backup-detail-row span:last-child  { color: var(--ds-text-primary); font-weight: 500; }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="setup-page">
     <!-- Navigation -->
@@ -541,7 +542,7 @@
                 <div class="setup-form-row">
                     <div class="setup-form-group">
                         <label class="setup-form-label">Action Limit (per timeframe)</label>
-                        <p class="setup-form-desc">Maximum actions before triggering protection</p>
+                        <p class="setup-form-desc">Count-based detection uses this limit. High-risk combinations may trigger sooner.</p>
                         <input type="number" class="setup-form-input" id="actionLimit" value="5" min="1" max="50">
                     </div>
                     <div class="setup-form-group">
@@ -555,10 +556,10 @@
                     <label class="setup-form-label">Punishment Action</label>
                     <p class="setup-form-desc">What happens when anti-nuke is triggered</p>
                     <select class="setup-form-select" id="punishmentType">
-                        <option value="kick">👢 Kick from Server</option>
-                        <option value="ban">🔨 Ban from Server</option>
-                        <option value="remove_roles">🚫 Remove All Roles</option>
-                        <option value="timeout">⏱️ Timeout (28 days)</option>
+                        <option value="kick">Kick from server</option>
+                        <option value="ban">Ban from server</option>
+                        <option value="remove_roles">Remove manageable roles</option>
+                        <option value="timeout">Timeout for 28 days</option>
                     </select>
                 </div>
             </div>
@@ -603,10 +604,6 @@
                     <label class="checkbox-option">
                         <input type="checkbox" id="protect_webhook" checked>
                         <span>Webhook Actions</span>
-                    </label>
-                    <label class="checkbox-option">
-                        <input type="checkbox" id="protect_emoji" checked>
-                        <span>Emoji Deletions</span>
                     </label>
                 </div>
             </div>
@@ -767,15 +764,18 @@
                 return;
             }
 
-            container.innerHTML = '';
+            container.replaceChildren();
             roles.forEach(role => {
                 if (role.name !== '@everyone') {
                     const label = document.createElement('label');
                     label.className = 'checkbox-option';
-                    label.innerHTML = `
-                        <input type="checkbox" value="${role.id}" class="whitelist-role">
-                        <span>${role.name}</span>
-                    `;
+                    const input = document.createElement('input');
+                    input.type = 'checkbox';
+                    input.value = String(role.id);
+                    input.className = 'whitelist-role';
+                    const name = document.createElement('span');
+                    name.textContent = role.name || 'Unnamed role';
+                    label.append(input, name);
                     container.appendChild(label);
                 }
             });
@@ -821,7 +821,7 @@
             saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
 
             const protections = {};
-            ['channel_delete', 'channel_create', 'role_delete', 'role_create', 'ban', 'kick', 'webhook', 'emoji'].forEach(key => {
+            ['channel_delete', 'channel_create', 'role_delete', 'role_create', 'ban', 'kick', 'webhook'].forEach(key => {
                 const checkbox = document.getElementById(`protect_${key}`);
                 if (checkbox) protections[key] = checkbox.checked;
             });
@@ -849,7 +849,7 @@
                     showStatus('success', 'Settings saved successfully!');
                 } else {
                     const error = await response.json();
-                    showStatus('error', error.message || 'Failed to save settings');
+                    showStatus('error', error.error || error.message || 'Failed to save settings');
                 }
             } catch (error) {
                 showStatus('error', 'An error occurred while saving settings');

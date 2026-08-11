@@ -31,7 +31,7 @@ class SetupWizard {
         // Check if setup is already in progress
         if (this.activeSetups.has(guild.id) && !forceRestart) {
             await interaction.reply({
-                content: '⚠️ Setup wizard is already in progress! Use `/setup restart` to restart it.',
+                content: '⚠️ Setup wizard is already in progress! Use `/setup wizard restart` to restart it.',
                 ephemeral: true
             });
             return;
@@ -46,6 +46,20 @@ class SetupWizard {
                 data: {},
                 startedAt: Date.now()
             };
+
+            await this.bot.database.run(`
+                INSERT INTO setup_wizard (
+                    guild_id, current_step, total_steps, started_by, started_at,
+                    completed_at, configuration
+                ) VALUES (?, 0, 6, ?, CURRENT_TIMESTAMP, NULL, '{}')
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    current_step = 0,
+                    total_steps = 6,
+                    started_by = excluded.started_by,
+                    started_at = CURRENT_TIMESTAMP,
+                    completed_at = NULL,
+                    configuration = '{}'
+            `, [guild.id, user.id]);
 
             this.activeSetups.set(guild.id, setupData);
 
@@ -1048,9 +1062,16 @@ class SetupWizard {
         
         // Save setup completion to database
         await this.bot.database.run(`
-            INSERT OR REPLACE INTO setup_wizard (guild_id, completed_at, setup_data)
-            VALUES (?, CURRENT_TIMESTAMP, ?)
-        `, [interaction.guild.id, JSON.stringify(setupData.data)]);
+            INSERT INTO setup_wizard (
+                guild_id, current_step, total_steps, started_by, started_at,
+                completed_at, configuration
+            ) VALUES (?, 6, 6, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                current_step = 6,
+                total_steps = 6,
+                completed_at = CURRENT_TIMESTAMP,
+                configuration = excluded.configuration
+        `, [interaction.guild.id, setupData.userId, JSON.stringify(setupData.data)]);
 
         this.activeSetups.delete(interaction.guild.id);
 

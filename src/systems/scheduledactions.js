@@ -4,14 +4,65 @@
  */
 
 const { EmbedBuilder } = require('discord.js');
+const { getEntitlementService } = require('../services/entitlements');
+
+const SAFETY_RECOVERY_ACTION_TYPES = new Set([
+    'unban',
+    'unmute',
+    'remove_role',
+    'unlock',
+    'unlock_channel'
+]);
 
 class ScheduledActions {
     constructor(bot) {
         this.bot = bot;
         this.db = bot.database.db;
+        this.entitlements = getEntitlementService(bot);
         // Active timers
         this.timers = new Map(); // actionId -> timeout
         this.checkInterval = null;
+    }
+
+    async resolveExecutionAccess(action, phase = 'execution') {
+        const guildId = String(action.guild_id || '').trim();
+        const actionType = String(action.action_type || '').trim().toLowerCase();
+        const safetyRecovery = SAFETY_RECOVERY_ACTION_TYPES.has(actionType);
+        let entitlement;
+
+        try {
+            // Deferred work must not rely on the entitlement captured when it was queued.
+            this.entitlements.clearCache(guildId);
+            entitlement = await this.entitlements.guildHasTier(guildId, 'enterprise');
+        } catch (error) {
+            entitlement = {
+                allowed: false,
+                state: 'unavailable',
+                tier: 'free',
+                reason: error.message || 'Entitlement service unavailable'
+            };
+        }
+
+        const hasCurrentEnterprise = entitlement?.state === 'current' && entitlement?.allowed === true;
+        const allowed = safetyRecovery || hasCurrentEnterprise;
+
+        if (!allowed) {
+            this.bot.logger.warn(
+                `[ScheduledActions] Paused ${phase} for action ${action.id} in guild ${guildId}: ` +
+                `${entitlement?.reason || 'current Enterprise entitlement required'}`
+            );
+        } else if (safetyRecovery && !hasCurrentEnterprise) {
+            this.bot.logger.info(
+                `[ScheduledActions] Continuing safety action ${action.id} (${actionType}) during ` +
+                `${entitlement?.state || 'unavailable'} entitlement state`
+            );
+        }
+
+        return {
+            ...entitlement,
+            allowed,
+            safetyRecovery
+        };
     }
 
     async initialize() {
@@ -117,7 +168,7 @@ class ScheduledActions {
     async getActionsToExecute(date) {
         return new Promise((resolve, reject) => {
             this.db.all(
-                `SELECT * FROM scheduled_actions 
+                `SELECT * FROM scheduled_actions
                  WHERE status = 'pending' AND execute_at <= ?
                  ORDER BY execute_at ASC`,
                 [date.toISOString()],
@@ -168,7 +219,7 @@ class ScheduledActions {
 
         return new Promise((resolve, reject) => {
             this.db.run(
-                `INSERT INTO scheduled_actions 
+                `INSERT INTO scheduled_actions
                  (guild_id, action_type, target_id, target_type, channel_id, message, metadata, scheduled_by, execute_at, repeat_interval, repeat_unit, max_repeats)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [guildId, actionType, targetId, targetType, channelId, message, JSON.stringify(metadata), scheduledBy, executeAt.toISOString(), repeatInterval, repeatUnit, maxRepeats],
@@ -217,6 +268,11 @@ class ScheduledActions {
                 return await this.executeGlobalAction(action);
             }
 
+            const executionAccess = await this.resolveExecutionAccess(action, 'execution');
+            if (!executionAccess.allowed) {
+                return { paused: true, entitlement: executionAccess };
+            }
+
             const guild = await this.bot.client.guilds.fetch(action.guild_id).catch(() => null);
             if (!guild) {
                 await this.markActionFailed(action.id, 'Guild not found');
@@ -245,6 +301,7 @@ class ScheduledActions {
                 case 'reminder':
                     success = await this.executeReminder(guild, action);
                     break;
+                case 'unlock':
                 case 'unlock_channel':
                     success = await this.executeUnlockChannel(guild, action);
                     break;
@@ -273,11 +330,14 @@ class ScheduledActions {
 
             if (success) {
                 await this.markActionComplete(action);
-                
+
                 // Handle repeat
                 if (action.repeat_interval && action.repeat_unit) {
                     if (!action.max_repeats || action.repeat_count < action.max_repeats) {
-                        await this.scheduleRepeat(action);
+                        const repeatAccess = await this.resolveExecutionAccess(action, 'repeat scheduling');
+                        if (repeatAccess.allowed) {
+                            await this.scheduleRepeat(action);
+                        }
                     }
                 }
             } else if (error) {
@@ -362,15 +422,15 @@ class ScheduledActions {
             if (!channel) return false;
 
             const metadata = JSON.parse(action.metadata || '{}');
-            
+
             if (metadata.embed) {
                 const embed = new EmbedBuilder()
                     .setDescription(action.message)
                     .setColor(metadata.color || 0x5865F2)
                     .setTimestamp();
-                
+
                 if (metadata.title) embed.setTitle(metadata.title);
-                
+
                 await channel.send({ embeds: [embed] });
             } else {
                 await channel.send(action.message);
@@ -474,7 +534,7 @@ class ScheduledActions {
             } catch (_) {}
 
             await member.kick(reason);
-            
+
             // Log to database
             await this.bot.database.logAction({
                 guildId: guild.id,
@@ -518,11 +578,11 @@ class ScheduledActions {
                 }
             } catch (_) {}
 
-            await guild.members.ban(action.target_id, { 
+            await guild.members.ban(action.target_id, {
                 reason: reason,
                 deleteMessageSeconds: deleteMessageDays * 24 * 60 * 60
             });
-            
+
             // Log to database
             await this.bot.database.logAction({
                 guildId: guild.id,
@@ -564,7 +624,7 @@ class ScheduledActions {
             const duration = metadata.duration || 60 * 60 * 1000; // Default 1 hour
 
             await member.timeout(duration, reason);
-            
+
             // Log to database
             await this.bot.database.logAction({
                 guildId: guild.id,
@@ -619,7 +679,7 @@ class ScheduledActions {
                     await member.send({ embeds: [embed] });
                 } catch (_) {}
             }
-            
+
             // Log to database
             await this.bot.database.logAction({
                 guildId: guild.id,
@@ -681,10 +741,10 @@ class ScheduledActions {
     // Schedule a repeat
     async scheduleRepeat(action) {
         const nextExecute = this.calculateNextExecute(action.execute_at, action.repeat_interval, action.repeat_unit);
-        
+
         return new Promise((resolve, reject) => {
             this.db.run(
-                `UPDATE scheduled_actions 
+                `UPDATE scheduled_actions
                  SET execute_at = ?, status = 'pending', repeat_count = repeat_count + 1
                  WHERE id = ?`,
                 [nextExecute.toISOString(), action.id],
@@ -705,7 +765,7 @@ class ScheduledActions {
     // Calculate next execution time
     calculateNextExecute(currentExecute, interval, unit) {
         const date = new Date(currentExecute);
-        
+
         switch (unit) {
             case 'minutes':
                 date.setMinutes(date.getMinutes() + interval);
@@ -723,7 +783,7 @@ class ScheduledActions {
                 date.setMonth(date.getMonth() + interval);
                 break;
         }
-        
+
         return date;
     }
 
@@ -736,37 +796,26 @@ class ScheduledActions {
 
             switch (action.action_type) {
                 case 'global_announcement':
-                    // Send announcement to all guilds with a specified channel type
-                    const channelType = metadata.channel_type || 'announcements';
-                    
-                    for (const guild of this.bot.client.guilds.cache.values()) {
-                        try {
-                            // Find the target channel by name or type
-                            const channel = guild.channels.cache.find(c => 
-                                c.name.includes(channelType) || 
-                                (metadata.channel_name && c.name.toLowerCase() === metadata.channel_name.toLowerCase())
-                            );
-                            
-                            if (channel && channel.isTextBased()) {
-                                const embed = new EmbedBuilder()
-                                    .setTitle(metadata.title || '📢 Global Announcement')
-                                    .setDescription(action.message)
-                                    .setColor(metadata.color || 0x5865F2)
-                                    .setFooter({ text: 'DarkLock Global Announcement' })
-                                    .setTimestamp();
-                                
-                                if (metadata.image) embed.setImage(metadata.image);
-                                
-                                await channel.send({ embeds: [embed] });
-                                successCount++;
-                            }
-                        } catch (err) {
-                            failCount++;
-                            this.bot.logger.debug(`Global announcement failed for guild ${guild.id}: ${err.message}`);
-                        }
+                    if (!this.bot.globalAnnouncementService) {
+                        throw new Error('Global announcement delivery service is unavailable');
                     }
-                    
-                    this.bot.logger.info(`Global announcement sent to ${successCount} guilds (${failCount} failed)`);
+                    // Legacy scheduled rows use the same durable, explicitly
+                    // configured channel path as admin publications.
+                    {
+                        const seeded = await this.bot.globalAnnouncementService.seedDeliveries({
+                            id: `scheduled_${String(action.id)}`,
+                            title: metadata.title || 'DarkLock update',
+                            content: action.message,
+                            category: metadata.category || (metadata.priority === 'critical' ? 'security' : 'announcement'),
+                            priority: metadata.priority,
+                            version: metadata.version,
+                            publishedBy: action.created_by || 'scheduled-action',
+                            publishedAt: action.execute_at || new Date().toISOString()
+                        });
+                        await this.bot.globalAnnouncementService.processDeliveries();
+                        successCount = seeded.queued;
+                        failCount = 0;
+                    }
                     break;
 
                 case 'global_maintenance':
@@ -806,7 +855,7 @@ class ScheduledActions {
                                 .setDescription(action.message)
                                 .setColor(metadata.color || 0x5865F2)
                                 .setTimestamp();
-                            
+
                             await user.send({ embeds: [embed] });
                             successCount++;
                         } catch (err) {
@@ -824,7 +873,7 @@ class ScheduledActions {
 
             // Mark as complete with success info
             await this.markActionComplete(action);
-            
+
             // Store execution results in metadata for logging
             const results = { successCount, failCount, executedAt: new Date().toISOString() };
             await new Promise((resolve) => {

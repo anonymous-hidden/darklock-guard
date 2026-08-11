@@ -402,25 +402,40 @@ class XPDatabase {
      */
     async updateGuildSettings(guildId, settings) {
         return new Promise((resolve, reject) => {
+            const allowed = new Set([
+                'xp_enabled',
+                'xp_per_message_min',
+                'xp_per_message_max',
+                'cooldown_seconds',
+                'level_up_channel_id',
+                'level_up_message'
+            ]);
+            const entries = Object.entries(settings || {}).filter(([key]) => allowed.has(key));
+            if (entries.length === 0) {
+                resolve();
+                return;
+            }
+
             const updates = [];
             const values = [];
 
-            Object.keys(settings).forEach(key => {
-                if (key !== 'guild_id') {
-                    updates.push(`${key} = ?`);
-                    values.push(settings[key]);
-                }
+            entries.forEach(([key, value]) => {
+                updates.push(`${key} = ?`);
+                values.push(value);
             });
 
             values.push(Math.floor(Date.now() / 1000));
             values.push(guildId);
 
+            const keys = entries.map(([key]) => key);
+            const insertValues = entries.map(([, value]) => value);
+
             this.db.run(
-                `INSERT INTO guild_xp_settings (guild_id, ${Object.keys(settings).join(', ')}, updated_at)
-                 VALUES (?, ${Object.keys(settings).map(() => '?').join(', ')}, ?)
+                `INSERT INTO guild_xp_settings (guild_id, ${keys.join(', ')}, updated_at)
+                 VALUES (?, ${keys.map(() => '?').join(', ')}, ?)
                  ON CONFLICT(guild_id)
                  DO UPDATE SET ${updates.join(', ')}, updated_at = ?`,
-                [guildId, ...Object.values(settings), Math.floor(Date.now() / 1000), ...values],
+                [guildId, ...insertValues, Math.floor(Date.now() / 1000), ...values],
                 (err) => {
                     if (err) {
                         reject(err);
@@ -429,6 +444,18 @@ class XPDatabase {
                     resolve();
                 }
             );
+        });
+    }
+
+    async resetGuild(guildId) {
+        return new Promise((resolve, reject) => {
+            this.db.run('DELETE FROM user_xp WHERE guild_id = ?', [guildId], function onReset(err) {
+                if (err) {
+                    reject(err);
+                    return;
+                }
+                resolve({ changes: this.changes || 0 });
+            });
         });
     }
 

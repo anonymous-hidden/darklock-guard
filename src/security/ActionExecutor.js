@@ -286,11 +286,22 @@ class ActionExecutor {
     /** Write an action log to the configured log channel (or console) */
     async _log(guild, details) {
         try {
+            if (this.bot.discordLogger) {
+                await this.bot.discordLogger.logSecurity(guild, {
+                    event: 'scan_decision',
+                    title: 'Scan Decision Logged',
+                    severity: details.action === 'DELETE' ? 'High' : 'Low',
+                    action: details.action,
+                    reason: details.reason,
+                    module: 'Action Executor',
+                    details
+                });
+            }
             const config = await this.bot.database?.get(
                 'SELECT alert_channel FROM guild_configs WHERE guild_id = ?', [guild.id]
             );
             const logChannelId = config?.alert_channel;
-            const logChannel   = logChannelId ? guild.channels.cache.get(logChannelId) : null;
+            const logChannel   = !this.bot.discordLogger && logChannelId ? guild.channels.cache.get(logChannelId) : null;
 
             const lines = Object.entries(details).map(([k, v]) => `**${k}:** ${v}`);
             const embed = new EmbedBuilder()

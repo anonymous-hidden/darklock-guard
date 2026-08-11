@@ -29,7 +29,7 @@ async function initializeAdminSchema() {
             email TEXT UNIQUE NOT NULL,
             username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('owner', 'admin', 'editor')),
+            role TEXT NOT NULL CHECK(role IN ('owner', 'coowner', 'admin', 'pr', 'mod', 'bug_tester', 'helper')),
             display_name TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -37,7 +37,8 @@ async function initializeAdminSchema() {
             last_login_ip TEXT,
             active INTEGER DEFAULT 1,
             require_2fa INTEGER DEFAULT 0,
-            rfid_card_name TEXT
+            rfid_card_name TEXT,
+            auth_epoch INTEGER NOT NULL DEFAULT 0
         )
     `);
 

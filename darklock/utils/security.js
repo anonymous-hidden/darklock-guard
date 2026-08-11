@@ -23,16 +23,16 @@ const fileLocks = new Map();
  */
 async function acquireLock(filePath, timeout = 5000) {
     const startTime = Date.now();
-    
+
     while (fileLocks.get(filePath)) {
         if (Date.now() - startTime > timeout) {
             throw new Error(`Lock timeout for file: ${filePath}`);
         }
         await new Promise(resolve => setTimeout(resolve, 10));
     }
-    
+
     fileLocks.set(filePath, true);
-    
+
     return () => {
         fileLocks.delete(filePath);
     };
@@ -46,17 +46,17 @@ async function acquireLock(filePath, timeout = 5000) {
  */
 async function atomicWriteJSON(filePath, data) {
     const release = await acquireLock(filePath);
-    
+
     try {
         const tempPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
         const content = JSON.stringify(data, null, 2);
-        
+
         // Write to temp file first
         await fs.promises.writeFile(tempPath, content, 'utf8');
-        
+
         // Rename temp to target (atomic on most filesystems)
         await fs.promises.rename(tempPath, filePath);
-        
+
         return true;
     } catch (err) {
         console.error('[Darklock Security] Atomic write failed:', err.message);
@@ -88,67 +88,130 @@ async function safeReadJSON(filePath, defaultValue = {}) {
 // RATE LIMITING
 // ============================================================================
 
-// In-memory rate limit store (per-IP)
+// In-memory rate limit store (per-IP). Keys are hashed so raw client
+// identifiers are not retained in process memory or exposed in diagnostics.
 const rateLimitStore = new Map();
+const MAX_RATE_LIMIT_ENTRIES = 10000;
 
-// Clean up old entries every 5 minutes
-setInterval(() => {
-    const now = Date.now();
+function getRateLimitKey(identifier, action) {
+    const digest = crypto
+        .createHash('sha256')
+        .update(String(identifier || 'unknown'), 'utf8')
+        .digest('hex');
+    return `${action}:${digest}`;
+}
+
+function removeExpiredRateLimitEntries(now = Date.now()) {
     for (const [key, data] of rateLimitStore.entries()) {
-        if (now - data.windowStart > data.windowMs * 2) {
+        const retentionMs = Math.max(
+            data.windowMs * 2,
+            (data.strikeResetMs || data.windowMs) * 2
+        );
+        if (data.blockedUntil <= now && now - data.lastAttemptAt > retentionMs) {
             rateLimitStore.delete(key);
         }
     }
-}, 5 * 60 * 1000);
+}
+
+function reserveRateLimitEntry(key, now = Date.now()) {
+    if (rateLimitStore.has(key)) return true;
+
+    if (rateLimitStore.size >= MAX_RATE_LIMIT_ENTRIES) {
+        removeExpiredRateLimitEntries(now);
+    }
+
+    if (rateLimitStore.size >= MAX_RATE_LIMIT_ENTRIES) {
+        for (const [candidateKey, data] of rateLimitStore.entries()) {
+            if (data.blockedUntil <= now) {
+                rateLimitStore.delete(candidateKey);
+                break;
+            }
+        }
+    }
+
+    return rateLimitStore.size < MAX_RATE_LIMIT_ENTRIES;
+}
+
+// Clean up old entries every 5 minutes
+const rateLimitCleanupTimer = setInterval(removeExpiredRateLimitEntries, 5 * 60 * 1000);
+rateLimitCleanupTimer.unref?.();
 
 /**
  * Rate limiter configuration
  */
 const rateLimitConfigs = {
-    login: { windowMs: 15 * 60 * 1000, maxAttempts: 5, blockDuration: 15 * 60 * 1000 },
-    signup: { windowMs: 60 * 60 * 1000, maxAttempts: 3, blockDuration: 60 * 60 * 1000 },
-    '2fa': { windowMs: 15 * 60 * 1000, maxAttempts: 5, blockDuration: 15 * 60 * 1000 },
-    passwordChange: { windowMs: 60 * 60 * 1000, maxAttempts: 3, blockDuration: 60 * 60 * 1000 }
+    login: { windowMs: 15 * 60 * 1000, maxAttempts: 5, blockDuration: 15 * 60 * 1000, maxBlockDuration: 24 * 60 * 60 * 1000, strikeResetMs: 24 * 60 * 60 * 1000 },
+    signup: { windowMs: 60 * 60 * 1000, maxAttempts: 3, blockDuration: 60 * 60 * 1000, maxBlockDuration: 24 * 60 * 60 * 1000, strikeResetMs: 24 * 60 * 60 * 1000 },
+    '2fa': { windowMs: 15 * 60 * 1000, maxAttempts: 5, blockDuration: 15 * 60 * 1000, maxBlockDuration: 24 * 60 * 60 * 1000, strikeResetMs: 24 * 60 * 60 * 1000 },
+    passwordChange: { windowMs: 60 * 60 * 1000, maxAttempts: 3, blockDuration: 60 * 60 * 1000, maxBlockDuration: 24 * 60 * 60 * 1000, strikeResetMs: 24 * 60 * 60 * 1000 },
+    profileUpdate: { windowMs: 60 * 60 * 1000, maxAttempts: 5, blockDuration: 60 * 60 * 1000, maxBlockDuration: 24 * 60 * 60 * 1000, strikeResetMs: 24 * 60 * 60 * 1000 }
 };
+
+function createRateLimitData(config, now, previous = null) {
+    const keepStrikes = previous
+        && now - previous.lastAttemptAt <= config.strikeResetMs;
+
+    return {
+        windowStart: now,
+        windowMs: config.windowMs,
+        strikeResetMs: config.strikeResetMs,
+        attempts: 0,
+        strikes: keepStrikes ? previous.strikes : 0,
+        blockedUntil: previous?.blockedUntil || 0,
+        lastAttemptAt: previous?.lastAttemptAt || now
+    };
+}
 
 /**
  * Check if IP is rate limited for an action
  * @param {string} ip - Client IP
  * @param {string} action - Action type (login, signup, 2fa, passwordChange)
- * @returns {{ allowed: boolean, remaining: number, retryAfter: number }}
+ * @returns {{ allowed: boolean, configured: boolean, remaining: number, retryAfter: number }}
  */
 function checkRateLimit(ip, action) {
     const config = rateLimitConfigs[action];
-    if (!config) return { allowed: true, remaining: Infinity, retryAfter: 0 };
-    
-    const key = `${action}:${ip}`;
+    if (!config) {
+        return { allowed: false, configured: false, remaining: 0, retryAfter: 60 };
+    }
+
+    const key = getRateLimitKey(ip, action);
     const now = Date.now();
     let data = rateLimitStore.get(key);
-    
+
     // Initialize or reset window
     if (!data || now - data.windowStart > config.windowMs) {
-        data = {
-            windowStart: now,
-            windowMs: config.windowMs,
-            attempts: 0,
-            blockedUntil: data?.blockedUntil || 0
-        };
+        data = createRateLimitData(config, now, data);
+        if (!reserveRateLimitEntry(key, now)) {
+            return {
+                allowed: false,
+                configured: true,
+                saturated: true,
+                remaining: 0,
+                retryAfter: 60
+            };
+        }
+        rateLimitStore.set(key, data);
+    } else if (now - data.lastAttemptAt > config.strikeResetMs && data.blockedUntil <= now) {
+        data.strikes = 0;
+        rateLimitStore.set(key, data);
     }
-    
+
     // Check if blocked
     if (data.blockedUntil > now) {
         const retryAfter = Math.ceil((data.blockedUntil - now) / 1000);
         return {
             allowed: false,
+            configured: true,
             remaining: 0,
             retryAfter
         };
     }
-    
+
     const remaining = config.maxAttempts - data.attempts;
-    
+
     return {
         allowed: remaining > 0,
+        configured: true,
         remaining: Math.max(0, remaining),
         retryAfter: remaining <= 0 ? Math.ceil(config.blockDuration / 1000) : 0
     };
@@ -162,35 +225,44 @@ function checkRateLimit(ip, action) {
  */
 function recordAttempt(ip, action, success = false) {
     const config = rateLimitConfigs[action];
-    if (!config) return;
-    
-    const key = `${action}:${ip}`;
+    if (!config) return false;
+
+    const key = getRateLimitKey(ip, action);
     const now = Date.now();
     let data = rateLimitStore.get(key);
-    
+
     if (!data || now - data.windowStart > config.windowMs) {
-        data = {
-            windowStart: now,
-            windowMs: config.windowMs,
-            attempts: 0,
-            blockedUntil: 0
-        };
+        data = createRateLimitData(config, now, data);
     }
-    
+
     // Only increment on failure, reset on success
     if (success) {
-        data.attempts = 0;
-        data.blockedUntil = 0;
+        rateLimitStore.delete(key);
+        return true;
     } else {
+        if (now - data.lastAttemptAt > config.strikeResetMs && data.blockedUntil <= now) {
+            data.strikes = 0;
+        }
         data.attempts++;
-        
+        data.lastAttemptAt = now;
+
         // Block if too many attempts
         if (data.attempts >= config.maxAttempts) {
-            data.blockedUntil = now + config.blockDuration;
+            data.strikes = Math.min(data.strikes + 1, 31);
+            const multiplier = 2 ** Math.max(0, data.strikes - 1);
+            const blockDuration = Math.min(
+                config.blockDuration * multiplier,
+                config.maxBlockDuration
+            );
+            data.blockedUntil = now + blockDuration;
+            data.attempts = 0;
+            data.windowStart = now;
         }
     }
-    
+
+    if (!reserveRateLimitEntry(key, now)) return false;
     rateLimitStore.set(key, data);
+    return true;
 }
 
 /**
@@ -200,9 +272,26 @@ function rateLimitMiddleware(action) {
     return (req, res, next) => {
         const ip = req.ip || req.connection.remoteAddress || 'unknown';
         const result = checkRateLimit(ip, action);
-        
+
+        if (!result.configured) {
+            console.error(`[Darklock Security] Missing rate-limit policy: ${action}`);
+            res.setHeader('Retry-After', result.retryAfter);
+            return res.status(503).json({
+                success: false,
+                error: 'Security policy is temporarily unavailable.'
+            });
+        }
+
         res.setHeader('X-RateLimit-Remaining', result.remaining);
-        
+
+        if (result.saturated) {
+            res.setHeader('Retry-After', result.retryAfter);
+            return res.status(503).json({
+                success: false,
+                error: 'Security policy is temporarily unavailable.'
+            });
+        }
+
         if (!result.allowed) {
             res.setHeader('Retry-After', result.retryAfter);
             return res.status(429).json({
@@ -211,12 +300,36 @@ function rateLimitMiddleware(action) {
                 retryAfter: result.retryAfter
             });
         }
-        
-        // Attach helper to record result
-        req.recordAttempt = (success) => recordAttempt(ip, action, success);
-        
+
+        let recorded = false;
+        req.recordAttempt = (success) => {
+            if (recorded) return;
+            recorded = true;
+            recordAttempt(ip, action, success);
+        };
+
+        // Routes with explicit credential checks call req.recordAttempt. This
+        // fallback keeps policies effective for handlers that return a 4xx
+        // response without calling the helper.
+        res.once?.('finish', () => {
+            if (recorded) return;
+            if (res.statusCode >= 200 && res.statusCode < 400) {
+                req.recordAttempt(true);
+            } else if (res.statusCode >= 400 && res.statusCode < 500) {
+                req.recordAttempt(false);
+            }
+        });
+
         next();
     };
+}
+
+function resetRateLimitsForTest() {
+    rateLimitStore.clear();
+}
+
+function getRateLimitStoreSizeForTest() {
+    return rateLimitStore.size;
 }
 
 // ============================================================================
@@ -239,12 +352,12 @@ function generateJti() {
  */
 function isSessionValid(jti, userId, sessions) {
     if (!jti || !userId || !sessions?.sessions) return false;
-    
+
     const session = sessions.sessions.find(s => s.jti === jti && s.userId === userId);
-    
+
     if (!session) return false;
     if (session.revokedAt) return false;
-    
+
     return true;
 }
 
@@ -257,14 +370,14 @@ function isSessionValid(jti, userId, sessions) {
  */
 function revokeUserSessions(userId, sessions, exceptJti = null) {
     if (!sessions?.sessions) return sessions;
-    
+
     sessions.sessions = sessions.sessions.map(s => {
         if (s.userId === userId && s.jti !== exceptJti && !s.revokedAt) {
             return { ...s, revokedAt: new Date().toISOString() };
         }
         return s;
     });
-    
+
     return sessions;
 }
 
@@ -276,15 +389,15 @@ function revokeUserSessions(userId, sessions, exceptJti = null) {
  */
 function cleanupSessions(sessions, maxAge = 30 * 24 * 60 * 60 * 1000) {
     if (!sessions?.sessions) return sessions;
-    
+
     const cutoff = Date.now() - maxAge;
-    
+
     sessions.sessions = sessions.sessions.filter(s => {
         const createdAt = new Date(s.createdAt).getTime();
         // Keep if not too old and not revoked
         return createdAt > cutoff && !s.revokedAt;
     });
-    
+
     return sessions;
 }
 
@@ -304,13 +417,13 @@ const pendingVerifications = new Map();
 function requireFreshVerification(userId, action) {
     const token = crypto.randomBytes(32).toString('hex');
     const key = `${userId}:${action}`;
-    
+
     pendingVerifications.set(key, {
         token,
         createdAt: Date.now(),
         expiresAt: Date.now() + 5 * 60 * 1000 // 5 minutes
     });
-    
+
     return token;
 }
 
@@ -324,14 +437,14 @@ function requireFreshVerification(userId, action) {
 function validateFreshVerification(userId, action, token) {
     const key = `${userId}:${action}`;
     const verification = pendingVerifications.get(key);
-    
+
     if (!verification) return false;
     if (verification.token !== token) return false;
     if (Date.now() > verification.expiresAt) {
         pendingVerifications.delete(key);
         return false;
     }
-    
+
     // One-time use
     pendingVerifications.delete(key);
     return true;
@@ -339,7 +452,7 @@ function validateFreshVerification(userId, action, token) {
 
 /**
  * Mark action as verified with 2FA (valid for short period)
- * @param {string} userId - User ID  
+ * @param {string} userId - User ID
  * @param {string} action - Action type
  */
 function markVerified(userId, action) {
@@ -360,18 +473,18 @@ function markVerified(userId, action) {
 function isRecentlyVerified(userId, action) {
     const key = `${userId}:${action}`;
     const verification = pendingVerifications.get(key);
-    
+
     if (!verification?.verified) return false;
     if (Date.now() > verification.expiresAt) {
         pendingVerifications.delete(key);
         return false;
     }
-    
+
     return true;
 }
 
 // Clean up expired verifications every minute
-setInterval(() => {
+const verificationCleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [key, data] of pendingVerifications.entries()) {
         if (now > data.expiresAt) {
@@ -379,6 +492,7 @@ setInterval(() => {
         }
     }
 }, 60 * 1000);
+verificationCleanupTimer.unref?.();
 
 // ============================================================================
 // EXPORTS
@@ -389,19 +503,22 @@ module.exports = {
     atomicWriteJSON,
     safeReadJSON,
     acquireLock,
-    
+
     // Rate limiting
     checkRateLimit,
     recordAttempt,
     rateLimitMiddleware,
     rateLimitConfigs,
-    
+    MAX_RATE_LIMIT_ENTRIES,
+    resetRateLimitsForTest,
+    getRateLimitStoreSizeForTest,
+
     // Session management
     generateJti,
     isSessionValid,
     revokeUserSessions,
     cleanupSessions,
-    
+
     // 2FA verification
     requireFreshVerification,
     validateFreshVerification,

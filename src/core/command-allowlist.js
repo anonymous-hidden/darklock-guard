@@ -20,6 +20,7 @@ const SECURITY_COMMANDS = new Set([
     // Complex standalone features
     'antinuke',
     'wordfilter',
+    'verification',
     
     // Security visibility
     'security',
@@ -111,7 +112,6 @@ const DEPRECATED_COMMANDS = new Set([
     // Moved to /setup
     'wizard',          // → /setup wizard
     'onboarding',      // → /setup onboarding
-    'verified_setup',  // → /setup onboarding
     'autorole',        // → /setup roles
     'permissions',     // → /setup permissions
     'language',        // → /setup language
@@ -122,7 +122,6 @@ const DEPRECATED_COMMANDS = new Set([
     'ticket',          // → /ticket-new (renamed, unified)
     'ticket-manage',   // → /ticket-new (subcommands)
     'reactionrole',    // → /reactionroles (standardized plural)
-    'verification',    // → /setup onboarding
     'embed',           // → /announce (with embed option)
     'selfrole',        // → /reactionroles
     'modmail',         // → /ticket modmail

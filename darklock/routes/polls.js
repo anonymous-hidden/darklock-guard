@@ -16,40 +16,66 @@ const path = require('path');
 const express = require('express');
 const db = require('../utils/database');
 const { requireEnv } = require('../utils/env-validator');
+const adminMiddleware = require('../admin-v4/middleware');
+const { csrfCookie, csrfProtection } = require('../middleware/csrf');
+const { buildStructuredLogEvent, sanitizeForLog } = require('../../src/security/LogSanitizer');
 
 const router = express.Router();
+router.use(csrfCookie);
+
+function logPollError(event, error, req) {
+    console.error(JSON.stringify(buildStructuredLogEvent(event, {
+        error: sanitizeForLog(error),
+    }, { correlationId: req?.correlationId })));
+}
 
 // Platform user auth middleware
-function requirePlatformAuth(req, res, next) {
+async function requirePlatformAuth(req, res, next) {
     const token = req.cookies?.darklock_token;
     if (!token) {
-        if (req.path.startsWith('/api/')) {
-            return res.status(401).json({ success: false, error: 'Authentication required' });
-        }
-        return res.redirect('/platform/auth/login');
+        return res.status(401).json({ success: false, error: 'Authentication required' });
     }
-    
+
     try {
         const jwt = require('jsonwebtoken');
         const secret = requireEnv('JWT_SECRET');
         const decoded = jwt.verify(token, secret);
-        req.user = { id: decoded.userId, username: decoded.username, email: decoded.email };
+        const [session, user] = await Promise.all([
+            db.getSessionByJti(decoded.jti),
+            db.getUserById(decoded.userId),
+        ]);
+        if (!session || !user || Number(user.active) !== 1) {
+            throw new Error('Session is not active');
+        }
+        req.user = { id: user.id, username: user.username };
         next();
     } catch (err) {
         res.clearCookie('darklock_token');
-        if (req.path.startsWith('/api/')) {
-            return res.status(401).json({ success: false, error: 'Invalid token' });
-        }
-        return res.redirect('/platform/auth/login');
+        return res.status(401).json({ success: false, error: 'Invalid or expired session' });
     }
 }
 
-// Admin check middleware
-async function requireAdmin(req, res, next) {
-    // For now, we'll allow any authenticated user to create polls
-    // In the future, add a proper role check
-    next();
-}
+const pollAdminAccess = [
+    adminMiddleware.attachRequestContext,
+    adminMiddleware.requireAuth,
+    adminMiddleware.requirePermission('polls'),
+    adminMiddleware.adminOrAbove,
+    adminMiddleware.apiLimiter,
+    adminMiddleware.setCSRFCookie,
+    adminMiddleware.requireCSRF,
+    adminMiddleware.auditLog('polls'),
+];
+
+const pollOwnerDeleteAccess = [
+    adminMiddleware.attachRequestContext,
+    adminMiddleware.requireAuth,
+    adminMiddleware.requirePermission('polls'),
+    adminMiddleware.ownerOrCoowner,
+    adminMiddleware.apiLimiter,
+    adminMiddleware.setCSRFCookie,
+    adminMiddleware.requireCSRF,
+    adminMiddleware.auditLog('polls'),
+];
 
 // Initialize polls table
 async function initializePollsTable() {
@@ -93,7 +119,7 @@ async function initializePollsTable() {
 
         console.log('[Polls] Database tables initialized');
     } catch (err) {
-        console.error('[Polls] Table initialization error:', err.message);
+        logPollError('polls.schema_failed', err);
     }
 }
 
@@ -134,7 +160,7 @@ router.get('/', requirePlatformAuth, async (req, res) => {
             polls: enriched
         });
     } catch (err) {
-        console.error('[Polls] Fetch error:', err);
+        logPollError('polls.page_load_failed', err, req);
         res.json({ success: false, error: 'Failed to load polls', polls: [] });
     }
 });
@@ -169,7 +195,7 @@ router.get('/polls', async (req, res) => {
             polls: enriched
         });
     } catch (err) {
-        console.error('[Polls API] Fetch error:', err);
+        logPollError('polls.list_failed', err, req);
         res.status(500).json({ success: false, error: 'Failed to load polls' });
     }
 });
@@ -196,22 +222,44 @@ router.get('/polls/:id', async (req, res) => {
             poll: { ...poll, options: options || [] }
         });
     } catch (err) {
-        console.error('[Polls API] Get error:', err);
+        logPollError('polls.read_failed', err, req);
         res.status(500).json({ success: false, error: 'Failed to load poll' });
     }
 });
 
+router.get(
+    '/user-profile',
+    adminMiddleware.attachRequestContext,
+    adminMiddleware.requireAuth,
+    adminMiddleware.requirePermission('polls'),
+    adminMiddleware.setCSRFCookie,
+    (req, res) => res.json({ success: true, isAdmin: true })
+);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /platform/polls/api/polls - Create new poll (admin only)
 // ─────────────────────────────────────────────────────────────────────────────
-router.post('/polls', requirePlatformAuth, requireAdmin, async (req, res) => {
+router.post(
+    '/polls',
+    pollAdminAccess,
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    async (req, res) => {
     try {
-        const { title, description, type, options } = req.body;
+        const title = String(req.body?.title || '').trim();
+        const description = String(req.body?.description || '').trim();
+        const type = String(req.body?.type || 'feature').trim().toLowerCase();
+        const options = Array.isArray(req.body?.options)
+            ? req.body.options.map(option => String(option).trim()).filter(Boolean)
+            : [];
 
-        if (!title || !Array.isArray(options) || options.length < 2) {
+        if (!title || title.length > 160 || description.length > 2000
+            || options.length < 2 || options.length > 12
+            || options.some(option => option.length > 200)
+            || !['feature', 'removal', 'bug'].includes(type)) {
             return res.status(400).json({
                 success: false,
-                error: 'Poll must have a title and at least 2 options'
+                error: 'Poll details are invalid'
             });
         }
 
@@ -222,7 +270,7 @@ router.post('/polls', requirePlatformAuth, requireAdmin, async (req, res) => {
         await db.run(`
             INSERT INTO polls (id, title, description, type, created_by, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-        `, [pollId, title, description || null, type || 'feature', req.user?.id, now, now]);
+        `, [pollId, title, description || null, type, req.admin.id, now, now]);
 
         // Add options
         for (const optionText of options) {
@@ -239,15 +287,16 @@ router.post('/polls', requirePlatformAuth, requireAdmin, async (req, res) => {
             pollId
         });
     } catch (err) {
-        console.error('[Polls API] Create error:', err);
+        logPollError('polls.create_failed', err, req);
         res.status(500).json({ success: false, error: 'Failed to create poll' });
     }
-});
+    }
+);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /platform/polls/api/polls/:id/vote - Vote on poll
 // ─────────────────────────────────────────────────────────────────────────────
-router.post('/polls/:id/vote', requirePlatformAuth, async (req, res) => {
+router.post('/polls/:id/vote', requirePlatformAuth, csrfProtection, async (req, res) => {
     try {
         const { optionId } = req.body;
         const pollId = req.params.id;
@@ -305,7 +354,7 @@ router.post('/polls/:id/vote', requirePlatformAuth, async (req, res) => {
 
         res.json({ success: true, message: 'Vote recorded' });
     } catch (err) {
-        console.error('[Polls API] Vote error:', err);
+        logPollError('polls.vote_failed', err, req);
         res.status(500).json({ success: false, error: 'Failed to record vote' });
     }
 });
@@ -313,7 +362,12 @@ router.post('/polls/:id/vote', requirePlatformAuth, async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 // DELETE /platform/polls/api/polls/:id - Delete poll (admin only)
 // ─────────────────────────────────────────────────────────────────────────────
-router.delete('/polls/:id', requirePlatformAuth, requireAdmin, async (req, res) => {
+router.delete(
+    '/polls/:id',
+    pollOwnerDeleteAccess,
+    adminMiddleware.sensitiveActionLimiter,
+    adminMiddleware.requireConfirmation,
+    async (req, res) => {
     try {
         const pollId = req.params.id;
 
@@ -322,10 +376,11 @@ router.delete('/polls/:id', requirePlatformAuth, requireAdmin, async (req, res) 
 
         res.json({ success: true, message: 'Poll deleted' });
     } catch (err) {
-        console.error('[Polls API] Delete error:', err);
+        logPollError('polls.delete_failed', err, req);
         res.status(500).json({ success: false, error: 'Failed to delete poll' });
     }
-});
+    }
+);
 
 module.exports = {
     router,

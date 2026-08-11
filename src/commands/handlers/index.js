@@ -55,8 +55,15 @@ const wizardHandlers = {
                 });
             }
 
+            if (!setupData.completed_at) {
+                return interaction.reply({
+                    content: `Setup is in progress at step ${Number(setupData.current_step) || 0} of ${Number(setupData.total_steps) || 6}.`,
+                    ephemeral: true
+                });
+            }
+
             const completedAt = new Date(setupData.completed_at).toLocaleString();
-            const data = JSON.parse(setupData.setup_data);
+            const data = JSON.parse(setupData.configuration || '{}');
 
             const features = [];
             if (data.security) features.push('🛡️ Security Protection');

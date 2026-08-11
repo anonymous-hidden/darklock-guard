@@ -20,6 +20,18 @@
     <style>
         .updates-content { max-width: 1100px; margin: 0 auto; padding: 0 1.5rem; }
 
+        .skip-link {
+            position: fixed; top: 0.75rem; left: 0.75rem; z-index: 10000;
+            padding: 0.7rem 1rem; border-radius: 8px; color: #fff;
+            background: #4f46e5; text-decoration: none; transform: translateY(-180%);
+        }
+        .skip-link:focus { transform: none; }
+        .sr-only {
+            position: absolute !important; width: 1px !important; height: 1px !important;
+            padding: 0 !important; margin: -1px !important; overflow: hidden !important;
+            clip: rect(0, 0, 0, 0) !important; white-space: nowrap !important; border: 0 !important;
+        }
+
         /* App Cards Grid */
         .app-grid {
             display: grid;
@@ -56,7 +68,7 @@
         .app-icon.guard   { background: rgba(99,102,241,0.12); color: #818cf8; }
         .app-icon.channel  { background: rgba(6,182,212,0.12);  color: #06b6d4; }
         .app-icon.notes    { background: rgba(34,197,94,0.12);  color: #22c55e; }
-        .app-card-title { font-size: 1.15rem; font-weight: 700; color: var(--text-primary, #f0f2f5); }
+        .app-card-title { margin: 0; font-size: 1.15rem; font-weight: 700; color: var(--text-primary, #f0f2f5); }
         .app-card-desc {
             font-size: 0.88rem;
             color: var(--text-secondary, #8b8fa3);
@@ -194,6 +206,7 @@
         }
         .history-info { flex: 1; min-width: 0; }
         .history-info-title {
+            margin: 0;
             font-weight: 600;
             font-size: 0.92rem;
             color: var(--text-primary, #f0f2f5);
@@ -230,6 +243,12 @@
         .loading-spinner i { animation: spin 1s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
+        @media (prefers-reduced-motion: reduce) {
+            .loading-spinner i { animation: none; }
+            .app-card, .dl-btn, .history-item, .history-tab { transition: none; }
+            .app-card:hover, .dl-btn-primary:hover { transform: none; }
+        }
+
         @media (max-width: 700px) {
             .app-grid { grid-template-columns: 1fr; }
             .history-item { flex-direction: column; gap: 0.5rem; }
@@ -238,19 +257,21 @@
     </style>
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
     <!-- Animated Background -->
-    <div class="animated-bg">
+    <div class="animated-bg" aria-hidden="true">
         <div class="gradient-orb orb-1"></div>
         <div class="gradient-orb orb-2"></div>
         <div class="gradient-orb orb-3"></div>
     </div>
 
     <!-- Navigation -->
-    <nav class="navbar">
+    <nav class="navbar" aria-label="Main navigation">
         <div class="nav-container">
-            <a href="/site/" class="nav-brand">
+            <a href="/site/" class="nav-brand" aria-label="Darklock home">
                 <div class="brand-icon">
-                    <i class="fas fa-shield-halved"></i>
+                    <i class="fas fa-shield-halved" aria-hidden="true"></i>
                 </div>
                 <span class="brand-text">DarkLock</span>
             </a>
@@ -276,19 +297,21 @@
                 </a>
             </div>
             
-            <button class="nav-toggle" id="navToggle" aria-label="Toggle menu">
-                <span></span>
-                <span></span>
-                <span></span>
+            <button type="button" class="nav-toggle" id="navToggle" aria-label="Open navigation menu" aria-expanded="false" aria-controls="navMenu">
+                <span aria-hidden="true"></span>
+                <span aria-hidden="true"></span>
+                <span aria-hidden="true"></span>
             </button>
         </div>
     </nav>
+
+    <main id="main">
 
     <!-- Page Header -->
     <section class="page-header" style="padding: calc(100px + var(--space-3xl, 3rem)) 0 var(--space-2xl, 2rem);">
         <div class="container">
             <div class="section-header">
-                <span class="section-badge"><i class="fas fa-download"></i> Downloads</span>
+                <span class="section-badge"><i class="fas fa-download" aria-hidden="true"></i> Downloads</span>
                 <h1 class="section-title">Downloads & Updates</h1>
                 <p class="section-subtitle">Get the latest versions of all Darklock applications</p>
             </div>
@@ -298,8 +321,8 @@
     <!-- App Cards -->
     <section style="padding: 0 0 2rem;">
         <div class="updates-content">
-            <div class="app-grid" id="appGrid">
-                <div class="loading-spinner"><i class="fas fa-spinner"></i> Loading updates...</div>
+            <div class="app-grid" id="appGrid" aria-live="polite" aria-busy="true">
+                <div class="loading-spinner" role="status"><i class="fas fa-spinner" aria-hidden="true"></i> Loading updates...</div>
             </div>
         </div>
     </section>
@@ -309,19 +332,20 @@
         <div class="updates-content">
             <div class="history-section">
                 <div class="history-header">
-                    <div class="history-title"><i class="fas fa-clock-rotate-left" style="margin-right:0.5rem;opacity:0.6"></i>Version History</div>
-                    <div class="history-tabs">
-                        <button class="history-tab active" data-app="secure-guard">Secure Guard</button>
-                        <button class="history-tab" data-app="secure-channel">Secure Channel</button>
-                        <button class="history-tab" data-app="secure-notes">Secure Notes</button>
+                    <h2 class="history-title"><i class="fas fa-clock-rotate-left" style="margin-right:0.5rem;opacity:0.6" aria-hidden="true"></i>Version History</h2>
+                    <div class="history-tabs" role="tablist" aria-label="Application version history">
+                        <button type="button" class="history-tab active" id="history-tab-guard" role="tab" aria-selected="true" aria-controls="historyList" tabindex="0" data-app="secure-guard">Secure Guard</button>
+                        <button type="button" class="history-tab" id="history-tab-channel" role="tab" aria-selected="false" aria-controls="historyList" tabindex="-1" data-app="secure-channel">Secure Channel</button>
+                        <button type="button" class="history-tab" id="history-tab-notes" role="tab" aria-selected="false" aria-controls="historyList" tabindex="-1" data-app="secure-notes">Secure Notes</button>
                     </div>
                 </div>
-                <div class="history-list" id="historyList">
-                    <div class="loading-spinner"><i class="fas fa-spinner"></i> Loading history...</div>
+                <div class="history-list" id="historyList" role="tabpanel" aria-labelledby="history-tab-guard" aria-live="polite" aria-busy="true">
+                    <div class="loading-spinner" role="status"><i class="fas fa-spinner" aria-hidden="true"></i> Loading history...</div>
                 </div>
             </div>
         </div>
     </section>
+    </main>
 
     <!-- Footer -->
     <footer class="footer">
@@ -330,18 +354,18 @@
                 <div class="footer-brand">
                     <a href="/site/" class="brand-link">
                         <div class="brand-icon">
-                            <i class="fas fa-shield-halved"></i>
+                        <i class="fas fa-shield-halved" aria-hidden="true"></i>
                         </div>
                         <span>DarkLock</span>
                     </a>
-                    <p>Enterprise-grade security for Discord communities of all sizes.</p>
+                    <p>Configurable security and moderation for Discord communities.</p>
                     <div class="social-links">
-                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" aria-label="Discord"><i class="fab fa-discord"></i></a>
+                        <a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener noreferrer" aria-label="Darklock support server on Discord"><i class="fab fa-discord" aria-hidden="true"></i></a>
                     </div>
                 </div>
                 
                 <div class="footer-links">
-                    <h4>Product</h4>
+                    <h4 role="presentation">Product</h4>
                     <ul>
                         <li><a href="/site/features">Features</a></li>
                         <li><a href="/site/pricing">Pricing</a></li>
@@ -351,7 +375,7 @@
                 </div>
                 
                 <div class="footer-links">
-                    <h4>Resources</h4>
+                    <h4 role="presentation">Resources</h4>
                     <ul>
                         <li><a href="/site/documentation">Documentation</a></li>
                         <li><a href="/platform/status">Status</a></li>
@@ -361,7 +385,7 @@
                 </div>
                 
                 <div class="footer-links">
-                    <h4>Legal</h4>
+                    <h4 role="presentation">Legal</h4>
                     <ul>
                         <li><a href="/site/privacy">Privacy Policy</a></li>
                         <li><a href="/site/terms">Terms of Service</a></li>
@@ -380,8 +404,10 @@
     <script>
         // Nav toggle
         document.getElementById('navToggle').addEventListener('click', function() {
-            document.getElementById('navMenu').classList.toggle('active');
-            this.classList.toggle('active');
+            const isOpen = document.getElementById('navMenu').classList.toggle('active');
+            this.classList.toggle('active', isOpen);
+            this.setAttribute('aria-expanded', String(isOpen));
+            this.setAttribute('aria-label', isOpen ? 'Close navigation menu' : 'Open navigation menu');
         });
 
         const APP_META = {
@@ -415,61 +441,88 @@
         function formatDate(iso) {
             if (!iso) return '—';
             const d = new Date(iso);
-            return d.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+            if (!Number.isFinite(d.getTime())) return 'Date unavailable';
+            return d.toLocaleDateString(document.documentElement.lang || 'en', { year: 'numeric', month: 'short', day: 'numeric' });
         }
 
-        function renderAppCard(appKey, data) {
+        function safeDownloadUrl(value) {
+            if (!value) return '';
+            try {
+                const url = new URL(String(value), window.location.origin);
+                if (!['http:', 'https:'].includes(url.protocol)) return '';
+                if (url.origin !== window.location.origin && url.protocol !== 'https:') return '';
+                return url.origin === window.location.origin
+                    ? url.pathname + url.search + url.hash
+                    : url.href;
+            } catch (_) {
+                return '';
+            }
+        }
+
+        function renderAppCard(appKey, data, unavailable = false) {
             const meta = APP_META[appKey];
             if (!data) {
                 return `
-                    <div class="app-card">
+                    <article class="app-card">
                         <div class="app-card-header">
-                            <div class="app-icon ${meta.cls}"><i class="fas ${meta.icon}"></i></div>
-                            <div class="app-card-title">${meta.label}</div>
+                            <div class="app-icon ${meta.cls}" aria-hidden="true"><i class="fas ${meta.icon}"></i></div>
+                            <h2 class="app-card-title">${meta.label}</h2>
                         </div>
                         <div class="app-card-desc">${meta.desc}</div>
-                        <div class="app-card-empty"><i class="fas fa-info-circle"></i> No release available yet</div>
-                    </div>`;
+                        <div class="app-card-empty"><i class="fas ${unavailable ? 'fa-triangle-exclamation' : 'fa-info-circle'}" aria-hidden="true"></i> ${unavailable ? 'Release information is temporarily unavailable' : 'No release available yet'}</div>
+                    </article>`;
             }
-            const sizeStr = data.fileSize ? `<span class="app-meta-item"><i class="fas fa-hard-drive"></i>${escapeHtml(data.fileSize)}</span>` : '';
-            const platformStr = data.platform ? `<span class="app-meta-item"><i class="fas fa-desktop"></i>${escapeHtml(data.platform)}</span>` : '';
-            const dlDisabled = data.downloadUrl ? '' : 'disabled';
-            const dlHref = data.downloadUrl ? `href="${encodeURI(data.downloadUrl)}"` : '';
+            const sizeStr = data.fileSize ? `<span class="app-meta-item"><i class="fas fa-hard-drive" aria-hidden="true"></i>${escapeHtml(data.fileSize)}</span>` : '';
+            const platformStr = data.platform ? `<span class="app-meta-item"><i class="fas fa-desktop" aria-hidden="true"></i>${escapeHtml(data.platform)}</span>` : '';
+            const downloadUrl = safeDownloadUrl(data.downloadUrl);
+            const dlDisabled = downloadUrl ? '' : 'disabled';
+            const dlHref = downloadUrl ? `href="${escapeHtml(downloadUrl)}"` : '';
             return `
-                <div class="app-card">
+                <article class="app-card">
                     <div class="app-card-header">
-                        <div class="app-icon ${meta.cls}"><i class="fas ${meta.icon}"></i></div>
-                        <div class="app-card-title">${meta.label}</div>
+                        <div class="app-icon ${meta.cls}" aria-hidden="true"><i class="fas ${meta.icon}"></i></div>
+                        <h2 class="app-card-title">${meta.label}</h2>
                     </div>
                     <div class="app-card-desc">${meta.desc}</div>
                     <div class="app-card-meta">
                         <span class="app-version-badge ${meta.cls}">v${escapeHtml(data.version)}</span>
                         ${platformStr}
                         ${sizeStr}
-                        <span class="app-meta-item"><i class="fas fa-calendar"></i>${formatDate(data.publishedAt)}</span>
+                        <span class="app-meta-item"><i class="fas fa-calendar" aria-hidden="true"></i>${formatDate(data.publishedAt)}</span>
                     </div>
                     <div class="app-card-actions">
-                        <a ${dlHref} class="dl-btn dl-btn-primary ${dlDisabled}" ${data.downloadUrl ? '' : 'tabindex="-1"'}>
-                            <i class="fas fa-download"></i> Download v${escapeHtml(data.version)}
+                        <a ${dlHref} class="dl-btn dl-btn-primary ${dlDisabled}" ${downloadUrl ? '' : 'aria-disabled="true" tabindex="-1"'}>
+                            <i class="fas fa-download" aria-hidden="true"></i> Download v${escapeHtml(data.version)}
                         </a>
-                        <button class="dl-btn dl-btn-ghost" onclick="showChangelog('${appKey}', '${escapeHtml(data.version)}', this)" title="View changelog">
-                            <i class="fas fa-list"></i> Changelog
+                        <button type="button" class="dl-btn dl-btn-ghost" data-action="changelog" data-app="${appKey}" aria-expanded="false" aria-controls="changelog-${appKey}">
+                            <i class="fas fa-list" aria-hidden="true"></i> Changelog
                         </button>
                     </div>
-                </div>`;
+                </article>`;
         }
 
-        function showChangelog(appKey, version, btn) {
+        function showChangelog(appKey, btn) {
             const card = btn.closest('.app-card');
             let existing = card.querySelector('.changelog-expand');
-            if (existing) { existing.remove(); return; }
+            if (existing) {
+                existing.remove();
+                btn.setAttribute('aria-expanded', 'false');
+                return;
+            }
             const expand = document.createElement('div');
             expand.className = 'changelog-expand';
+            expand.id = `changelog-${appKey}`;
+            expand.setAttribute('role', 'status');
+            expand.setAttribute('aria-live', 'polite');
             expand.style.cssText = 'margin-top:1rem;padding:1rem;background:rgba(255,255,255,0.02);border:1px solid var(--border,rgba(255,255,255,0.06));border-radius:10px;font-size:0.85rem;color:var(--text-secondary,#8b8fa3);line-height:1.6;white-space:pre-line;';
-            expand.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Loading...';
+            expand.innerHTML = '<i class="fas fa-spinner fa-spin" aria-hidden="true"></i> Loading changelog...';
             card.appendChild(expand);
+            btn.setAttribute('aria-expanded', 'true');
             fetch('/api/v4/admin/app/update-history/' + encodeURIComponent(appKey) + '?limit=1')
-                .then(r => r.json())
+                .then(response => {
+                    if (!response.ok) throw new Error('Request failed');
+                    return response.json();
+                })
                 .then(d => {
                     if (d.success && d.updates.length) {
                         expand.textContent = d.updates[0].changelog || 'No changelog provided.';
@@ -480,11 +533,18 @@
                 .catch(() => { expand.textContent = 'Failed to load changelog.'; });
         }
 
+        document.getElementById('appGrid').addEventListener('click', event => {
+            const button = event.target.closest('[data-action="changelog"]');
+            if (button) showChangelog(button.dataset.app, button);
+        });
+
         // Load app cards
         async function loadApps() {
             const grid = document.getElementById('appGrid');
+            grid.setAttribute('aria-busy', 'true');
             try {
                 const res = await fetch('/api/v4/admin/app/all-updates');
+                if (!res.ok) throw new Error('Release service unavailable');
                 const data = await res.json();
                 if (!data.success) throw new Error('API error');
                 const apps = data.apps || {};
@@ -493,45 +553,70 @@
                     .join('');
             } catch (e) {
                 grid.innerHTML = ['secure-guard', 'secure-channel', 'secure-notes']
-                    .map(k => renderAppCard(k, null))
+                    .map(k => renderAppCard(k, null, true))
                     .join('');
+            } finally {
+                grid.setAttribute('aria-busy', 'false');
             }
         }
 
         // History tabs
         let activeHistoryApp = 'secure-guard';
 
-        document.querySelectorAll('.history-tab').forEach(tab => {
-            tab.addEventListener('click', () => {
-                document.querySelectorAll('.history-tab').forEach(t => t.classList.remove('active'));
-                tab.classList.add('active');
-                activeHistoryApp = tab.dataset.app;
-                loadHistory(activeHistoryApp);
+        const historyTabs = Array.from(document.querySelectorAll('.history-tab'));
+        historyTabs.forEach((tab, index) => {
+            tab.addEventListener('click', () => activateHistoryTab(tab));
+            tab.addEventListener('keydown', event => {
+                let nextIndex = null;
+                if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (index + 1) % historyTabs.length;
+                if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (index - 1 + historyTabs.length) % historyTabs.length;
+                if (event.key === 'Home') nextIndex = 0;
+                if (event.key === 'End') nextIndex = historyTabs.length - 1;
+                if (nextIndex === null) return;
+                event.preventDefault();
+                activateHistoryTab(historyTabs[nextIndex], true);
             });
         });
 
+        function activateHistoryTab(activeTab, moveFocus = false) {
+            historyTabs.forEach(tab => {
+                const selected = tab === activeTab;
+                tab.classList.toggle('active', selected);
+                tab.setAttribute('aria-selected', String(selected));
+                tab.tabIndex = selected ? 0 : -1;
+            });
+            activeHistoryApp = activeTab.dataset.app;
+            document.getElementById('historyList').setAttribute('aria-labelledby', activeTab.id);
+            loadHistory(activeHistoryApp);
+            if (moveFocus) activeTab.focus();
+        }
+
         async function loadHistory(appKey) {
             const list = document.getElementById('historyList');
-            list.innerHTML = '<div class="loading-spinner"><i class="fas fa-spinner"></i> Loading history...</div>';
+            list.setAttribute('aria-busy', 'true');
+            list.innerHTML = '<div class="loading-spinner" role="status"><i class="fas fa-spinner" aria-hidden="true"></i> Loading history...</div>';
             try {
                 const res = await fetch('/api/v4/admin/app/update-history/' + encodeURIComponent(appKey) + '?limit=20');
+                if (!res.ok) throw new Error('History service unavailable');
                 const data = await res.json();
                 if (!data.success || !data.updates.length) {
-                    list.innerHTML = '<div class="history-empty"><i class="fas fa-inbox" style="font-size:1.5rem;display:block;margin-bottom:0.5rem;opacity:0.4"></i>No version history for ' + escapeHtml(APP_META[appKey].label) + '</div>';
+                    list.innerHTML = '<div class="history-empty"><i class="fas fa-inbox" style="font-size:1.5rem;display:block;margin-bottom:0.5rem;opacity:0.4" aria-hidden="true"></i>No version history for ' + escapeHtml(APP_META[appKey].label) + '</div>';
                     return;
                 }
                 list.innerHTML = data.updates.map(u => `
-                    <div class="history-item">
+                    <article class="history-item">
                         <div class="history-ver">v${escapeHtml(u.version)}</div>
                         <div class="history-info">
-                            <div class="history-info-title">${escapeHtml(u.title || 'Update ' + u.version)}</div>
+                            <h3 class="history-info-title">${escapeHtml(u.title || 'Update ' + u.version)}</h3>
                             <div class="history-info-log">${escapeHtml(u.changelog || 'No release notes.')}</div>
                         </div>
                         <div class="history-date">${formatDate(u.publishedAt)}</div>
-                    </div>
+                    </article>
                 `).join('');
             } catch (e) {
-                list.innerHTML = '<div class="history-empty">Failed to load history.</div>';
+                list.innerHTML = '<div class="history-empty">Version history is temporarily unavailable.</div>';
+            } finally {
+                list.setAttribute('aria-busy', 'false');
             }
         }
 

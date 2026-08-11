@@ -26,7 +26,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <link rel="stylesheet" href="/css/dashboard-modern.css">
     <link rel="stylesheet" href="/css/premium-gating.css">
-    <link rel="stylesheet" href="/css/widget-system.css?v=3">
+    <link rel="stylesheet" href="/css/widget-system.css?v=4">
     <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
     <link rel="stylesheet" href="/css/settings-panel.css">
     <link rel="stylesheet" href="/css/chart-builder.css?v=1">
@@ -36,282 +36,16 @@
     <script src="/js/settings-panel.js"></script>
     <script src="/js/chart-builder.js"></script>
     <script src="/js/chart-manager.js"></script>
-    <script id="widget-system-inline">
-/**
- * DarkLock Widget System v3 — with debug logging
- */
-console.log('%c[WS-FILE-LOADED] widget-system.js v3 executing', 'background:#00d4ff;color:#000;font-weight:bold;padding:2px 6px;border-radius:3px');
-class WidgetSystem {
-    constructor(opts) {
-        this.storageKey   = opts.storageKey   || 'dl_widget_layout';
-        this.gridSelector = opts.gridSelector || '.widget-grid';
-        this.allWidgets   = opts.widgets      || [];
-        this.renderFn     = opts.renderWidget;
-        this.layout       = [];
-        this.grid         = null;
-        this._dragSrc     = null;
-        this._openSwitcher = null;
-        console.log('[WS] WidgetSystem created | storageKey:', this.storageKey, '| gridSelector:', this.gridSelector, '| widgets:', this.allWidgets.length);
-    }
-
-    init() {
-        console.log('[WS] init() called for', this.gridSelector);
-        this.grid = document.querySelector(this.gridSelector);
-        if (!this.grid) {
-            console.error('[WS] ❌ GRID NOT FOUND for selector:', this.gridSelector, '— available elements with class widget-grid:', document.querySelectorAll('.widget-grid').length);
-            return;
-        }
-        console.log('[WS] ✅ Grid found:', this.grid);
-        this.layout = this._load();
-        console.log('[WS] Layout loaded:', JSON.stringify(this.layout));
-        this._build();
-        document.addEventListener('click', e => {
-            if (this._openSwitcher && !e.target.closest('.ws-sw-menu') && !e.target.closest('.ws-switch-btn')) {
-                this._closeSw();
-            }
-        });
-    }
-
-    refresh() {
-        console.log('[WS] refresh() called');
-        this._build();
-    }
-
-    toggleEditMode() { /* no-op for compat */ }
-
-    resetLayout() {
-        console.log('[WS] resetLayout() called');
-        localStorage.removeItem(this.storageKey);
-        this.layout = this.allWidgets.map(w => this._def(w));
-        this._save();
-        this._build();
-    }
-
-    _def(w) {
-        return { id: w.id, viewId: w.defaultView || w.views?.[0]?.id || 'default', colSpan: w.colSpan || 1, visible: true };
-    }
-
-    _load() {
-        try {
-            const raw = localStorage.getItem(this.storageKey);
-            if (raw) {
-                const saved = JSON.parse(raw);
-                console.log('[WS] Loaded saved layout from localStorage:', saved);
-                const ids = new Set(this.allWidgets.map(w => w.id));
-                const layout = saved.filter(l => ids.has(l.id));
-                for (const w of this.allWidgets)
-                    if (!layout.find(l => l.id === w.id)) layout.push(this._def(w));
-                return layout;
-            }
-        } catch(e) { console.error('[WS] _load error:', e); }
-        console.log('[WS] No saved layout, using defaults');
-        return this.allWidgets.map(w => this._def(w));
-    }
-
-    _save() {
-        try { localStorage.setItem(this.storageKey, JSON.stringify(this.layout)); } catch(e) {}
-    }
-
-    _build() {
-        if (!this.grid) { console.error('[WS] _build: grid is null'); return; }
-        this.grid.innerHTML = '';
-
-        const visible = this.layout.filter(l => l.visible);
-        const hidden  = this.layout.filter(l => !l.visible);
-        console.log('[WS] _build() — visible:', visible.length, 'hidden:', hidden.length);
-
-        for (const item of visible) {
-            const def = this.allWidgets.find(w => w.id === item.id);
-            if (def) {
-                console.log('[WS] Building cell for:', item.id, '| def found:', !!def);
-                this.grid.appendChild(this._cell(item, def));
-            } else {
-                console.warn('[WS] No def found for widget id:', item.id);
-            }
-        }
-
-        if (hidden.length > 0) {
-            const btn = document.createElement('div');
-            btn.className = 'ws-add-btn';
-            btn.innerHTML = '<i class="fas fa-plus-circle"></i><br><small>Add Widget</small>';
-            btn.onclick = () => this._picker();
-            this.grid.appendChild(btn);
-            console.log('[WS] Added "Add Widget" button for', hidden.length, 'hidden widgets');
-        }
-
-        // Render content into ws-body elements
-        console.log('[WS] Rendering widget content. renderFn present:', typeof this.renderFn);
-        for (const item of visible) {
-            const body = this.grid.querySelector('[data-wid="' + item.id + '"] .ws-body');
-            console.log('[WS] Rendering', item.id, '| body found:', !!body);
-            if (body && this.renderFn) {
-                try { this.renderFn(item.id, item.viewId, body); }
-                catch(e) {
-                    console.error('[WS] renderFn error for', item.id, ':', e);
-                    body.innerHTML = '<p style="padding:1rem;color:#ef4444">Error rendering widget</p>';
-                }
-            }
-        }
-
-        console.log('[WS] _build() complete. Grid children:', this.grid.children.length);
-        console.log('[WS] Grid innerHTML length:', this.grid.innerHTML.length);
-    }
-
-    _cell(item, def) {
-        console.log('[WS] _cell() building:', item.id, '| colSpan:', item.colSpan);
-        const cell = document.createElement('div');
-        cell.className = 'ws-cell';
-        cell.dataset.wid = item.id;
-        if (item.colSpan > 1) cell.style.gridColumn = 'span 2';
-
-        const card = document.createElement('div');
-        card.className = 'chart-container';
-        card.style.cssText = 'margin-bottom:0;height:100%;display:flex;flex-direction:column;box-sizing:border-box;';
-
-        // Header
-        const hdr = document.createElement('div');
-        hdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;gap:0.5rem;flex-wrap:nowrap;';
-
-        const curView = def.views?.find(v => v.id === item.viewId) || def.views?.[0] || {};
-        const title = document.createElement('div');
-        title.className = 'chart-title';
-        title.style.cssText = 'display:flex;align-items:center;gap:0.5rem;flex:1;min-width:0;';
-        title.innerHTML = '<i class="fas fa-' + (curView.icon || def.icon || 'chart-bar') + '"></i><span>' + (curView.label || def.title) + '</span>';
-        hdr.appendChild(title);
-
-        // Controls — always visible via inline styles
-        const ctrl = document.createElement('div');
-        ctrl.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0;z-index:10;';
-        console.log('[WS] Creating controls for', item.id, '| views:', def.views?.length || 0);
-
-        // Drag handle
-        const drag = document.createElement('button');
-        drag.className = 'ws-btn';
-        drag.title = 'Drag to reorder';
-        drag.innerHTML = '<i class="fas fa-grip-vertical"></i>';
-        drag.style.cursor = 'grab';
-        drag.addEventListener('mousedown', () => { cell.draggable = true; });
-        ctrl.appendChild(drag);
-
-        // Switch view
-        if (def.views && def.views.length > 1) {
-            const sw = document.createElement('button');
-            sw.className = 'ws-btn ws-switch-btn';
-            sw.title = 'Switch chart view';
-            sw.innerHTML = '<i class="fas fa-layer-group"></i>';
-            sw.addEventListener('click', e => { e.stopPropagation(); this._openSwitcher ? this._closeSw() : this._openSw(sw, item, def); });
-            ctrl.appendChild(sw);
-        }
-
-        // Remove
-        const rm = document.createElement('button');
-        rm.className = 'ws-btn ws-remove-btn';
-        rm.title = 'Remove widget';
-        rm.innerHTML = '<i class="fas fa-times"></i>';
-        rm.addEventListener('click', e => {
-            e.stopPropagation();
-            console.log('[WS] Removing widget:', item.id);
-            item.visible = false;
-            this._save();
-            this._build();
-        });
-        ctrl.appendChild(rm);
-
-        console.log('[WS] ctrl has', ctrl.children.length, 'buttons for', item.id);
-        hdr.appendChild(ctrl);
-        card.appendChild(hdr);
-
-        // Body
-        const body = document.createElement('div');
-        body.className = 'ws-body chart-wrapper';
-        body.style.cssText = 'flex:1;min-height:200px;height:auto;';
-        card.appendChild(body);
-
-        cell.appendChild(card);
-
-        // Drag events
-        cell.draggable = false;
-        cell.addEventListener('dragstart', e => { this._dragSrc = cell; e.dataTransfer.setData('text/plain', item.id); cell.classList.add('ws-dragging'); });
-        cell.addEventListener('dragend',   () => { this._dragSrc = null; cell.draggable = false; cell.classList.remove('ws-dragging'); this.grid && this.grid.querySelectorAll('.ws-over').forEach(c => c.classList.remove('ws-over')); });
-        cell.addEventListener('dragover',  e => { e.preventDefault(); if (cell !== this._dragSrc) cell.classList.add('ws-over'); });
-        cell.addEventListener('dragleave', e => { if (!cell.contains(e.relatedTarget)) cell.classList.remove('ws-over'); });
-        cell.addEventListener('drop',      e => { e.preventDefault(); e.stopPropagation(); cell.classList.remove('ws-over'); if (this._dragSrc && this._dragSrc !== cell) { const si = this.layout.findIndex(l => l.id === this._dragSrc.dataset.wid); const ti = this.layout.findIndex(l => l.id === item.id); if (si !== -1 && ti !== -1) { [this.layout[si], this.layout[ti]] = [this.layout[ti], this.layout[si]]; this._save(); this._build(); } } });
-
-        return cell;
-    }
-
-    _openSw(anchorBtn, item, def) {
-        console.log('[WS] _openSw() for', item.id, '| views:', def.views.map(v=>v.id));
-        this._closeSw();
-        const menu = document.createElement('div');
-        menu.className = 'ws-sw-menu';
-
-        for (const v of def.views) {
-            const opt = document.createElement('button');
-            opt.className = 'ws-sw-opt' + (v.id === item.viewId ? ' active' : '');
-            opt.innerHTML = '<i class="fas fa-' + (v.icon || 'chart-bar') + '"></i> ' + v.label;
-            opt.addEventListener('click', e => { e.stopPropagation(); item.viewId = v.id; this._save(); this._closeSw(); this._build(); });
-            menu.appendChild(opt);
-        }
-
-        anchorBtn.style.position = 'relative';
-        anchorBtn.appendChild(menu);
-        this._openSwitcher = menu;
-        requestAnimationFrame(() => menu.classList.add('open'));
-    }
-
-    _closeSw() {
-        if (this._openSwitcher) { this._openSwitcher.remove(); this._openSwitcher = null; }
-    }
-
-    _picker() {
-        console.log('[WS] _picker() called');
-        const hidden = this.layout.filter(l => !l.visible);
-        if (!hidden.length) return;
-
-        const overlay = document.createElement('div');
-        overlay.className = 'ws-picker-overlay';
-        overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-
-        const box = document.createElement('div');
-        box.className = 'ws-picker-box';
-        box.innerHTML = '<div class="ws-picker-title"><i class="fas fa-th-large"></i> Add Widget</div>';
-
-        const closeBtn = document.createElement('button');
-        closeBtn.className = 'ws-btn';
-        closeBtn.style.cssText = 'position:absolute;top:1rem;right:1rem;';
-        closeBtn.innerHTML = '<i class="fas fa-times"></i>';
-        closeBtn.addEventListener('click', () => overlay.remove());
-        box.appendChild(closeBtn);
-
-        const grid = document.createElement('div');
-        grid.className = 'ws-picker-grid';
-
-        for (const item of hidden) {
-            const def = this.allWidgets.find(w => w.id === item.id);
-            if (!def) continue;
-            const tile = document.createElement('div');
-            tile.className = 'ws-picker-tile';
-            tile.innerHTML = '<div style="font-size:1.8rem;color:#00d4ff;margin-bottom:0.4rem;"><i class="fas fa-' + (def.icon || 'chart-bar') + '"></i></div><strong>' + def.title + '</strong><small>' + (def.description || '') + '</small>';
-            tile.addEventListener('click', () => { item.visible = true; this._save(); overlay.remove(); this._build(); });
-            grid.appendChild(tile);
-        }
-
-        box.appendChild(grid);
-        overlay.appendChild(box);
-        document.body.appendChild(overlay);
-        requestAnimationFrame(() => overlay.classList.add('open'));
-    }
-}
-
-    </script>
+    <script src="/js/widget-system.js?v=4"></script>
     <script src="/js/global-theme.js"></script>
     <script src="/js/theme-effects.js"></script>
     <link rel="stylesheet" href="/css/darklock-fx.css">
     <script src="/js/darklock-fx.js" defer></script>
     <script src="/js/premium-gating.js"></script>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="solid-black-theme" data-premium-feature="analytics-advanced">
+    <a class="dashboard-skip-link" href="#analyticsMain">Skip to analytics content</a>
     <!-- Animated Background -->
     <div class="bg-animation">
         <div class="orb orb-1"></div>
@@ -337,15 +71,16 @@ class WidgetSystem {
 
             <!-- Server Selector -->
             <div class="server-selector">
-                <div class="server-current" id="serverSelector" onclick="toggleServerDropdown()">
+                <button type="button" class="server-current" id="serverSelector" aria-haspopup="menu"
+                    aria-expanded="false" aria-controls="serverDropdown">
                     <img src="" alt="Server" class="server-icon" id="currentServerIcon" onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">
                     <div class="server-info">
                         <div class="server-name" id="currentServerName">Loading...</div>
                         <div class="server-members" id="currentServerMembers">-- members</div>
                     </div>
-                    <i class="fas fa-chevron-down server-dropdown-icon" id="serverDropdownIcon"></i>
-                </div>
-                <div class="server-dropdown" id="serverDropdown">
+                    <i class="fas fa-chevron-down server-dropdown-icon" id="serverDropdownIcon" aria-hidden="true"></i>
+                </button>
+                <div class="server-dropdown" id="serverDropdown" role="menu" aria-label="Available servers">
                     <div class="server-dropdown-header">Select Server</div>
                     <div class="server-dropdown-list" id="serverList">
                         <div class="server-dropdown-loading">Loading servers...</div>
@@ -454,11 +189,13 @@ class WidgetSystem {
                         <div class="user-role" id="userRole">User</div>
                     </div>
                     <div class="user-actions">
-                        <button class="user-action-btn" onclick="if(window.settingsPanel)window.settingsPanel.open()" title="Settings">
-                            <i class="fas fa-cog"></i>
+                        <button type="button" class="user-action-btn" onclick="if(window.settingsPanel)window.settingsPanel.open()"
+                            title="Settings" aria-label="Open dashboard settings">
+                            <i class="fas fa-cog" aria-hidden="true"></i>
                         </button>
-                        <button class="user-action-btn" onclick="logout()" title="Logout">
-                            <i class="fas fa-sign-out-alt"></i>
+                        <button type="button" class="user-action-btn" onclick="logout()" title="Logout"
+                            aria-label="Sign out of DarkLock">
+                            <i class="fas fa-sign-out-alt" aria-hidden="true"></i>
                         </button>
                     </div>
                 </div>
@@ -466,30 +203,31 @@ class WidgetSystem {
         </aside>
 
         <!-- Main Content -->
-        <main class="main-content">
+        <main class="main-content" id="analyticsMain" tabindex="-1">
             <!-- Header -->
             <header class="dashboard-header">
                 <div class="header-title">
-                    <button class="btn btn-ghost" id="menuToggle" onclick="toggleSidebar()">
-                        <i class="fas fa-bars"></i>
+                    <button type="button" class="btn btn-ghost" id="menuToggle" onclick="toggleSidebar()"
+                        aria-label="Toggle dashboard navigation">
+                        <i class="fas fa-bars" aria-hidden="true"></i>
                     </button>
                     <h1><i class="fas fa-chart-bar"></i> Analytics</h1>
                 </div>
                 <div class="header-actions">
                     <div class="chart-controls">
-                        <button class="filter-btn active" data-range="7d" onclick="changeTimeRange('7d')">7 Days</button>
-                        <button class="filter-btn" data-range="30d" onclick="changeTimeRange('30d')">30 Days</button>
-                        <button class="filter-btn" data-range="90d" onclick="changeTimeRange('90d')">90 Days</button>
+                        <button type="button" class="filter-btn active" data-range="7d" aria-pressed="true" onclick="changeTimeRange('7d')">7 Days</button>
+                        <button type="button" class="filter-btn" data-range="30d" aria-pressed="false" onclick="changeTimeRange('30d')">30 Days</button>
+                        <button type="button" class="filter-btn" data-range="90d" aria-pressed="false" onclick="changeTimeRange('90d')">90 Days</button>
                     </div>
-                    <button class="cb-header-btn" id="createChartBtn" onclick="if(window._dlChartBuilder)window._dlChartBuilder.open()">
+                    <button type="button" class="cb-header-btn" id="createChartBtn" onclick="if(window._dlChartBuilder)window._dlChartBuilder.open()">
                         <i class="fas fa-palette"></i>
                         Create Chart
                     </button>
-                    <button class="btn btn-secondary" id="customizeLayoutBtn" onclick="if(analyticsWidgetSystem)analyticsWidgetSystem.resetLayout()">
+                    <button type="button" class="btn btn-secondary" id="customizeLayoutBtn" onclick="if(analyticsWidgetSystem)analyticsWidgetSystem.resetLayout()">
                         <i class="fas fa-undo"></i>
                         Reset Layout
                     </button>
-                    <button class="btn btn-primary" onclick="refreshAnalytics()">
+                    <button type="button" class="btn btn-primary" onclick="refreshAnalytics()">
                         <i class="fas fa-sync-alt"></i>
                         Refresh
                     </button>
@@ -502,7 +240,7 @@ class WidgetSystem {
 
             <!-- Page Content -->
             <div class="page-content" id="analyticsContent">
-                <div class="loading">
+                <div class="loading" role="status" aria-live="polite">
                     <div class="spinner"></div>
                     <div>Loading analytics...</div>
                 </div>
@@ -518,6 +256,8 @@ class WidgetSystem {
         let analyticsData = null;
         let currentTimeRange = '7d';
         let _analyticsPoller = null;
+        window.DARKLOCK_ANALYTICS_DATA = null;
+        window.getDarklockAnalyticsData = () => analyticsData || {};
 
         // Chart.js defaults
         Chart.defaults.color = 'rgba(255, 255, 255, 0.7)';
@@ -525,6 +265,16 @@ class WidgetSystem {
 
         // Initialize
         document.addEventListener('DOMContentLoaded', async () => {
+            document.getElementById('serverSelector')?.addEventListener('click', event => {
+                event.stopPropagation();
+                toggleServerDropdown();
+            });
+            document.getElementById('serverDropdown')?.addEventListener('keydown', event => {
+                if (event.key !== 'Escape') return;
+                event.preventDefault();
+                closeServerDropdown();
+                document.getElementById('serverSelector')?.focus();
+            });
             await SecureAuth.init();
             await loadUserData();
             await loadUserServers();
@@ -578,8 +328,11 @@ class WidgetSystem {
                         localStorage.setItem('selectedGuildId', data.user.currentGuildId);
                     }
                 }
-            } catch (error) {
-                console.error('Error loading user data:', error);
+            } catch (_) {
+                const userName = document.getElementById('userName');
+                const userRole = document.getElementById('userRole');
+                if (userName) userName.textContent = 'Account unavailable';
+                if (userRole) userRole.textContent = 'Reconnect to continue';
             }
         }
 
@@ -599,8 +352,11 @@ class WidgetSystem {
                         document.getElementById('currentServerIcon').src = serverInfo.icon;
                     }
                 }
-            } catch (error) {
-                console.error('Error loading server info:', error);
+            } catch (_) {
+                const serverName = document.getElementById('currentServerName');
+                const serverMembers = document.getElementById('currentServerMembers');
+                if (serverName) serverName.textContent = 'Server unavailable';
+                if (serverMembers) serverMembers.textContent = 'Try again shortly';
             }
         }
 
@@ -614,23 +370,49 @@ class WidgetSystem {
 
                 const response = await apiFetch(`/api/analytics/full?${params.toString()}`);
                 analyticsData = await response.json();
+                window.DARKLOCK_ANALYTICS_DATA = analyticsData;
 
                 if (analyticsData.error) {
                     throw new Error(analyticsData.error);
                 }
 
                 renderAnalytics(analyticsData);
-            } catch (error) {
-                console.error('Error loading analytics:', error);
-                document.getElementById('analyticsContent').innerHTML = `
-                    <div class="error-state">
-                        <div style="font-size: 3rem; margin-bottom: 1rem;">❌</div>
-                        <div style="font-size: 1.25rem; margin-bottom: 0.5rem;">Failed to load analytics</div>
-                        <div style="color: var(--text-muted); margin-bottom: 1.5rem;">${error.message}</div>
-                        <button onclick="refreshAnalytics()" class="btn btn-primary">Try Again</button>
-                    </div>
-                `;
+            } catch (_) {
+                renderAnalyticsLoadError();
             }
+        }
+
+        function renderAnalyticsLoadError() {
+            const content = document.getElementById('analyticsContent');
+            if (!content) return;
+
+            const state = document.createElement('section');
+            state.className = 'error-state dashboard-service-state';
+            state.setAttribute('role', 'alert');
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-triangle-exclamation dashboard-service-state-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            const title = document.createElement('h2');
+            title.textContent = 'Analytics are unavailable';
+            const message = document.createElement('p');
+            message.textContent = 'No data has been invented or substituted. Check your connection and try again.';
+            const actions = document.createElement('div');
+            actions.className = 'dashboard-service-state-actions';
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'btn btn-primary';
+            retry.textContent = 'Try again';
+            retry.addEventListener('click', refreshAnalytics);
+            const support = document.createElement('a');
+            support.className = 'btn btn-secondary';
+            support.href = 'https://discord.gg/Vsq9PUTrgb';
+            support.target = '_blank';
+            support.rel = 'noopener noreferrer';
+            support.textContent = 'Get support';
+            actions.append(retry, support);
+            state.append(icon, title, message, actions);
+            content.replaceChildren(state);
+            retry.focus();
         }
 
         // ───── Widget Definitions for Analytics ─────
@@ -740,9 +522,20 @@ class WidgetSystem {
 
             // Cache the analytics data for widget renders
             analyticsData = data;
+            window.DARKLOCK_ANALYTICS_DATA = data;
 
             // Set up widget grid container
-            content.innerHTML = '<div class="widget-grid" id="analyticsWidgetGrid"></div>';
+            const collectionNotice = statisticsDisabled(data)
+                ? `<div class="analytics-collection-notice" role="status">
+                    <i class="fas fa-chart-line" aria-hidden="true"></i>
+                    <div><strong>Optional statistics are disabled</strong><span>${statisticsDisabledWarning(data)}</span></div>
+                    <button class="btn btn-secondary" type="button" data-open-statistics-settings>Open settings</button>
+                </div>`
+                : '';
+            content.innerHTML = `${collectionNotice}<div class="widget-grid" id="analyticsWidgetGrid"></div>`;
+            content.querySelector('[data-open-statistics-settings]')?.addEventListener('click', event => {
+                window.settingsPanel?.open(event.currentTarget);
+            });
 
             // Initialize widget system (merge custom chart builder defs if present)
             const _allWidgetDefs = [...analyticsWidgetDefs, ...(window._dlChartBuilder ? window._dlChartBuilder.getWidgetDefs() : [])];
@@ -754,6 +547,10 @@ class WidgetSystem {
             });
             analyticsWidgetSystem.init();
         }
+
+        window.refreshCustomChartWidgets = function refreshCustomChartWidgets() {
+            if (analyticsData) renderAnalytics(analyticsData);
+        };
 
         // Dispatch to individual widget renderers
         function renderAnalyticsWidget(widgetId, viewId, container) {
@@ -792,6 +589,8 @@ class WidgetSystem {
 
         function renderAStatsWidget(viewId, container, data) {
             const overview = data.overview || {};
+            const optionalUnavailable = statisticsDisabled(data);
+            const optionalValue = value => optionalUnavailable ? 'Unavailable' : formatNumber(value || 0);
             if (viewId === 'compact') {
                 container.innerHTML = `
                     <div style="display:flex;gap:2rem;flex-wrap:wrap;padding:0.5rem 0;align-items:center;">
@@ -802,12 +601,12 @@ class WidgetSystem {
                         </div>
                         <div style="display:flex;align-items:center;gap:0.5rem;">
                             <span style="font-size:1.2rem;">💬</span>
-                            <strong style="font-size:1.1rem;color:#fff;">${formatNumber(overview.totalMessages || 0)}</strong>
+                            <strong style="font-size:1.1rem;color:#fff;">${optionalValue(overview.totalMessages)}</strong>
                             <span style="color:var(--text-muted);font-size:0.8rem;">Messages</span>
                         </div>
                         <div style="display:flex;align-items:center;gap:0.5rem;">
                             <span style="font-size:1.2rem;">⚡</span>
-                            <strong style="font-size:1.1rem;color:#fff;">${formatNumber(overview.totalCommands || 0)}</strong>
+                            <strong style="font-size:1.1rem;color:#fff;">${optionalValue(overview.totalCommands)}</strong>
                             <span style="color:var(--text-muted);font-size:0.8rem;">Commands</span>
                         </div>
                         <div style="display:flex;align-items:center;gap:0.5rem;">
@@ -827,25 +626,25 @@ class WidgetSystem {
                             <div class="stat-label">Total Members</div>
                             <div class="stat-change ${(overview.joinsToday || 0) > 0 ? 'positive' : 'neutral'}">
                                 <i class="fas fa-arrow-${(overview.joinsToday || 0) > 0 ? 'up' : 'right'}"></i>
-                                ${overview.joinsToday || 0} today
+                                ${optionalUnavailable ? 'Collection disabled' : `${overview.joinsToday || 0} today`}
                             </div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-icon">💬</div>
-                            <div class="stat-value">${formatNumber(overview.totalMessages || 0)}</div>
+                            <div class="stat-value">${optionalValue(overview.totalMessages)}</div>
                             <div class="stat-label">Messages</div>
                             <div class="stat-change positive">
                                 <i class="fas fa-arrow-up"></i>
-                                ${formatNumber(overview.messagesToday || 0)} today
+                                ${optionalUnavailable ? 'Collection disabled' : `${formatNumber(overview.messagesToday || 0)} today`}
                             </div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-icon">⚡</div>
-                            <div class="stat-value">${formatNumber(overview.totalCommands || 0)}</div>
+                            <div class="stat-value">${optionalValue(overview.totalCommands)}</div>
                             <div class="stat-label">Commands Used</div>
                             <div class="stat-change positive">
                                 <i class="fas fa-arrow-up"></i>
-                                ${formatNumber(overview.commandsToday || 0)} today
+                                ${optionalUnavailable ? 'Collection disabled' : `${formatNumber(overview.commandsToday || 0)} today`}
                             </div>
                         </div>
                         <div class="stat-card">
@@ -863,6 +662,10 @@ class WidgetSystem {
         }
 
         function renderMemberActivityWidget(viewId, container, data) {
+            if (statisticsDisabled(data)) {
+                container.innerHTML = renderStatisticsDisabled();
+                return;
+            }
             const memberActivity = data.memberActivity || [];
             if (!hasData(memberActivity)) {
                 container.innerHTML = renderNoData('member activity');
@@ -873,6 +676,7 @@ class WidgetSystem {
             container.innerHTML = '<canvas id="' + canvasId + '"></canvas>';
             const ctx = document.getElementById(canvasId);
             if (!ctx) return;
+            describeChart(ctx, `Member activity chart with ${memberActivity.length} time points.`);
 
             const chartType = (viewId === 'bar') ? 'bar' : 'line';
             const fill = (viewId === 'area' || viewId === 'line');
@@ -904,6 +708,10 @@ class WidgetSystem {
         }
 
         function renderCommandUsageWidget(viewId, container, data) {
+            if (statisticsDisabled(data)) {
+                container.innerHTML = renderStatisticsDisabled();
+                return;
+            }
             const commandUsage = data.commandUsage || [];
             if (!hasData(commandUsage)) {
                 container.innerHTML = renderNoData('command usage');
@@ -914,6 +722,7 @@ class WidgetSystem {
             container.innerHTML = '<canvas id="' + canvasId + '"></canvas>';
             const ctx = document.getElementById(canvasId);
             if (!ctx) return;
+            describeChart(ctx, `Command usage chart with ${commandUsage.length} time points.`);
 
             const chartType = (viewId === 'line') ? 'line' : 'bar';
 
@@ -947,6 +756,7 @@ class WidgetSystem {
             container.innerHTML = '<canvas id="' + canvasId + '"></canvas>';
             const ctx = document.getElementById(canvasId);
             if (!ctx) return;
+            describeChart(ctx, `Moderation actions: ${moderation.warns || 0} warns, ${moderation.kicks || 0} kicks, ${moderation.bans || 0} bans, and ${moderation.timeouts || 0} timeouts.`);
 
             const modLabels = ['Warns', 'Kicks', 'Bans', 'Timeouts'];
             const modData = [
@@ -987,6 +797,10 @@ class WidgetSystem {
         }
 
         function renderHourlyWidget(viewId, container, data) {
+            if (statisticsDisabled(data)) {
+                container.innerHTML = renderStatisticsDisabled();
+                return;
+            }
             const hourlyActivity = data.hourlyActivity || [];
             if (!hasData(hourlyActivity)) {
                 container.innerHTML = renderNoData('hourly activity');
@@ -997,6 +811,7 @@ class WidgetSystem {
             container.innerHTML = '<canvas id="' + canvasId + '"></canvas>';
             const ctx = document.getElementById(canvasId);
             if (!ctx) return;
+            describeChart(ctx, 'Message activity by hour of day.');
 
             const chartType = (viewId === 'line') ? 'line' : 'bar';
 
@@ -1020,6 +835,10 @@ class WidgetSystem {
         }
 
         function renderTopCommandsWidget(viewId, container, data) {
+            if (statisticsDisabled(data)) {
+                container.innerHTML = renderStatisticsDisabled();
+                return;
+            }
             const topCommands = data.topCommands || [];
             if (viewId === 'compact') {
                 if (!topCommands || topCommands.length === 0) {
@@ -1158,7 +977,13 @@ class WidgetSystem {
 
         // Render helpers
         function hasData(arr) {
-            return Array.isArray(arr) && arr.length > 0;
+            return Array.isArray(arr) && arr.some(row => {
+                if (typeof row === 'number') return row > 0;
+                if (!row || typeof row !== 'object') return Boolean(row);
+                return Object.entries(row).some(([key, value]) =>
+                    !['date', 'hour', 'timestamp', 'label'].includes(key) && Number(value) > 0
+                );
+            });
         }
 
         function hasModData(mod) {
@@ -1168,11 +993,32 @@ class WidgetSystem {
         function renderNoData(type) {
             return `
                 <div class="no-data">
-                    <div class="no-data-icon">??</div>
+                    <div class="no-data-icon"><i class="fas fa-chart-line" aria-hidden="true"></i></div>
                     <div class="no-data-text">No ${type} data</div>
-                    <div class="no-data-hint">Data will appear once activity is recorded</div>
+                    <div class="no-data-hint">Data will appear after this server records relevant activity.</div>
                 </div>
             `;
+        }
+
+        function describeChart(canvas, summary) {
+            canvas.setAttribute('role', 'img');
+            canvas.setAttribute('aria-label', summary);
+        }
+
+        function statisticsDisabled(data) {
+            return data?.collection?.optionalStatsDisabled === true;
+        }
+
+        function statisticsDisabledWarning(data) {
+            return data?.collection?.warning || 'Server statistics collection is disabled in settings, so this chart may be unavailable or incomplete.';
+        }
+
+        function renderStatisticsDisabled() {
+            return `<div class="statistics-disabled-state" role="status">
+                <i class="fas fa-chart-line" aria-hidden="true"></i>
+                <strong>Statistics unavailable</strong>
+                <span>Server statistics collection is disabled in settings, so this chart may be unavailable or incomplete.</span>
+            </div>`;
         }
 
         function renderTopCommands(commands) {
@@ -1180,21 +1026,31 @@ class WidgetSystem {
                 return '<tr><td colspan="4" style="text-align: center; color: var(--text-muted); padding: 2rem;">No command data available</td></tr>';
             }
 
-            return commands.slice(0, 10).map((cmd, i) => `
+            return commands.slice(0, 10).map((cmd, i) => {
+                const successRate = formatSuccessRate(cmd.successRate);
+                return `
                 <tr>
                     <td><span class="badge badge-info">#${i + 1}</span></td>
-                    <td><code style="color: var(--accent-primary);">/${cmd.name || cmd.command}</code></td>
+                    <td><code style="color: var(--accent-primary);">/${escapeHtml(cmd.name || cmd.command || 'unknown')}</code></td>
                     <td>${formatNumber(cmd.uses || cmd.count || 0)}</td>
                     <td>
                         <div style="display: flex; align-items: center; gap: 0.5rem;">
                             <div style="flex: 1; height: 6px; background: var(--border-color); border-radius: 3px; overflow: hidden;">
-                                <div style="width: ${cmd.successRate || 100}%; height: 100%; background: var(--success);"></div>
+                                <div style="width: ${successRate ?? 0}%; height: 100%; background: var(--success);"></div>
                             </div>
-                            <span>${cmd.successRate || 100}%</span>
+                            <span>${successRate === null ? 'Unavailable' : `${successRate}%`}</span>
                         </div>
                     </td>
                 </tr>
-            `).join('');
+            `;
+            }).join('');
+        }
+
+        function formatSuccessRate(value) {
+            const number = Number(value);
+            if (!Number.isFinite(number)) return null;
+            const percentage = number <= 1 ? number * 100 : number;
+            return Math.round(Math.max(0, Math.min(100, percentage)));
         }
 
         function renderSecurityEvents(events) {
@@ -1203,29 +1059,37 @@ class WidgetSystem {
             }
 
             return events.slice(0, 50).map(event => {
-                const sc = _anlSevColor[(event.severity||'low').toLowerCase()] || '#6b7280';
-                const si = _anlSevIcon[(event.severity||'low').toLowerCase()] || '📌';
+                const requestedSeverity = String(event.severity || 'low').toLowerCase();
+                const severity = ['low', 'medium', 'high', 'critical'].includes(requestedSeverity)
+                    ? requestedSeverity
+                    : 'low';
+                const category = String(event.category || 'security').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+                const sc = _anlSevColor[severity] || '#6b7280';
+                const si = _anlSevIcon[severity] || '📌';
                 const srcLabel = _anlSrcLabel[event.source] || event.source || '—';
-                return `<tr data-category="${event.category || 'security'}">
+                return `<tr data-category="${category || 'security'}">
                     <td style="white-space:nowrap;">${_anlRelTime(event.timestamp || event.time)}</td>
                     <td style="color:${sc};font-weight:600;white-space:nowrap;">${si} ${escapeHtml((event.type||'UNKNOWN').replace(/_/g,' '))}</td>
                     <td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(event.description || event.message || '-')}</td>
                     <td style="font-size:0.75rem;color:rgba(255,255,255,0.45);white-space:nowrap;">${escapeHtml(srcLabel)}</td>
-                    <td><span class="severity-badge severity-${(event.severity || 'low').toLowerCase()}">${event.severity || 'Low'}</span></td>
+                    <td><span class="severity-badge severity-${severity}">${escapeHtml(severity.charAt(0).toUpperCase() + severity.slice(1))}</span></td>
                 </tr>`;
             }).join('');
         }
 
         // Time range change
         function changeTimeRange(range) {
+            if (!['7d', '30d', '90d'].includes(range)) return;
             currentTimeRange = range;
             
             document.querySelectorAll('.filter-btn[data-range]').forEach(btn => {
-                btn.classList.toggle('active', btn.dataset.range === range);
+                const isActive = btn.dataset.range === range;
+                btn.classList.toggle('active', isActive);
+                btn.setAttribute('aria-pressed', String(isActive));
             });
 
             document.getElementById('analyticsContent').innerHTML = `
-                <div class="loading">
+                <div class="loading" role="status" aria-live="polite">
                     <div class="spinner"></div>
                     <div>Loading ${range} analytics...</div>
                 </div>
@@ -1339,13 +1203,18 @@ class WidgetSystem {
             serverDropdownOpen = !serverDropdownOpen;
             const dropdown = document.getElementById('serverDropdown');
             const icon = document.getElementById('serverDropdownIcon');
+            const trigger = document.getElementById('serverSelector');
+            if (!dropdown || !trigger) return;
             
             if (serverDropdownOpen) {
                 dropdown.classList.add('open');
                 if (icon) icon.classList.add('rotated');
+                trigger.setAttribute('aria-expanded', 'true');
+                requestAnimationFrame(() => dropdown.querySelector('button')?.focus());
             } else {
                 dropdown.classList.remove('open');
                 if (icon) icon.classList.remove('rotated');
+                trigger.setAttribute('aria-expanded', 'false');
             }
         }
 
@@ -1355,6 +1224,7 @@ class WidgetSystem {
             const icon = document.getElementById('serverDropdownIcon');
             if (dropdown) dropdown.classList.remove('open');
             if (icon) icon.classList.remove('rotated');
+            document.getElementById('serverSelector')?.setAttribute('aria-expanded', 'false');
         }
 
         async function loadUserServers() {
@@ -1362,7 +1232,7 @@ class WidgetSystem {
                 const response = await apiFetch('/api/servers/list');
                 const data = await response.json();
 
-                if (data.servers) {
+                if (Array.isArray(data.servers)) {
                     userGuilds = data.servers;
 
                     const storedGuildId = localStorage.getItem('selectedGuildId');
@@ -1375,9 +1245,15 @@ class WidgetSystem {
 
                     updateCurrentServerDisplay();
                     renderServerDropdown();
+                } else {
+                    userGuilds = [];
+                    currentGuildId = null;
+                    renderServerDropdown();
                 }
-            } catch (error) {
-                console.error('Error loading user servers:', error);
+            } catch (_) {
+                userGuilds = [];
+                currentGuildId = null;
+                renderServerDropdown('Servers could not be loaded. Try refreshing analytics.');
             }
         }
 
@@ -1389,40 +1265,81 @@ class WidgetSystem {
                 document.getElementById('currentServerName').textContent = currentGuild.name;
                 document.getElementById('currentServerMembers').textContent = formatNumber(currentGuild.memberCount || 0) + ' members';
                 
-                const iconUrl = currentGuild.icon 
-                    ? `https://cdn.discordapp.com/icons/${currentGuild.id}/${currentGuild.icon}.png?size=64`
-                    : 'https://cdn.discordapp.com/embed/avatars/0.png';
-                document.getElementById('currentServerIcon').src = iconUrl;
+                document.getElementById('currentServerIcon').src = resolveGuildIcon(currentGuild);
             }
         }
 
-        function renderServerDropdown() {
+        function resolveGuildIcon(guild) {
+            const fallback = 'https://cdn.discordapp.com/embed/avatars/0.png';
+            const guildId = String(guild?.id || '');
+            const iconValue = typeof guild?.icon === 'string' ? guild.icon : '';
+            if (/^\d+$/.test(guildId) && /^[a-zA-Z0-9_]+$/.test(iconValue)) {
+                return `https://cdn.discordapp.com/icons/${guildId}/${iconValue}.png?size=64`;
+            }
+            if (iconValue.startsWith('https://')) {
+                try {
+                    const parsed = new URL(iconValue);
+                    if (['cdn.discordapp.com', 'media.discordapp.net'].includes(parsed.hostname)) {
+                        return parsed.toString();
+                    }
+                } catch (_) { /* Invalid remote icon URLs use the fallback image. */ }
+            }
+            return fallback;
+        }
+
+        function renderServerDropdown(emptyMessage = 'No servers available') {
             const list = document.getElementById('serverList');
             if (!list) return;
             
             if (userGuilds.length === 0) {
-                list.innerHTML = '<div class="server-dropdown-empty">No servers available</div>';
+                const empty = document.createElement('div');
+                empty.className = 'server-dropdown-empty';
+                empty.textContent = emptyMessage;
+                list.replaceChildren(empty);
                 return;
             }
 
-            list.innerHTML = userGuilds.map(guild => {
-                const iconUrl = guild.icon 
-                    ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=64`
-                    : 'https://cdn.discordapp.com/embed/avatars/0.png';
-                const isActive = guild.id === currentGuildId;
-                const safeName = escapeHtml(guild.name);
-                
-                return `
-                    <div class="server-dropdown-item ${isActive ? 'active' : ''}" onclick="selectServer('${guild.id}')">
-                        <img src="${iconUrl}" alt="${safeName}" class="server-dropdown-img" onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">
-                        <div class="server-dropdown-info">
-                            <div class="server-dropdown-name">${safeName}</div>
-                            <div class="server-dropdown-members">${formatNumber(guild.memberCount || 0)} members</div>
-                        </div>
-                        ${isActive ? '<i class="fas fa-check server-dropdown-check"></i>' : ''}
-                    </div>
-                `;
-            }).join('');
+            const options = userGuilds.map(guild => {
+                const guildId = String(guild.id || '');
+                const isActive = guildId === String(currentGuildId || '');
+                const option = document.createElement('button');
+                option.type = 'button';
+                option.disabled = !guildId;
+                option.className = `server-dropdown-item${isActive ? ' active' : ''}`;
+                option.setAttribute('role', 'menuitemradio');
+                option.setAttribute('aria-checked', String(isActive));
+
+                const icon = document.createElement('img');
+                icon.src = resolveGuildIcon(guild);
+                icon.alt = '';
+                icon.className = 'server-dropdown-img';
+                icon.addEventListener('error', () => {
+                    icon.src = 'https://cdn.discordapp.com/embed/avatars/0.png';
+                }, { once: true });
+
+                const info = document.createElement('span');
+                info.className = 'server-dropdown-info';
+                const name = document.createElement('span');
+                name.className = 'server-dropdown-name';
+                name.textContent = guild.name || 'Unnamed server';
+                const members = document.createElement('span');
+                members.className = 'server-dropdown-members';
+                members.textContent = `${formatNumber(guild.memberCount || 0)} members`;
+                info.append(name, members);
+                option.append(icon, info);
+                if (isActive) {
+                    const check = document.createElement('i');
+                    check.className = 'fas fa-check server-dropdown-check';
+                    check.setAttribute('aria-hidden', 'true');
+                    option.appendChild(check);
+                }
+                option.addEventListener('click', event => {
+                    event.stopPropagation();
+                    selectServer(guildId);
+                });
+                return option;
+            });
+            list.replaceChildren(...options);
         }
 
         async function selectServer(guildId) {

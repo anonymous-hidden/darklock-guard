@@ -201,52 +201,6 @@ table tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
 }
 
 /* ── Live bot status pill (injected by dashboard-live.js) ──────── */
-.v2-bot-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.4rem 0.85rem;
-    border-radius: 999px;
-    font-size: 0.78rem;
-    font-weight: 600;
-    letter-spacing: 0.01em;
-    background: rgba(16, 185, 129, 0.08);
-    border: 1px solid rgba(16, 185, 129, 0.25);
-    color: #34d399;
-    white-space: nowrap;
-    transition: all 0.3s var(--v2-ease);
-}
-.v2-bot-pill .v2-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #10b981;
-    position: relative;
-    flex-shrink: 0;
-}
-.v2-bot-pill .v2-dot::after {
-    content: '';
-    position: absolute;
-    inset: -4px;
-    border-radius: 50%;
-    border: 1px solid #10b981;
-    animation: v2Ping 1.8s var(--v2-ease) infinite;
-}
-@keyframes v2Ping {
-    0%   { transform: scale(0.6); opacity: 0.9; }
-    100% { transform: scale(1.7); opacity: 0; }
-}
-.v2-bot-pill.offline {
-    background: rgba(239, 68, 68, 0.08);
-    border-color: rgba(239, 68, 68, 0.25);
-    color: #f87171;
-}
-.v2-bot-pill.offline .v2-dot { background: #ef4444; }
-.v2-bot-pill.offline .v2-dot::after { border-color: #ef4444; animation: none; }
-.v2-bot-pill .v2-meta {
-    color: var(--text-muted);
-    font-weight: 500;
-}
 
 /* ── Modals: smooth scale-in ───────────────────────────────────── */
 @keyframes v2ModalIn {
@@ -296,6 +250,5 @@ input[type="password"]:focus, select:focus, textarea:focus {
     .main-content, .sidebar, .modal-content, .toast { animation: none; }
     .stat-card:hover, .card:hover, .btn:hover, .quick-action-tile:hover,
     .nav-item:hover, .activity-item:hover { transform: none; }
-    .v2-bot-pill .v2-dot::after { animation: none; }
     .v2-skeleton { animation: none; }
 }

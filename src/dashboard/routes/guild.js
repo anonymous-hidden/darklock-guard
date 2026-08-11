@@ -435,7 +435,7 @@ class GuildRoutes {
 
             res.json({
                 enabled: !!config?.verification_enabled,
-                method: config?.verification_method || 'auto',
+                method: config?.verification_method || 'button',
                 profile: config?.verification_profile || 'standard',
                 channelId: config?.verification_channel_id,
                 verifiedRoleId: config?.verified_role_id,

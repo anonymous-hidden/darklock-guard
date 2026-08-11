@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Billing Management — DarkLock Admin</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #12151d; --panel-2: #171b25; --border: #232838;
+    --text: #e8ebf2; --muted: #97a0b5; --accent: #5b8cff; --green: #34d399;
+    --amber: #fbbf24; --red: #f87171; --radius: 10px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font: 14px/1.55 -apple-system, 'Segoe UI', Roboto, sans-serif; padding: 24px; }
+  .wrap { max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  .sub { color: var(--muted); margin-bottom: 24px; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 16px; }
+  .card h2 { font-size: 15px; margin-bottom: 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer; margin-top: 12px; }
+  button:hover { filter: brightness(1.1); }
+  button.danger { background: #7f1d1d; }
+  button.ghost { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .pill.pro { background: rgba(91,140,255,0.15); color: var(--accent); }
+  .pill.enterprise { background: rgba(52,211,153,0.15); color: var(--green); }
+  .pill.free { background: rgba(151,160,181,0.15); color: var(--muted); }
+  .pill.expired { background: rgba(248,113,113,0.15); color: var(--red); }
+  pre { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 12px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; margin-top: 10px; max-height: 380px; overflow-y: auto; }
+  .msg { margin-top: 10px; font-size: 13px; padding: 8px 12px; border-radius: 6px; display: none; }
+  .msg.ok { display: block; background: rgba(52,211,153,0.1); color: var(--green); }
+  .msg.err { display: block; background: rgba(248,113,113,0.1); color: var(--red); }
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; }
+  .muted { color: var(--muted); }
+  a.back { color: var(--muted); text-decoration: none; font-size: 13px; }
+  a.back:hover { color: var(--text); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a class="back" href="/admin">&larr; Back to admin</a>
+  <h1 style="margin-top:10px">Billing Management</h1>
+  <p class="sub">Entitlement lookup, manual plan grants, feature rollouts and the audit trail. Every action here is logged.</p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Entitlement lookup</h2>
+      <div class="row">
+        <div>
+          <label>Type</label>
+          <select id="lookupType"><option value="user">User</option><option value="guild">Guild</option></select>
+        </div>
+        <div>
+          <label>Discord ID</label>
+          <input id="lookupId" placeholder="123456789012345678" inputmode="numeric">
+        </div>
+      </div>
+      <button onclick="doLookup()">Look up</button>
+      <div id="lookupMsg" class="msg"></div>
+      <pre id="lookupResult" style="display:none"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Grant a plan manually</h2>
+      <div class="row">
+        <div>
+          <label>Scope</label>
+          <select id="grantScope"><option value="user">User (covers their managed servers — Enterprise style)</option><option value="guild">Guild (single server)</option></select>
+        </div>
+        <div>
+          <label>Plan</label>
+          <select id="grantPlan"><option value="pro">Pro</option><option value="enterprise">Enterprise</option></select>
+        </div>
+      </div>
+      <label>Discord ID</label>
+      <input id="grantId" placeholder="123456789012345678" inputmode="numeric">
+      <label>Reason (required, audited)</label>
+      <input id="grantReason" placeholder="e.g. Partner server — comp agreed by owner 2026-05">
+      <label>Duration (days — leave empty for lifetime)</label>
+      <input id="grantDays" placeholder="e.g. 30" inputmode="numeric">
+      <button onclick="doGrant()">Grant plan</button>
+      <button class="danger" onclick="doRevoke()">Revoke grant</button>
+      <div id="grantMsg" class="msg"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Active manual grants</h2>
+    <button class="ghost" onclick="loadGrants()">Refresh</button>
+    <table id="grantsTable"><thead><tr><th>Scope</th><th>Target</th><th>Plan</th><th>Reason</th><th>Granted by</th><th>Expires</th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <div class="card">
+    <h2>Feature rollouts <span class="muted" style="font-weight:400">(Enterprise first &rarr; Pro later &rarr; Free last)</span></h2>
+    <div class="row">
+      <div><label>Feature key</label><input id="frKey" placeholder="e.g. ai_threat_reports"></div>
+      <div><label>Display name</label><input id="frName" placeholder="AI Threat Reports"></div>
+    </div>
+    <div class="row">
+      <div><label>Required tier</label><select id="frTier"><option value="enterprise">Enterprise</option><option value="pro">Pro</option><option value="free">Free</option></select></div>
+      <div><label>Status</label><select id="frStatus"><option value="beta">Beta</option><option value="planned">Planned</option><option value="rolling_out">Rolling out</option><option value="ga">GA</option></select></div>
+      <div><label>Area</label><select id="frArea"><option value="bot">Bot</option><option value="dashboard">Dashboard</option><option value="security">Security</option><option value="moderation">Moderation</option><option value="ridgeline">Ridgeline</option><option value="website">Website</option></select></div>
+    </div>
+    <div class="row">
+      <div><label>Enterprise available (date, empty = now)</label><input id="frEnt" type="date"></div>
+      <div><label>Pro available (empty = not yet)</label><input id="frPro" type="date"></div>
+      <div><label>Free available (empty = not yet)</label><input id="frFree" type="date"></div>
+    </div>
+    <button onclick="saveFeature()">Save feature</button>
+    <div id="featureMsg" class="msg"></div>
+    <table id="featuresTable"><thead><tr><th>Key</th><th>Name</th><th>Tier</th><th>Status</th><th>Enterprise</th><th>Pro</th><th>Free</th><th></th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <div class="card">
+    <h2>Audit log</h2>
+    <button class="ghost" onclick="loadAudit()">Refresh</button>
+    <table id="auditTable"><thead><tr><th>When</th><th>Action</th><th>Scope</th><th>Target</th><th>Plan</th><th>Reason</th><th>Actor</th></tr></thead><tbody></tbody></table>
+  </div>
+</div>
+
+<script src="/js/secure-auth.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtTs = (t) => t ? new Date(t * 1000).toLocaleString() : '—';
+const planPill = (p) => `<span class="pill ${esc(p)}">${esc(p)}</span>`;
+
+async function api(path, opts = {}) {
+  const res = await SecureAuth.fetch(path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    ...opts
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+function show(el, text, ok) {
+  el.textContent = text;
+  el.className = 'msg ' + (ok ? 'ok' : 'err');
+  setTimeout(() => { el.className = 'msg'; }, 6000);
+}
+
+async function doLookup() {
+  const out = $('lookupResult');
+  out.style.display = 'none';
+  try {
+    const data = await api(`/api/admin/billing/lookup?type=${$('lookupType').value}&id=${encodeURIComponent($('lookupId').value.trim())}`);
+    out.textContent = JSON.stringify(data, null, 2);
+    out.style.display = 'block';
+  } catch (e) { show($('lookupMsg'), e.message, false); }
+}
+
+async function doGrant() {
+  try {
+    const body = {
+      scope: $('grantScope').value,
+      targetId: $('grantId').value.trim(),
+      plan: $('grantPlan').value,
+      reason: $('grantReason').value.trim()
+    };
+    const days = $('grantDays').value.trim();
+    if (days) body.days = Number(days);
+    await api('/api/admin/billing/grant', { method: 'POST', body: JSON.stringify(body) });
+    show($('grantMsg'), 'Grant applied.', true);
+    loadGrants(); loadAudit();
+  } catch (e) { show($('grantMsg'), e.message, false); }
+}
+
+async function doRevoke() {
+  try {
+    await api('/api/admin/billing/revoke', { method: 'POST', body: JSON.stringify({
+      scope: $('grantScope').value,
+      targetId: $('grantId').value.trim(),
+      reason: $('grantReason').value.trim() || 'Revoked via admin panel'
+    })});
+    show($('grantMsg'), 'Grant revoked.', true);
+    loadGrants(); loadAudit();
+  } catch (e) { show($('grantMsg'), e.message, false); }
+}
+
+async function loadGrants() {
+  try {
+    const { grants } = await api('/api/admin/billing/grants');
+    $('grantsTable').querySelector('tbody').innerHTML = (grants || []).map(g => `
+      <tr><td>${esc(g.scope)}</td><td>${esc(g.target_id)}</td><td>${planPill(g.plan)}${g.expired ? ' <span class="pill expired">expired</span>' : ''}</td>
+      <td>${esc(g.reason || '—')}</td><td>${esc(g.granted_by || '—')}</td><td>${g.expires_at ? fmtTs(g.expires_at) : 'Lifetime'}</td></tr>
+    `).join('') || '<tr><td colspan="6" class="muted">No manual grants</td></tr>';
+  } catch (e) { /* ignore */ }
+}
+
+async function loadAudit() {
+  try {
+    const { entries } = await api('/api/admin/billing/audit?limit=100');
+    $('auditTable').querySelector('tbody').innerHTML = (entries || []).map(a => `
+      <tr><td>${fmtTs(a.created_at)}</td><td>${esc(a.action)}</td><td>${esc(a.scope || '—')}</td><td>${esc(a.target_id || '—')}</td>
+      <td>${a.plan ? planPill(a.plan) : '—'}</td><td>${esc(a.reason || '—')}</td><td>${esc(a.actor || '—')}</td></tr>
+    `).join('') || '<tr><td colspan="7" class="muted">No audit entries</td></tr>';
+  } catch (e) { /* ignore */ }
+}
+
+const dateToTs = (v) => v ? Math.floor(new Date(v + 'T00:00:00Z').getTime() / 1000) : null;
+
+async function saveFeature() {
+  try {
+    await api('/api/admin/billing/features', { method: 'POST', body: JSON.stringify({
+      feature_key: $('frKey').value.trim(),
+      name: $('frName').value.trim() || $('frKey').value.trim(),
+      required_tier: $('frTier').value,
+      rollout_status: $('frStatus').value,
+      area: $('frArea').value,
+      enabled: true,
+      enterprise_available_at: dateToTs($('frEnt').value),
+      pro_available_at: dateToTs($('frPro').value),
+      free_available_at: dateToTs($('frFree').value)
+    })});
+    show($('featureMsg'), 'Feature saved.', true);
+    loadFeatures();
+  } catch (e) { show($('featureMsg'), e.message, false); }
+}
+
+async function removeFeature(key) {
+  if (!confirm('Delete rollout flag "' + key + '"?')) return;
+  try { await api('/api/admin/billing/features/' + encodeURIComponent(key), { method: 'DELETE' }); loadFeatures(); }
+  catch (e) { show($('featureMsg'), e.message, false); }
+}
+
+async function loadFeatures() {
+  try {
+    const { features } = await api('/api/admin/billing/features');
+    $('featuresTable').querySelector('tbody').innerHTML = (features || []).map(f => `
+      <tr><td>${esc(f.feature_key)}</td><td>${esc(f.name)}</td><td>${planPill(f.required_tier)}</td><td>${esc(f.rollout_status)}</td>
+      <td>${f.enterprise_available_at ? fmtTs(f.enterprise_available_at) : 'Now'}</td>
+      <td>${f.pro_available_at ? fmtTs(f.pro_available_at) : '—'}</td>
+      <td>${f.free_available_at ? fmtTs(f.free_available_at) : '—'}</td>
+      <td><button class="ghost" style="margin:0;padding:4px 10px" onclick="removeFeature('${esc(f.feature_key)}')">Delete</button></td></tr>
+    `).join('') || '<tr><td colspan="8" class="muted">No rollout flags</td></tr>';
+  } catch (e) { /* ignore */ }
+}
+
+loadGrants(); loadAudit(); loadFeatures();
+</script>
+</body>
+</html>

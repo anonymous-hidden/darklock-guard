@@ -2,7 +2,7 @@
  * Darklock Admin v4 — Middleware
  * Authentication, RBAC, CSRF, rate-limiting, audit logging.
  *
- * Re-uses the existing admin auth system (admin_token cookie + ADMIN_JWT_SECRET)
+ * Re-uses the existing admin auth system (host-only cookie + ADMIN_JWT_SECRET)
  * and layers our own role-based permission checks on top.
  */
 
@@ -12,9 +12,29 @@ const jwt          = require('jsonwebtoken');
 const crypto       = require('crypto');
 const rateLimit    = require('express-rate-limit');
 const db           = require('../utils/database');
+const AdminSessions = require('../services/AdminSessionService');
 const queries      = require('./db/queries');
-const { ROLE_HIERARCHY } = require('./db/schema');
 const { requireEnv } = require('../utils/env-validator');
+const {
+  getRoleLevel,
+  normalizeRole,
+  resolveCapabilityDecision,
+} = require('../../src/core/capabilities');
+const {
+  buildStructuredLogEvent,
+  createCorrelationId,
+  fingerprintAuditValue,
+  sanitizeForLog,
+} = require('../../src/security/LogSanitizer');
+
+function writeSecurityLog(level, event, fields = {}, correlationId = null) {
+  const method = typeof console[level] === 'function' ? level : 'log';
+  console[method](JSON.stringify(buildStructuredLogEvent(event, fields, { correlationId })));
+}
+
+const ROLE_HIERARCHY = Object.freeze(Object.fromEntries([
+  'owner', 'coowner', 'admin', 'pr', 'mod', 'bug_tester', 'helper'
+].map(role => [role, getRoleLevel(role)])));
 
 // ── Re-usable helpers ───────────────────────────────────────────────────────────
 
@@ -29,14 +49,20 @@ function isApiRequest(req) {
     (req.originalUrl || req.path).startsWith('/api/');
 }
 
+function attachRequestContext(req, res, next) {
+  req.correlationId = createCorrelationId(req.headers['x-request-id'] || req.headers['x-correlation-id']);
+  res.setHeader('X-Correlation-Id', req.correlationId);
+  next();
+}
+
 // ── Authentication middleware ───────────────────────────────────────────────────
-// Validates admin_token JWT cookie. Sets req.admin = { id, email, role }.
+// Validates the host-only admin JWT cookie. Sets req.admin = { id, email, role }.
 
 async function requireAuth(req, res, next) {
   try {
-    const token = req.cookies?.admin_token;
+    const token = AdminSessions.readCookie(req);
     if (!token) {
-      console.log(`[Admin v4] requireAuth: no token for ${req.originalUrl}`);
+      writeSecurityLog('warn', 'admin.auth.missing', { method: req.method, path: req.originalUrl }, req.correlationId);
       if (isApiRequest(req)) return res.status(401).json({ success: false, error: 'Authentication required' });
       return res.redirect('/signin');
     }
@@ -44,18 +70,27 @@ async function requireAuth(req, res, next) {
     const secret = requireEnv('ADMIN_JWT_SECRET');
     const decoded = jwt.verify(token, secret);
 
-    if (!decoded.adminId || decoded.type !== 'admin') {
-      console.log(`[Admin v4] requireAuth: invalid token payload (adminId=${decoded.adminId}, type=${decoded.type})`);
+    if (!decoded.adminId || !decoded.jti || decoded.type !== 'admin') {
+      writeSecurityLog('warn', 'admin.auth.invalid_payload', { method: req.method, path: req.originalUrl }, req.correlationId);
       if (isApiRequest(req)) return res.status(401).json({ success: false, error: 'Invalid token' });
       return res.redirect('/signin');
     }
 
     // Confirm admin still exists and is active
-    const admin = await db.get(`SELECT id, email, role, active FROM admins WHERE id = ?`, [decoded.adminId]);
-    if (!admin || !admin.active) {
-      console.log(`[Admin v4] requireAuth: admin not found or inactive (id=${decoded.adminId}, found=${!!admin})`);
-      res.clearCookie('admin_token', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', domain: process.env.NODE_ENV === 'production' ? '.darklock.net' : undefined, path: '/' });
-      if (isApiRequest(req)) return res.status(401).json({ success: false, error: 'Account disabled' });
+    const admin = await db.get(`SELECT id, email, role, active, auth_epoch FROM admins WHERE id = ?`, [decoded.adminId]);
+    const tokenEpoch = Number.isInteger(decoded.authEpoch) ? decoded.authEpoch : -1;
+    if (!admin
+      || !admin.active
+      || Number(admin.auth_epoch || 0) !== tokenEpoch
+      || !(await AdminSessions.isSessionActive(decoded))) {
+      writeSecurityLog('warn', 'admin.auth.inactive', {
+        adminId: decoded.adminId,
+        accountFound: Boolean(admin),
+        method: req.method,
+        path: req.originalUrl,
+      }, req.correlationId);
+      AdminSessions.clearCookies(res);
+      if (isApiRequest(req)) return res.status(401).json({ success: false, error: 'Invalid or expired session' });
       return res.redirect('/signin');
     }
 
@@ -64,18 +99,26 @@ async function requireAuth(req, res, next) {
       email: admin.email,
       role:  admin.role,
       name:  admin.email.split('@')[0], // Use email prefix as display name
-      level: ROLE_HIERARCHY[admin.role] || 0,
+      level: getRoleLevel(admin.role),
     };
 
     next();
   } catch (err) {
     if (err.name === 'TokenExpiredError' || err.name === 'JsonWebTokenError') {
-      console.log(`[Admin v4] requireAuth: token error (${err.name}) for ${req.originalUrl}`);
-      res.clearCookie('admin_token', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', domain: process.env.NODE_ENV === 'production' ? '.darklock.net' : undefined, path: '/' });
+      writeSecurityLog('warn', 'admin.auth.token_rejected', {
+        errorType: err.name,
+        method: req.method,
+        path: req.originalUrl,
+      }, req.correlationId);
+      AdminSessions.clearCookies(res);
       if (isApiRequest(req)) return res.status(401).json({ success: false, error: 'Session expired' });
       return res.redirect('/signin');
     }
-    console.error('[Admin v4] Auth error:', err);
+    writeSecurityLog('error', 'admin.auth.failure', {
+      error: sanitizeForLog(err),
+      method: req.method,
+      path: req.originalUrl,
+    }, req.correlationId);
     if (isApiRequest(req)) return res.status(500).json({ success: false, error: 'Authentication failed' });
     return res.redirect('/signin');
   }
@@ -89,14 +132,22 @@ function requireRole(...allowedRoles) {
     if (!req.admin) return res.status(401).json({ success: false, error: 'Not authenticated' });
 
     // Owner can do everything
-    if (req.admin.role === 'owner') return next();
+    if (normalizeRole(req.admin.role) === 'owner') return next();
 
     // Ensure level is resolved (may be missing if req.admin was set by legacy middleware)
-    const level = req.admin.level ?? (ROLE_HIERARCHY[req.admin.role] || 0);
-    const minLevel = Math.min(...allowedRoles.map(r => ROLE_HIERARCHY[r] || 100));
+    const level = req.admin.level ?? getRoleLevel(req.admin.role);
+    const allowedLevels = allowedRoles.map(getRoleLevel).filter(value => value >= 0);
+    const minLevel = allowedLevels.length ? Math.min(...allowedLevels) : Number.POSITIVE_INFINITY;
     if (level >= minLevel) return next();
 
-    console.warn(`[Admin v4] 403 for ${req.admin.email} (role: ${req.admin.role}, level: ${level}) on ${req.method} ${req.originalUrl} — required level: ${minLevel}`);
+    writeSecurityLog('warn', 'admin.authorization.role_denied', {
+      adminId: req.admin.id,
+      role: normalizeRole(req.admin.role),
+      level,
+      requiredLevel: Number.isFinite(minLevel) ? minLevel : null,
+      method: req.method,
+      path: req.originalUrl,
+    }, req.correlationId);
     return res.status(403).json({ success: false, error: 'Insufficient permissions' });
   };
 }
@@ -114,14 +165,47 @@ const helperOrAbove   = requireRole('helper');
 function requirePermission(permissionKey) {
   return async (req, res, next) => {
     if (!req.admin) return res.status(401).json({ success: false, error: 'Not authenticated' });
-    if (req.admin.role === 'owner') return next();
+    const normalizedRole = normalizeRole(req.admin.role);
+    if (normalizedRole === 'owner') {
+      const ownerDecision = resolveCapabilityDecision(normalizedRole, permissionKey);
+      if (ownerDecision.allowed) return next();
+      writeSecurityLog('warn', 'admin.authorization.capability_denied', {
+        adminId: req.admin.id,
+        role: ownerDecision.role,
+        capability: String(permissionKey || '').slice(0, 100),
+        reason: ownerDecision.reason,
+        method: req.method,
+        path: req.originalUrl,
+      }, req.correlationId);
+      return res.status(403).json({ success: false, error: 'Permission denied', required: 'declared capability' });
+    }
+    try {
+      const role = normalizedRole || req.admin.role;
+      const permissions = await queries.getRolePermissions(role);
+      const decision = resolveCapabilityDecision(role, permissionKey, permissions);
+      if (decision.allowed) return next();
 
-    const perms = await queries.getRolePermissions(req.admin.role);
-    const hasWildcard = perms.some(p => p.permission === '*' && p.granted);
-    const hasSpecific = perms.some(p => p.permission === permissionKey && p.granted);
-
-    if (hasWildcard || hasSpecific) return next();
-    return res.status(403).json({ success: false, error: 'Permission denied', required: permissionKey });
+      writeSecurityLog('warn', 'admin.authorization.capability_denied', {
+        adminId: req.admin.id,
+        role: decision.role,
+        capability: decision.capability || String(permissionKey || '').slice(0, 100),
+        reason: decision.reason,
+        method: req.method,
+        path: req.originalUrl,
+      }, req.correlationId);
+      return res.status(403).json({
+        success: false,
+        error: 'Permission denied',
+        required: decision.capability || 'declared capability',
+      });
+    } catch (error) {
+      writeSecurityLog('error', 'admin.authorization.lookup_failed', {
+        adminId: req.admin.id,
+        capability: String(permissionKey || '').slice(0, 100),
+        error: sanitizeForLog(error),
+      }, req.correlationId);
+      return res.status(503).json({ success: false, error: 'Authorization service unavailable' });
+    }
   };
 }
 
@@ -137,14 +221,17 @@ function auditLog(category) {
       if (req.method !== 'GET' && req.admin && res.statusCode < 400) {
         queries.logAudit({
           admin_id:    req.admin.id,
-          admin_email: req.admin.email,
+          admin_email: null,
           action:      `${req.method} ${req.originalUrl}`,
           category,
           target_type: req.params?.id ? 'record' : null,
           target_id:   req.params?.id || null,
-          ip_address:  getClientIP(req),
-          user_agent:  req.headers['user-agent'],
-        }).catch(err => console.error('[Admin v4] Audit log error:', err));
+          ip_address:  fingerprintAuditValue(getClientIP(req), process.env.ADMIN_JWT_SECRET),
+          user_agent:  fingerprintAuditValue(req.headers['user-agent'], process.env.ADMIN_JWT_SECRET),
+        }).catch(err => writeSecurityLog('error', 'admin.audit.write_failed', {
+          error: sanitizeForLog(err),
+          category,
+        }, req.correlationId));
       }
       return originalJson(body);
     };
@@ -177,10 +264,7 @@ const sensitiveActionLimiter = rateLimit({
 // Double-submit cookie pattern: a signed csrf_token cookie is set on login/GET /shell,
 // and must be echoed back in the X-CSRF-Token header for all state-changing requests.
 
-const CSRF_SECRET = process.env.ADMIN_JWT_SECRET;
-if (!CSRF_SECRET) {
-  throw new Error('FATAL: ADMIN_JWT_SECRET is required for CSRF protection. Set it in .env');
-}
+const CSRF_SECRET = requireEnv('ADMIN_JWT_SECRET');
 
 function generateCSRFToken(adminId) {
   const payload = `${adminId}:${Date.now()}`;
@@ -207,7 +291,9 @@ function validateCSRFToken(token, adminId) {
 
   // Verify signature
   const expected = crypto.createHmac('sha256', CSRF_SECRET).update(`${tokenAdminId}:${timestamp}`).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  const actualBuffer = Buffer.from(sig);
+  const expectedBuffer = Buffer.from(expected);
+  return actualBuffer.length === expectedBuffer.length && crypto.timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
 /**
@@ -237,7 +323,11 @@ function requireCSRF(req, res, next) {
 
   const token = req.headers['x-csrf-token'] || req.body?._csrf;
   if (!validateCSRFToken(token, req.admin.id)) {
-    console.warn(`[Admin v4] CSRF validation failed for ${req.admin.email} on ${req.method} ${req.originalUrl}`);
+    writeSecurityLog('warn', 'admin.csrf.rejected', {
+      adminId: req.admin.id,
+      method: req.method,
+      path: req.originalUrl,
+    }, req.correlationId);
     return res.status(403).json({ success: false, error: 'CSRF token invalid or missing. Refresh the page and try again.' });
   }
   next();
@@ -254,6 +344,7 @@ function requireConfirmation(req, res, next) {
 }
 
 module.exports = {
+  attachRequestContext,
   requireAuth,
   requireRole,
   requirePermission,

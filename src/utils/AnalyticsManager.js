@@ -13,16 +13,79 @@ class AnalyticsManager {
         
         // Real-time counters for WebSocket broadcasts (reset hourly)
         this.liveCounters = new Map(); // guildId -> { messages, joins, leaves, timeouts, bans, kicks, spamEvents }
-        
+        this.statisticsPreferenceCache = new Map();
+        this.statisticsPreferenceCacheTtl = 60 * 1000;
+
         this.startCleanupInterval();
+    }
+
+    async isOptionalStatsDisabled(guildId, forceRefresh = false) {
+        if (!guildId) return true;
+
+        const cached = this.statisticsPreferenceCache.get(guildId);
+        if (!forceRefresh && cached && Date.now() - cached.checkedAt < this.statisticsPreferenceCacheTtl) {
+            return cached.disabled;
+        }
+
+        if (!this.bot.database?.get) return true;
+
+        try {
+            const row = await this.bot.database.get(
+                'SELECT optional_stats_disabled FROM guild_configs WHERE guild_id = ?',
+                [guildId]
+            );
+            const disabled = row?.optional_stats_disabled === true ||
+                row?.optional_stats_disabled === 1 ||
+                row?.optional_stats_disabled === '1' ||
+                row?.optional_stats_disabled === 'true';
+            this.statisticsPreferenceCache.set(guildId, { disabled, checkedAt: Date.now() });
+            return disabled;
+        } catch (error) {
+            // Privacy preference checks fail closed. Required security and
+            // moderation systems use separate persistence paths.
+            this.bot.logger?.warn?.('[Analytics] Statistics preference unavailable; optional collection paused:', error.message || error);
+            return true;
+        }
+    }
+
+    setOptionalStatsDisabled(guildId, disabled) {
+        if (!guildId) return;
+        const normalized = disabled === true;
+        this.statisticsPreferenceCache.set(guildId, {
+            disabled: normalized,
+            checkedAt: Date.now()
+        });
+        if (normalized) {
+            this.resetLiveCounters(guildId);
+            for (const metric of Object.values(this.metrics)) {
+                for (const key of metric.keys()) {
+                    if (String(key).startsWith(`${guildId}-`)) metric.delete(key);
+                }
+            }
+        }
+    }
+
+    async getCollectionState(guildId, forceRefresh = false) {
+        const disabled = await this.isOptionalStatsDisabled(guildId, forceRefresh);
+        return {
+            optionalStatsDisabled: disabled,
+            status: disabled ? 'disabled' : 'enabled',
+            warning: disabled
+                ? 'Server statistics collection is disabled in settings, so this chart may be unavailable or incomplete.'
+                : null,
+            disabledSeries: disabled
+                ? ['memberActivity', 'commandUsage', 'hourlyActivity', 'topCommands']
+                : []
+        };
     }
 
     /**
      * Broadcast analytics_update via WebSocket for real-time dashboard charts
      * Now includes full chart-ready data format for live updates
      */
-    broadcastAnalyticsUpdate(guildId, incrementType) {
+    async broadcastAnalyticsUpdate(guildId, incrementType) {
         try {
+            if (await this.isOptionalStatsDisabled(guildId)) return;
             // Get or initialize counters for this guild
             if (!this.liveCounters.has(guildId)) {
                 this.liveCounters.set(guildId, {
@@ -87,6 +150,7 @@ class AnalyticsManager {
      */
     async broadcastFullAnalytics(guildId) {
         try {
+            if (await this.isOptionalStatsDisabled(guildId)) return;
             if (!this.bot.dashboard || !this.bot.dashboard.broadcastToGuild) return;
             if (!this.bot.database) return;
             
@@ -165,8 +229,9 @@ class AnalyticsManager {
     // Message Analytics
     async trackMessage(message) {
         if (!message.guild || message.author.bot) return;
-        
+
         const guildId = message.guild.id;
+        if (await this.isOptionalStatsDisabled(guildId)) return;
         const userId = message.author.id;
         const channelId = message.channel.id;
         const hour = new Date().getHours();
@@ -196,7 +261,7 @@ class AnalyticsManager {
             this.metrics.messages.set(key, current);
             
             // Broadcast analytics_update via WebSocket for real-time charts
-            this.broadcastAnalyticsUpdate(guildId, 'messages');
+            await this.broadcastAnalyticsUpdate(guildId, 'messages');
             
             // Emit lightweight analytics increment for real-time dashboards
             try {
@@ -215,8 +280,9 @@ class AnalyticsManager {
     // Command Analytics
     async trackCommand(interaction) {
         if (!interaction.guild) return;
-        
+
         const guildId = interaction.guild.id;
+        if (await this.isOptionalStatsDisabled(guildId)) return;
         const userId = interaction.user.id;
         const commandName = interaction.commandName;
         const subCommand = interaction.options?.getSubcommand?.(false);
@@ -252,6 +318,7 @@ class AnalyticsManager {
     // Member Join Analytics
     async trackMemberJoin(member) {
         const guildId = member.guild.id;
+        if (await this.isOptionalStatsDisabled(guildId)) return;
         const userId = member.user.id;
         const accountAge = Date.now() - member.user.createdTimestamp;
         const inviteCode = await this.getUsedInvite(member);
@@ -275,7 +342,7 @@ class AnalyticsManager {
             this.metrics.joins.set(key, current + 1);
             
             // Broadcast analytics_update via WebSocket for real-time charts
-            this.broadcastAnalyticsUpdate(guildId, 'joins');
+            await this.broadcastAnalyticsUpdate(guildId, 'joins');
             
             // Emit join analytics event
             try {
@@ -292,6 +359,7 @@ class AnalyticsManager {
     // Member Leave Analytics
     async trackMemberLeave(member) {
         const guildId = member.guild.id;
+        if (await this.isOptionalStatsDisabled(guildId)) return;
         const userId = member.user.id;
         const stayDuration = Date.now() - member.joinedTimestamp;
         
@@ -313,7 +381,7 @@ class AnalyticsManager {
             this.metrics.leaves.set(key, current + 1);
             
             // Broadcast analytics_update via WebSocket for real-time charts
-            this.broadcastAnalyticsUpdate(guildId, 'leaves');
+            await this.broadcastAnalyticsUpdate(guildId, 'leaves');
             
             // Emit leave analytics event
             try {
@@ -330,8 +398,9 @@ class AnalyticsManager {
     // Reaction Analytics
     async trackReaction(reaction, user, type = 'add') {
         if (!reaction.message.guild || user.bot) return;
-        
+
         const guildId = reaction.message.guild.id;
+        if (await this.isOptionalStatsDisabled(guildId)) return;
         const userId = user.id;
         const channelId = reaction.message.channel.id;
         const emoji = reaction.emoji.name;
@@ -356,10 +425,11 @@ class AnalyticsManager {
     // Voice Analytics
     async trackVoiceActivity(oldState, newState) {
         if (!newState.guild) return;
-        
+
         const guildId = newState.guild.id;
+        if (await this.isOptionalStatsDisabled(guildId)) return;
         const userId = newState.id;
-        
+
         try {
             if (!oldState.channel && newState.channel) {
                 // User joined voice
@@ -419,6 +489,7 @@ class AnalyticsManager {
 
     // Get Analytics Data
     async getMessageAnalytics(guildId, timeframe = '24h') {
+        if (await this.isOptionalStatsDisabled(guildId)) return [];
         const hours = this.getHoursFromTimeframe(timeframe);
         
         try {
@@ -454,6 +525,7 @@ class AnalyticsManager {
     }
 
     async getCommandAnalytics(guildId, timeframe = '7d') {
+        if (await this.isOptionalStatsDisabled(guildId)) return [];
         const hours = this.getHoursFromTimeframe(timeframe);
         
         try {
@@ -484,6 +556,7 @@ class AnalyticsManager {
     }
 
     async getMemberAnalytics(guildId, timeframe = '7d') {
+        if (await this.isOptionalStatsDisabled(guildId)) return [];
         const hours = this.getHoursFromTimeframe(timeframe);
         
         try {
@@ -525,6 +598,7 @@ class AnalyticsManager {
     }
 
     async getTopUsers(guildId, metric = 'messages', timeframe = '7d', limit = 10) {
+        if (await this.isOptionalStatsDisabled(guildId)) return [];
         const hours = this.getHoursFromTimeframe(timeframe);
         
         try {
@@ -617,6 +691,14 @@ class AnalyticsManager {
     // Generate Analytics Report
     async generateReport(guildId, timeframe = '7d') {
         try {
+            if (await this.isOptionalStatsDisabled(guildId)) {
+                return new EmbedBuilder()
+                    .setTitle(`Analytics Report - ${timeframe.toUpperCase()}`)
+                    .setDescription('Server statistics collection is disabled in settings, so this report is unavailable.')
+                    .setColor(0x64748b)
+                    .setTimestamp();
+            }
+
             const [
                 messageStats,
                 commandStats,
@@ -701,13 +783,28 @@ class AnalyticsManager {
                 this.metrics.messages.delete(key);
             }
         }
+
+        for (const [guildId, preference] of this.statisticsPreferenceCache) {
+            if (now - preference.checkedAt > this.statisticsPreferenceCacheTtl * 10) {
+                this.statisticsPreferenceCache.delete(guildId);
+            }
+        }
     }
 
     // Export data for external analysis
     async exportData(guildId, timeframe = '30d', format = 'json') {
-        const hours = this.getHoursFromTimeframe(timeframe);
-        
         try {
+            if (await this.isOptionalStatsDisabled(guildId)) {
+                const unavailable = {
+                    disabled: true,
+                    warning: 'Server statistics collection is disabled in settings, so this export is unavailable.',
+                    exported: new Date().toISOString(),
+                    timeframe
+                };
+                if (format === 'csv') return `Status,Warning\nDisabled,"${unavailable.warning}"\n`;
+                return JSON.stringify(unavailable, null, 2);
+            }
+
             const data = {
                 messages: await this.getMessageAnalytics(guildId, timeframe),
                 commands: await this.getCommandAnalytics(guildId, timeframe),
@@ -753,8 +850,9 @@ class AnalyticsManager {
      * @param {string} guildId - The guild ID
      * @param {string} actionType - 'timeout', 'ban', 'kick', 'warn'
      */
-    trackModerationAction(guildId, actionType) {
+    async trackModerationAction(guildId, actionType) {
         try {
+            if (await this.isOptionalStatsDisabled(guildId)) return;
             const type = (actionType || '').toLowerCase();
             let counterKey = null;
             
@@ -767,7 +865,7 @@ class AnalyticsManager {
             }
             
             if (counterKey) {
-                this.broadcastAnalyticsUpdate(guildId, counterKey);
+                await this.broadcastAnalyticsUpdate(guildId, counterKey);
             }
         } catch (e) {
             this.bot.logger?.debug && this.bot.logger.debug('Failed to track mod action:', e.message);
@@ -778,9 +876,10 @@ class AnalyticsManager {
      * Track spam detection event and broadcast via WebSocket
      * @param {string} guildId - The guild ID
      */
-    trackSpamEvent(guildId) {
+    async trackSpamEvent(guildId) {
         try {
-            this.broadcastAnalyticsUpdate(guildId, 'spamEvents');
+            if (await this.isOptionalStatsDisabled(guildId)) return;
+            await this.broadcastAnalyticsUpdate(guildId, 'spamEvents');
         } catch (e) {
             this.bot.logger?.debug && this.bot.logger.debug('Failed to track spam event:', e.message);
         }

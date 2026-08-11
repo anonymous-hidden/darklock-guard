@@ -97,6 +97,17 @@ class PicoRfidBridge extends EventEmitter {
         return this.sendJson({ type: 'led', state: normalized });
     }
 
+    async armChallenge({ challengeId, nonce, expiresAt }) {
+        const ttlMs = Math.max(1_000, Math.min(5 * 60 * 1000, Date.parse(expiresAt) - Date.now()));
+        if (!challengeId || !nonce || !Number.isFinite(ttlMs)) return false;
+        return this.sendJson({
+            type: 'challenge',
+            challengeId: String(challengeId),
+            nonce: String(nonce),
+            ttlMs
+        });
+    }
+
     async sendJson(payload) {
         if (!this._port || !this._port.isOpen) {
             return false;
@@ -266,6 +277,7 @@ class PicoRfidBridge extends EventEmitter {
                 deviceId: parsed.deviceId,
                 uid: String(parsed.uid),
                 timestampMs: Number(parsed.timestampMs),
+                challengeId: String(parsed.challengeId),
                 nonce: String(parsed.nonce),
                 receivedAt: this._lastScanAt,
             };
@@ -288,6 +300,7 @@ class PicoRfidBridge extends EventEmitter {
         if (typeof payload.deviceId !== 'string' || !payload.deviceId.trim()) return false;
         if (typeof payload.uid !== 'string' || payload.uid.length < 3 || payload.uid.length > 128) return false;
         if (typeof payload.timestampMs !== 'number' || payload.timestampMs < 0) return false;
+        if (typeof payload.challengeId !== 'string' || payload.challengeId.length < 1 || payload.challengeId.length > 128) return false;
         if (typeof payload.nonce !== 'string' || payload.nonce.length < 1 || payload.nonce.length > 128) return false;
         return true;
     }

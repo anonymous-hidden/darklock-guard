@@ -1,5 +1,6 @@
 const { PermissionsBitField } = require('discord.js');
 const { t } = require('../../locale');
+const { generateNumericCode } = require('./verification-code');
 
 class VerificationActions {
   constructor(bot) {
@@ -286,7 +287,7 @@ class VerificationActions {
       return { success: false, error: 'Not in captcha_required state' };
     }
     const store = this.ensureCaptchaStore();
-    const code = Math.random().toString().slice(2, 8); // 6 digits
+    const code = generateNumericCode(6);
     store.set(`${guildId}:${userId}`, { code, expires: Date.now() + 10 * 60 * 1000 });
     this.notify(guildId, 'CAPTCHA_ISSUED', { event: 'CAPTCHA_ISSUED', userId, group: 'verification', source });
     // Send DM with captcha prompt (still returning code for dashboard demo)

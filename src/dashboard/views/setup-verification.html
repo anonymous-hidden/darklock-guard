@@ -1,478 +1,406 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-
-    <style>html,body{background:#0a0a0f!important;color-scheme:dark}</style>
-    <meta name="color-scheme" content="dark">
-    <!--dl-pt-boot-->
-    <script>
-    (function(){
-        var s=document.createElement('style');
-        s.textContent='html,body{background:#0a0a0f!important;margin:0}#dl-pt-boot{position:fixed;inset:0;z-index:99999;background:#0a0a0f;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:14px;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif}#dl-pt-boot svg{animation:_ptpulse 1.6s ease-in-out infinite}#dl-pt-bt{width:140px;height:3px;background:rgba(255,255,255,.08);border-radius:99px;overflow:hidden}#dl-pt-bb{height:100%;width:35%;background:linear-gradient(90deg,transparent,#00d4ff,transparent);border-radius:99px;animation:_ptslide 1.1s ease-in-out infinite}#dl-pt-bn{color:#fff;font-size:1.1rem;font-weight:700;letter-spacing:.07em}@keyframes _ptslide{0%{transform:translateX(-140px)}100%{transform:translateX(380px)}}@keyframes _ptpulse{0%,100%{filter:drop-shadow(0 0 7px rgba(0,212,255,.4))}50%{filter:drop-shadow(0 0 18px rgba(0,212,255,.75))}}';
-        document.head.appendChild(s);
-        var d=document.createElement('div');d.id='dl-pt-boot';
-        d.innerHTML='<svg width="48" height="48" viewBox="0 0 52 52" fill="none"><rect width="52" height="52" rx="13" fill="rgba(0,212,255,0.1)"/><path d="M26 10 L40 18 L40 34 L26 42 L12 34 L12 18 Z" fill="none" stroke="#00d4ff" stroke-width="2.4" stroke-linejoin="round"/><path d="M26 18 L33 22 L33 30 L26 34 L19 30 L19 22 Z" fill="rgba(0,212,255,0.13)" stroke="#00d4ff" stroke-width="1.4"/><circle cx="26" cy="26" r="2.8" fill="#00d4ff"/></svg><div id="dl-pt-bn">DarkLock</div><div id="dl-pt-bt"><div id="dl-pt-bb"></div></div>';
-        document.documentElement.appendChild(d);
-        window._DLBootHide=function(){var e=document.getElementById('dl-pt-boot');if(e){e.style.transition='opacity .3s ease';e.style.opacity='0';setTimeout(function(){e&&e.remove()},350);}};
-        window.addEventListener('load',function(){setTimeout(window._DLBootHide,60)});
-    })();
-</script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Verification System - DarkLock</title>
-    <link rel="stylesheet" href="/css/dashboard.css">
+    <meta name="color-scheme" content="dark">
+    <title>Verification - DarkLock</title>
     <link rel="stylesheet" href="/css/design-system.css">
-    <link rel="stylesheet" href="/css/premium-gating.css">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link id="dynamic-theme-stylesheet" rel="stylesheet" href="/api/v4/admin/theme/css">
     <script src="/js/secure-auth.js"></script>
     <script src="/js/global-theme.js"></script>
-    <script src="/js/theme-effects.js"></script>
-    <script src="/js/settings-panel.js"></script>
-    <link rel="stylesheet" href="/css/settings-panel.css">
-    <script src="/js/premium-gating.js"></script>
     <style>
-        .verification-preview {
-            background: var(--ds-surface-1);
-            border: 1px solid var(--ds-border);
-            border-radius: var(--ds-radius-md);
-            padding: var(--ds-space-lg);
-            margin-top: var(--ds-space-md);
-        }
-
-        .verification-preview-message {
-            color: var(--ds-text-primary);
-            margin-bottom: var(--ds-space-md);
-        }
-
-        .verify-button-preview {
-            background: var(--ds-primary-500);
-            color: white;
-            padding: var(--ds-space-sm) var(--ds-space-md);
-            border-radius: var(--ds-radius-sm);
-            border: none;
-            font-weight: 500;
-            display: inline-flex;
-            align-items: center;
-            gap: var(--ds-space-xs);
-        }
-
-        .variable-hints {
-            background: var(--ds-surface-1);
-            border-left: 3px solid var(--ds-primary-500);
-            padding: var(--ds-space-md);
-            margin-top: var(--ds-space-md);
-            border-radius: var(--ds-radius-sm);
-        }
-
-        .variable-hints strong {
-            color: var(--ds-text-primary);
-        }
-
-        .variable-hints code {
-            background: var(--ds-surface-2);
-            padding: 2px 6px;
-            border-radius: var(--ds-radius-xs);
-            color: var(--ds-primary-400);
-        }
-        .setup-page { min-height: 100vh; background: var(--ds-surface-0); }
-
-        .back-button { 
-            display: inline-flex; align-items: center; gap: 8px; 
-            padding: 8px 16px; 
-            background: var(--ds-surface-2); 
-            border: 1px solid var(--ds-border); 
-            border-radius: var(--ds-radius-md); 
-            color: var(--ds-text-primary); 
-            text-decoration: none; 
-            font-size: 14px; 
-            font-weight: 500; 
-            transition: all var(--ds-transition-fast); 
-        }
-        .back-button:hover { 
-            background: var(--ds-surface-3); 
-            border-color: var(--ds-primary); 
-            transform: translateX(-2px); 
-        }
-        .back-button i { font-size: 12px; }
-
-        .setup-nav { position: sticky; top: 0; z-index: 100; display: flex; align-items: center; justify-content: space-between; padding: var(--ds-space-md) var(--ds-space-xl); background: var(--ds-surface-1); border-bottom: 1px solid var(--ds-border); backdrop-filter: blur(12px); }
-        .setup-breadcrumb { display: flex; align-items: center; gap: var(--ds-space-sm); font-size: 14px; color: var(--ds-text-muted); }
-        .setup-breadcrumb a { color: var(--ds-text-muted); text-decoration: none; }
-        .setup-breadcrumb a:hover { color: var(--ds-primary); }
-        .setup-breadcrumb-current { color: var(--ds-text-primary); font-weight: 500; }
-        .setup-container { max-width: 900px; margin: 0 auto; padding: var(--ds-space-xl) var(--ds-space-lg); }
-        .setup-card { background: var(--ds-surface-1); border: 1px solid var(--ds-border); border-radius: var(--ds-radius-lg); margin-bottom: var(--ds-space-lg); overflow: hidden; }
-        .setup-card-header { padding: var(--ds-space-lg); border-bottom: 1px solid var(--ds-border); }
-        .setup-card-title { display: flex; align-items: center; gap: var(--ds-space-sm); font-size: 16px; font-weight: 600; color: var(--ds-text-primary); }
-        .setup-card-title i { color: var(--ds-primary); }
-        .setup-card-content { padding: var(--ds-space-lg); }
-        .form-group { margin-bottom: var(--ds-space-lg); }
-        .form-group:last-child { margin-bottom: 0; }
-        .form-control { width: 100%; padding: 10px 14px; background: var(--ds-surface-0); border: 1px solid var(--ds-border); border-radius: var(--ds-radius-md); color: var(--ds-text-primary); font-size: 14px; }
-        .form-control:focus { outline: none; border-color: var(--ds-primary); box-shadow: 0 0 0 3px var(--ds-primary-shadow); }
-        .form-text { font-size: 13px; color: var(--ds-text-muted); margin-top: var(--ds-space-xs); display: block; }
-        .toggle-row { display: flex; align-items: center; justify-content: space-between; padding: var(--ds-space-md); background: var(--ds-surface-0); border: 1px solid var(--ds-border); border-radius: var(--ds-radius-md); margin-bottom: var(--ds-space-md); }
-        .toggle-label { font-weight: 500; color: var(--ds-text-primary); }
-        .toggle-description { font-size: 13px; color: var(--ds-text-muted); margin-top: 4px; }
-        .toggle-switch { position: relative; width: 48px; height: 24px; }
-        .toggle-switch input { opacity: 0; width: 0; height: 0; }
-        .toggle-slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background: var(--ds-surface-3); border-radius: 24px; transition: 0.3s; }
-        .toggle-slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background: white; border-radius: 50%; transition: 0.3s; }
-        .toggle-switch input:checked + .toggle-slider { background: var(--ds-primary); }
-        .toggle-switch input:checked + .toggle-slider:before { transform: translateX(24px); }
-        .save-section { margin-top: var(--ds-space-xl); padding-top: var(--ds-space-xl); border-top: 1px solid var(--ds-border); }
-        .btn-primary { width: 100%; padding: 14px 24px; background: var(--ds-primary); color: white; border: none; border-radius: var(--ds-radius-md); font-size: 15px; font-weight: 600; cursor: pointer; transition: all 0.2s; }
-        .btn-primary:hover { background: var(--ds-primary-hover); transform: translateY(-1px); }
-        .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
-        .status-message { text-align: center; padding: var(--ds-space-md); border-radius: var(--ds-radius-md); margin-top: var(--ds-space-md); display: none; }
-        .status-message.success { display: block; background: var(--ds-success-bg); color: var(--ds-success); }
-        .status-message.error { display: block; background: var(--ds-error-bg); color: var(--ds-error); }
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; background: var(--ds-surface-0, #0b0d12); color: var(--ds-text-primary, #f4f6fb); font: 14px/1.45 Inter, system-ui, sans-serif; }
+        button, input, select, textarea { font: inherit; }
+        .topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; min-height: 64px; padding: 0 24px; border-bottom: 1px solid var(--ds-border, rgba(255,255,255,.09)); background: color-mix(in srgb, var(--ds-surface-1, #11141b) 92%, transparent); backdrop-filter: blur(16px); }
+        .back { display: inline-flex; align-items: center; gap: 9px; color: var(--ds-text-secondary, #aab1c0); text-decoration: none; }
+        .back:hover { color: var(--ds-text-primary, #fff); }
+        .health { display: inline-flex; align-items: center; gap: 8px; color: var(--ds-text-secondary, #aab1c0); font-size: 13px; }
+        .health-dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; }
+        .health.ready .health-dot { background: #3fa66b; box-shadow: 0 0 0 4px rgba(63,166,107,.13); }
+        .health.warn .health-dot { background: #d79b32; box-shadow: 0 0 0 4px rgba(215,155,50,.13); }
+        main { width: min(1120px, calc(100% - 32px)); margin: 0 auto; padding: 34px 0 64px; }
+        .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
+        h1 { margin: 0; font-size: 34px; letter-spacing: 0; }
+        .lede { max-width: 650px; margin: 8px 0 0; color: var(--ds-text-secondary, #aab1c0); }
+        .state-toggle { display: flex; align-items: center; gap: 12px; padding: 11px 14px; border: 1px solid var(--ds-border, rgba(255,255,255,.09)); border-radius: 8px; background: var(--ds-surface-1, #11141b); white-space: nowrap; }
+        .switch { position: relative; width: 42px; height: 23px; }
+        .switch input { position: absolute; opacity: 0; }
+        .switch span { position: absolute; inset: 0; border-radius: 999px; background: var(--ds-surface-3, #2a2f3a); transition: .18s; cursor: pointer; }
+        .switch span::after { content: ''; position: absolute; top: 3px; left: 3px; width: 17px; height: 17px; border-radius: 50%; background: #fff; transition: .18s; }
+        .switch input:checked + span { background: var(--ds-primary, #4f7dd9); }
+        .switch input:checked + span::after { transform: translateX(19px); }
+        .layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 20px; align-items: start; }
+        .stack { display: grid; gap: 18px; }
+        .card { overflow: hidden; border: 1px solid var(--ds-border, rgba(255,255,255,.09)); border-radius: 10px; background: var(--ds-surface-1, #11141b); box-shadow: 0 14px 34px rgba(0,0,0,.18); }
+        .card-head { padding: 17px 18px 13px; border-bottom: 1px solid var(--ds-border, rgba(255,255,255,.08)); }
+        .card-head h2 { margin: 0; font-size: 15px; letter-spacing: 0; }
+        .card-head p { margin: 4px 0 0; color: var(--ds-text-muted, #7e8799); font-size: 12px; }
+        .card-body { padding: 18px; }
+        .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; }
+        .field { min-width: 0; }
+        .field.full { grid-column: 1 / -1; }
+        label.field-label { display: block; margin-bottom: 7px; color: var(--ds-text-secondary, #c2c7d1); font-size: 12px; font-weight: 650; }
+        .control { width: 100%; min-height: 40px; padding: 9px 11px; border: 1px solid var(--ds-border, rgba(255,255,255,.11)); border-radius: 7px; outline: none; background: var(--ds-surface-0, #0b0d12); color: var(--ds-text-primary, #f4f6fb); }
+        textarea.control { min-height: 96px; resize: vertical; }
+        .control:focus { border-color: var(--ds-primary, #4f7dd9); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ds-primary, #4f7dd9) 18%, transparent); }
+        .hint { display: block; margin-top: 6px; color: var(--ds-text-muted, #7e8799); font-size: 11px; }
+        .bypass-field { display: grid; align-content: start; gap: 7px; }
+        .bypass-field .field-label { margin-bottom: 0; }
+        .bypass-field { --darklock-selector-surface: var(--ds-surface-0, #0b0d12); --darklock-selector-border: var(--ds-border, rgba(255,255,255,.11)); --darklock-selector-text: var(--ds-text-primary, #f4f6fb); --darklock-selector-focus: var(--ds-primary, #4f7dd9); --darklock-selector-hover: var(--ds-surface-2, #1b202a); --darklock-selector-active: var(--ds-primary, #4f7dd9); }
+        .bypass-chips { display: flex; min-height: 30px; flex-wrap: wrap; gap: 6px; align-items: center; }
+        .bypass-chip { display: inline-flex; max-width: 100%; min-width: 0; align-items: center; gap: 6px; padding: 4px 5px 4px 9px; border: 1px solid var(--ds-border, rgba(255,255,255,.11)); border-radius: 999px; background: var(--ds-surface-2, #1b202a); color: var(--ds-text-secondary, #c2c7d1); font-size: 12px; }
+        .bypass-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .bypass-chip-remove { display: inline-grid; width: 22px; height: 22px; flex: 0 0 22px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--ds-text-muted, #7e8799); cursor: pointer; place-items: center; }
+        .bypass-chip-remove:hover, .bypass-chip-remove:focus-visible { background: var(--ds-surface-3, #2a2f3a); color: var(--ds-text-primary, #fff); outline: none; }
+        .bypass-empty { color: var(--ds-text-muted, #7e8799); font-size: 11px; }
+        .methods { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+        .method { position: relative; min-width: 0; }
+        .method input { position: absolute; opacity: 0; pointer-events: none; }
+        .method label { display: grid; place-items: center; min-height: 58px; padding: 8px 6px; border: 1px solid var(--ds-border, rgba(255,255,255,.1)); border-radius: 7px; background: var(--ds-surface-0, #0b0d12); color: var(--ds-text-secondary, #aab1c0); text-align: center; cursor: pointer; transition: .16s; }
+        .method input:checked + label { border-color: var(--ds-primary, #4f7dd9); background: color-mix(in srgb, var(--ds-primary, #4f7dd9) 13%, var(--ds-surface-0, #0b0d12)); color: var(--ds-text-primary, #fff); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-primary, #4f7dd9) 12%, transparent); }
+        .toggle-list { display: grid; gap: 10px; }
+        .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px; border: 1px solid var(--ds-border, rgba(255,255,255,.08)); border-radius: 7px; background: var(--ds-surface-0, #0b0d12); }
+        .toggle-copy strong { display: block; font-size: 13px; }
+        .toggle-copy span { display: block; margin-top: 2px; color: var(--ds-text-muted, #7e8799); font-size: 11px; }
+        .preview { position: sticky; top: 84px; }
+        .discord-card { padding: 18px; border: 1px solid var(--ds-border, rgba(255,255,255,.1)); border-radius: 8px; background: color-mix(in srgb, var(--ds-surface-0, #0b0d12) 88%, #28324a); }
+        .embed { padding: 14px; border-left: 4px solid var(--ds-primary, #4f7dd9); border-radius: 4px; background: var(--ds-surface-1, #11141b); }
+        .embed-title { font-weight: 700; }
+        .embed-description { margin-top: 7px; color: var(--ds-text-secondary, #aab1c0); font-size: 12px; white-space: pre-wrap; }
+        .preview-button { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; margin-top: 10px; padding: 0 14px; border: 0; border-radius: 5px; background: var(--ds-primary, #4f7dd9); color: #fff; font-weight: 650; }
+        .warning { display: none; margin-top: 14px; padding: 11px 12px; border: 1px solid rgba(215,155,50,.35); border-radius: 7px; background: rgba(215,155,50,.09); color: #e5ba6e; font-size: 12px; }
+        .warning.show { display: block; }
+        .log-link { display: inline-block; margin-top: 12px; color: var(--ds-primary, #7fa7f4); text-decoration: none; font-size: 12px; }
+        .actions { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 22px; padding: 14px; border: 1px solid var(--ds-border, rgba(255,255,255,.1)); border-radius: 10px; background: color-mix(in srgb, var(--ds-surface-1, #11141b) 92%, transparent); backdrop-filter: blur(16px); }
+        .status { min-height: 20px; color: var(--ds-text-secondary, #aab1c0); font-size: 12px; }
+        .status.error { color: #f08d8d; }
+        .status.success { color: #73c993; }
+        .button-row { display: flex; gap: 9px; }
+        .btn { min-height: 38px; padding: 0 14px; border: 1px solid var(--ds-border, rgba(255,255,255,.12)); border-radius: 7px; background: var(--ds-surface-2, #1b202a); color: var(--ds-text-primary, #fff); font-weight: 650; cursor: pointer; }
+        .btn.primary { border-color: var(--ds-primary, #4f7dd9); background: var(--ds-primary, #4f7dd9); color: #fff; }
+        .btn:disabled { opacity: .55; cursor: wait; }
+        .conditional[hidden] { display: none; }
+        @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } .preview { position: static; order: -1; } }
+        @media (max-width: 640px) { main { width: min(100% - 20px, 1120px); padding-top: 22px; } .topbar { padding: 0 14px; } .page-head { flex-direction: column; } h1 { font-size: 28px; } .state-toggle { width: 100%; justify-content: space-between; } .grid { grid-template-columns: 1fr; } .methods { grid-template-columns: repeat(2, 1fr); } .actions { align-items: stretch; flex-direction: column; } .button-row, .btn { width: 100%; } .button-row { flex-direction: column; } .bypass-chip { max-width: 100%; } }
     </style>
-    <link rel="stylesheet" href="/css/darklock-fx.css">
-    <script src="/js/darklock-fx.js" defer></script>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
-<body class="setup-page">
-    <nav class="setup-nav">
-        <a href="/dashboard" class="back-button">
-            <i class="fas fa-arrow-left"></i>
-            <span>Back to Dashboard</span>
-        </a>
-        <div class="setup-breadcrumb">
-            <a href="/dashboard"><i class="fas fa-home"></i> Dashboard</a>
-            <i class="fas fa-chevron-right" style="font-size: 10px;"></i>
-            <span class="setup-breadcrumb-current">Verification</span>
+<body>
+    <header class="topbar">
+        <a class="back" href="/dashboard">&larr; Back to dashboard</a>
+        <div id="health" class="health"><span class="health-dot"></span><span id="healthText">Loading</span></div>
+    </header>
+    <main>
+        <div class="page-head">
+            <div><h1>Verification</h1><p class="lede">Control how new members enter the server, how failed attempts are handled, and where staff reviews appear.</p></div>
+            <div class="state-toggle"><span>Verification enabled</span><label class="switch"><input id="enabled" type="checkbox"><span></span></label></div>
         </div>
-        <div style="display: flex; align-items: center; gap: 8px;">
-            <span id="statusDot" class="status-dot status-disabled" style="width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: var(--ds-text-muted);"></span>
-            <span id="statusText" style="font-size: 13px; color: var(--ds-text-muted);">Disabled</span>
+        <div class="layout">
+            <div class="stack">
+                <section class="card">
+                    <div class="card-head"><h2>Verification method</h2><p>Only methods implemented by the bot are available here.</p></div>
+                    <div class="card-body"><div class="methods" id="methods">
+                        <div class="method"><input id="method-button" name="method" type="radio" value="button"><label for="method-button">Button</label></div>
+                        <div class="method"><input id="method-code" name="method" type="radio" value="code"><label for="method-code">Code</label></div>
+                        <div class="method"><input id="method-staff" name="method" type="radio" value="staff"><label for="method-staff">Staff review</label></div>
+                        <div class="method"><input id="method-rules" name="method" type="radio" value="rules"><label for="method-rules">Rules</label></div>
+                        <div class="method"><input id="method-web" name="method" type="radio" value="web"><label for="method-web">Web</label></div>
+                    </div></div>
+                </section>
+                <section class="card">
+                    <div class="card-head"><h2>Roles and channels</h2><p>DarkLock validates role safety and hierarchy before enabling verification.</p></div>
+                    <div class="card-body grid">
+                        <div class="field"><label class="field-label" for="verificationChannel">Verification channel</label><select id="verificationChannel" class="control"><option value="">Select channel</option></select></div>
+                        <div class="field"><label class="field-label" for="verifiedRole">Verified role</label><select id="verifiedRole" class="control"><option value="">Select role</option></select></div>
+                        <div class="field"><label class="field-label" for="unverifiedRole">Unverified role</label><select id="unverifiedRole" class="control"><option value="">None</option></select></div>
+                        <div class="field"><label class="field-label" for="welcomeChannel">Welcome channel</label><select id="welcomeChannel" class="control"><option value="">None</option></select></div>
+                        <div id="staffFields" class="field full conditional grid" hidden>
+                            <div class="field"><label class="field-label" for="staffRole">Staff approval role</label><select id="staffRole" class="control"><option value="">Select role</option></select></div>
+                            <div class="field"><label class="field-label" for="staffChannel">Staff approval channel</label><select id="staffChannel" class="control"><option value="">Select channel</option></select></div>
+                        </div>
+                    </div>
+                </section>
+                <section class="card">
+                    <div class="card-head"><h2>Abuse prevention</h2><p>Attempt limits and automatic actions are enforced by the runtime.</p></div>
+                    <div class="card-body grid">
+                        <div class="field"><label class="field-label" for="maxAttempts">Maximum failed attempts</label><input id="maxAttempts" class="control" type="number" min="1" max="10"></div>
+                        <div class="field"><label class="field-label" for="cooldown">Failed-attempt cooldown (seconds)</label><input id="cooldown" class="control" type="number" min="0" max="3600"></div>
+                        <div class="field"><label class="field-label" for="timeoutMinutes">Verification deadline (minutes)</label><input id="timeoutMinutes" class="control" type="number" min="0" max="10080"><span class="hint">Set to 0 to disable automatic expiry actions. Code and web links still expire after 10 minutes.</span></div>
+                        <div class="field"><label class="field-label" for="timeoutAction">When verification expires</label><select id="timeoutAction" class="control"><option value="none">Keep unverified</option><option value="timeout">Timeout member</option><option value="kick">Kick member</option></select></div>
+                        <div class="field"><label class="field-label" for="denyAction">When staff denies</label><select id="denyAction" class="control"><option value="none">Keep unverified</option><option value="timeout">Timeout member</option><option value="kick">Kick member</option></select></div>
+                        <div class="field"><label class="field-label" for="accountAge">Minimum account age (days)</label><input id="accountAge" class="control" type="number" min="0" max="3650"></div>
+                        <div class="field"><label class="field-label" for="botAction">Bot accounts</label><select id="botAction" class="control"><option value="ignore">Bypass verification</option><option value="require">Require verification</option></select></div>
+                        <div class="field bypass-field">
+                            <label class="field-label" for="bypassRolePicker">Bypass roles</label>
+                            <input id="bypassRoles" type="hidden">
+                            <input id="bypassRolePicker" class="control" data-darklock-selector="role" data-placeholder="Add a server role" data-allow-unmanageable="true" data-allow-clear="false" aria-label="Add a bypass role">
+                            <div id="bypassRoleChips" class="bypass-chips" aria-live="polite"></div>
+                            <span class="hint">Members with any selected role skip verification.</span>
+                        </div>
+                        <div class="field bypass-field">
+                            <label class="field-label" for="bypassUserPicker">Bypass members</label>
+                            <input id="bypassUsers" type="hidden">
+                            <input id="bypassUserPicker" class="control" data-darklock-selector="member" data-placeholder="Search and add a server member" data-min-query="2" data-limit="20" data-allow-clear="false" aria-label="Search for a bypass member">
+                            <div id="bypassUserChips" class="bypass-chips" aria-live="polite"></div>
+                            <span class="hint">Use bypasses sparingly; each use is logged.</span>
+                        </div>
+                    </div>
+                </section>
+                <section class="card">
+                    <div class="card-head"><h2>Member messages</h2><p>Text is rendered safely by Discord; HTML is never accepted.</p></div>
+                    <div class="card-body grid">
+                        <div class="field"><label class="field-label" for="embedTitle">Panel title</label><input id="embedTitle" class="control" maxlength="256"></div>
+                        <div class="field"><label class="field-label" for="buttonLabel">Button label</label><input id="buttonLabel" class="control" maxlength="80"></div>
+                        <div class="field full"><label class="field-label" for="embedDescription">Panel description</label><textarea id="embedDescription" class="control" maxlength="4000"></textarea></div>
+                        <div id="rulesField" class="field full conditional" hidden><label class="field-label" for="rulesText">Rules acceptance text</label><textarea id="rulesText" class="control" maxlength="1500"></textarea></div>
+                        <div class="field full"><label class="field-label" for="welcomeMessage">Message after verification</label><input id="welcomeMessage" class="control" maxlength="2000" placeholder="You're verified. Welcome in."></div>
+                        <div class="field full toggle-list">
+                            <div class="toggle-row"><div class="toggle-copy"><strong>DM instructions</strong><span>Tell new members where to find the verification panel.</span></div><label class="switch"><input id="dmInstructions" type="checkbox"><span></span></label></div>
+                            <div class="toggle-row"><div class="toggle-copy"><strong>DM results</strong><span>Notify members when verification is approved or denied.</span></div><label class="switch"><input id="dmResult" type="checkbox"><span></span></label></div>
+                            <div class="toggle-row"><div class="toggle-copy"><strong>Clear success response</strong><span>Remove the member's private success confirmation after five seconds. The shared verification panel remains available.</span></div><label class="switch"><input id="deleteSuccessResponse" type="checkbox"><span></span></label></div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+            <aside class="preview">
+                <section class="card"><div class="card-head"><h2>Panel preview</h2><p>Matches the content sent by the bot.</p></div><div class="card-body">
+                    <div class="discord-card"><div class="embed"><div id="previewTitle" class="embed-title">Verify to enter</div><div id="previewDescription" class="embed-description"></div></div><button id="previewButton" class="preview-button" type="button">Verify</button></div>
+                    <div id="warning" class="warning"></div>
+                    <a class="log-link" href="/setup/notifications">Configure verification logging in Notifications &rarr;</a>
+                </div></section>
+            </aside>
         </div>
-    </nav>
-
-    <div class="setup-container">
-            <!-- Enable Card -->
-            <div class="setup-card">
-                <div class="setup-card-header">
-                    <div class="setup-card-title">
-                        <i class="fas fa-shield-check"></i>
-                        <span>Enable Verification</span>
-                    </div>
-                </div>
-                <div class="setup-card-content">
-                    <div class="toggle-row">
-                        <div>
-                            <div class="toggle-label">Verification System</div>
-                            <div class="toggle-description">Require new members to verify before accessing the server</div>
-                        </div>
-                        <label class="toggle-switch">
-                            <input type="checkbox" id="verificationEnabled">
-                            <span class="toggle-slider"></span>
-                        </label>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Verification Type Card -->
-            <div class="setup-card">
-                <div class="setup-card-header">
-                    <div class="setup-card-title">
-                        <i class="fas fa-check-circle"></i>
-                        <span>Verification Method</span>
-                    </div>
-                </div>
-                <div class="setup-card-content">
-                    <div class="form-group">
-                        <label for="verificationType">Verification Type</label>
-                        <select id="verificationType" class="form-control">
-                            <option value="button">Button Verification</option>
-                            <option value="reaction">Emoji Challenge</option>
-                            <option value="web">Web Portal</option>
-                            <option value="auto">Auto (Risk-based)</option>
-                            <option value="captcha">CAPTCHA (Coming Soon)</option>
-                        </select>
-                        <small class="form-text">Choose how members verify themselves</small>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Roles Configuration Card -->
-            <div class="setup-card">
-                <div class="setup-card-header">
-                    <div class="setup-card-title">
-                        <i class="fas fa-user-tag"></i>
-                        <span>Role Configuration</span>
-                    </div>
-                </div>
-                <div class="setup-card-content">
-                    <div class="form-group">
-                        <label for="verifiedRole">Verified Role</label>
-                        <select id="verifiedRole" class="form-control">
-                            <option value="">Select a role...</option>
-                        </select>
-                        <small class="form-text">Role given to members after verification</small>
-                    </div>
-
-                    <div class="form-group">
-                        <label for="unverifiedRole">Unverified Role</label>
-                        <select id="unverifiedRole" class="form-control">
-                            <option value="">Select a role (optional)...</option>
-                        </select>
-                        <small class="form-text">Role given to members before verification (restricts channel access)</small>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Channel & Options Card -->
-            <div class="setup-card" data-premium-feature="verification-advanced">
-                <div class="setup-card-header">
-                    <div class="setup-card-title">
-                        <i class="fas fa-cog"></i>
-                        <span>Verification Options</span>
-                    </div>
-                </div>
-                <div class="setup-card-content">
-                    <div class="form-group">
-                        <label for="verificationChannel">Verification Channel</label>
-                        <select id="verificationChannel" class="form-control">
-                            <option value="">Select a channel...</option>
-                        </select>
-                        <small class="form-text">Channel where members verify themselves</small>
-                    </div>
-
-                    <div class="toggle-row">
-                        <div>
-                            <div class="toggle-label">DM Verification</div>
-                            <div class="toggle-description">Send verification instructions via DM</div>
-                        </div>
-                        <label class="toggle-switch">
-                            <input type="checkbox" id="dmVerification">
-                            <span class="toggle-slider"></span>
-                        </label>
-                    </div>
-
-                    <div class="form-group">
-                        <label for="verifyTimeout">Verification Timeout (minutes)</label>
-                        <input type="number" id="verifyTimeout" class="form-control" min="0" placeholder="0 = No timeout">
-                        <small class="form-text">Kick members who don't verify within this time (0 = disabled)</small>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Verification Message Card -->
-            <div class="setup-card" data-premium-feature="verification-advanced">
-                <div class="setup-card-header">
-                    <div class="setup-card-title">
-                        <i class="fas fa-message"></i>
-                        <span>Verification Message</span>
-                    </div>
-                </div>
-                <div class="setup-card-content">
-                    <div class="form-group">
-                        <label for="verifyMessage">Custom Message</label>
-                        <textarea id="verifyMessage" class="form-control" rows="4" placeholder="Click the button below to verify and access the server!"></textarea>
-                        <small class="form-text">Message shown to members before verification</small>
-                    </div>
-
-                    <div class="variable-hints">
-                        <strong>Available Variables:</strong>
-                        <div style="margin-top: 8px;">
-                            <code>{user}</code> - Member's username<br>
-                            <code>{mention}</code> - Mention the member<br>
-                            <code>{server}</code> - Server name<br>
-                            <code>{memberCount}</code> - Total member count
-                        </div>
-                    </div>
-
-                    <div class="verification-preview">
-                        <div class="verification-preview-message" id="previewText">
-                            Click the button below to verify and access the server!
-                        </div>
-                        <button class="verify-button-preview">
-                            <i class="fas fa-shield-check"></i>
-                            Verify
-                        </button>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Save Button -->
-            <div class="save-section">
-                <button class="btn-primary" id="saveBtn">
-                    <i class="fas fa-save"></i> Save Verification Settings
-                </button>
-                <div id="statusMsg" class="status-message"></div>
-            </div>
-        </div>
-    </div>
-
+        <div class="actions"><div id="status" class="status"></div><div class="button-row"><button id="postPanel" class="btn" type="button">Refresh verification panel</button><button id="save" class="btn primary" type="button">Save and deploy panel</button></div></div>
+    </main>
+    <script src="/js/server-selectors.js"></script>
     <script>
-        // Get guild ID from URL or localStorage
-        const urlParams = new URLSearchParams(window.location.search);
-        let guildId = urlParams.get('guild');
-        
-        // If no guild in URL, try localStorage with both possible keys
-        if (!guildId) {
-            guildId = localStorage.getItem('selectedGuildId') || localStorage.getItem('selectedGuild');
-        }
-        
-        // Store the guild ID in both keys for consistency
-        if (guildId) {
-            localStorage.setItem('selectedGuildId', guildId);
-            localStorage.setItem('selectedGuild', guildId);
-        }
-        if (!guildId) {
-            window.location.href = '/dashboard';
-        }
+        const params = new URLSearchParams(location.search);
+        const guildId = params.get('guild') || localStorage.getItem('selectedGuildId') || localStorage.getItem('selectedGuild');
+        if (!guildId) location.replace('/dashboard');
+        localStorage.setItem('selectedGuildId', guildId);
+        const $ = id => document.getElementById(id);
+        let settings = {};
+        const bypassState = { role: [], member: [] };
+        const bypassLabels = { role: new Map(), member: new Map() };
 
-        let roles = [];
-        let channels = [];
+        document.querySelectorAll('[data-darklock-selector]').forEach(control => {
+            control.setAttribute('data-guild-id', guildId);
+        });
 
-        // Load roles and channels
-        async function loadRolesAndChannels() {
+        function ids(value) { return String(value || '').split(',').map(item => item.trim()).filter(Boolean); }
+        function method() { return document.querySelector('input[name="method"]:checked')?.value || 'button'; }
+        function setStatus(message, type = '') { $('status').textContent = message; $('status').className = `status ${type}`; }
+        function populate(select, items, emptyLabel) {
+            select.replaceChildren(new Option(emptyLabel, ''));
+            items.forEach(item => select.add(new Option(item.name, item.id)));
+        }
+        function bypassKey(type) { return type === 'role' ? 'Role' : 'User'; }
+        function bypassFallbackLabel(type, id) {
+            const suffix = String(id).slice(-4);
+            return `Saved ${type === 'role' ? 'role' : 'member'}${suffix ? ` ending in ${suffix}` : ''}`;
+        }
+        function syncBypassField(type) {
+            const key = bypassKey(type);
+            $(`bypass${key}s`).value = bypassState[type].join(', ');
+        }
+        function renderBypassChips(type) {
+            const key = bypassKey(type);
+            const container = $(`bypass${key}Chips`);
+            container.replaceChildren();
+
+            if (!bypassState[type].length) {
+                const empty = document.createElement('span');
+                empty.className = 'bypass-empty';
+                empty.textContent = 'None selected';
+                container.appendChild(empty);
+                return;
+            }
+
+            bypassState[type].forEach(id => {
+                const labelText = bypassLabels[type].get(id) || bypassFallbackLabel(type, id);
+                const chip = document.createElement('span');
+                chip.className = 'bypass-chip';
+
+                const label = document.createElement('span');
+                label.className = 'bypass-chip-label';
+                label.textContent = labelText;
+
+                const remove = document.createElement('button');
+                remove.className = 'bypass-chip-remove';
+                remove.type = 'button';
+                remove.textContent = '\u00d7';
+                remove.title = `Remove ${labelText}`;
+                remove.setAttribute('aria-label', `Remove ${labelText}`);
+                remove.addEventListener('click', () => {
+                    bypassState[type] = bypassState[type].filter(value => value !== id);
+                    bypassLabels[type].delete(id);
+                    syncBypassField(type);
+                    renderBypassChips(type);
+                });
+
+                chip.append(label, remove);
+                container.appendChild(chip);
+            });
+        }
+        function setBypassValues(type, values) {
+            bypassState[type] = [...new Set((Array.isArray(values) ? values : []).map(value => String(value || '').trim()).filter(Boolean))];
+            syncBypassField(type);
+            renderBypassChips(type);
+        }
+        function bindBypassPicker(type, pickerId) {
+            const picker = $(pickerId);
+            picker.addEventListener('change', () => {
+                const id = picker.value.trim();
+                if (!id) return;
+
+                const item = window.DarklockSelectors?.get(picker)?.selectedItem;
+                const label = item?.label ? String(item.label) : bypassFallbackLabel(type, id);
+                bypassLabels[type].set(id, label);
+                if (!bypassState[type].includes(id)) bypassState[type].push(id);
+                syncBypassField(type);
+                renderBypassChips(type);
+
+                window.setTimeout(() => {
+                    picker.value = '';
+                    picker.dispatchEvent(new Event('change', { bubbles: true }));
+                }, 0);
+            });
+        }
+        function syncConditional() {
+            const value = method();
+            $('staffFields').hidden = value !== 'staff';
+            $('rulesField').hidden = value !== 'rules';
+            const instructions = { button: 'Click Verify below to confirm you are ready to follow the server rules.', code: 'Click Verify to receive a short code in your DMs, then enter it in the secure form.', staff: 'Click Request review. A staff member will approve or deny your request.', rules: 'Click Review rules, then accept the server rules to continue.', web: 'Click Verify to open the secure DarkLock verification page.' };
+            $('previewTitle').textContent = $('embedTitle').value || 'Verify to enter';
+            $('previewDescription').textContent = `${$('embedDescription').value || ''}\n\n${instructions[value]}`;
+            $('previewButton').textContent = value === 'staff' ? 'Request review' : value === 'rules' ? 'Review rules' : ($('buttonLabel').value || 'Verify');
+        }
+        function payload() {
+            return {
+                verification_enabled: $('enabled').checked,
+                verification_method: method(),
+                verification_channel_id: $('verificationChannel').value || null,
+                verified_role_id: $('verifiedRole').value || null,
+                unverified_role_id: $('unverifiedRole').value || null,
+                verification_staff_role_id: $('staffRole').value || null,
+                verification_staff_channel_id: $('staffChannel').value || null,
+                verified_welcome_channel_id: $('welcomeChannel').value || null,
+                verification_max_attempts: Number($('maxAttempts').value),
+                verification_cooldown: Number($('cooldown').value),
+                verification_timeout_minutes: Number($('timeoutMinutes').value),
+                verification_timeout_action: $('timeoutAction').value,
+                verification_deny_action: $('denyAction').value,
+                verification_min_account_age_days: Number($('accountAge').value),
+                verification_bot_action: $('botAction').value,
+                verification_bypass_roles: ids($('bypassRoles').value),
+                verification_bypass_users: ids($('bypassUsers').value),
+                verification_dm_instructions: $('dmInstructions').checked,
+                verification_dm_result: $('dmResult').checked,
+                verification_delete_response_after_success: $('deleteSuccessResponse').checked,
+                verification_embed_title: $('embedTitle').value,
+                verification_embed_description: $('embedDescription').value,
+                verification_button_label: $('buttonLabel').value,
+                verification_rules_text: $('rulesText').value,
+                verified_welcome_message: $('welcomeMessage').value
+            };
+        }
+        function apply(data) {
+            settings = data;
+            $('enabled').checked = !!data.verification_enabled;
+            const radio = $(`method-${data.verification_method || 'button'}`); if (radio) radio.checked = true;
+            $('verificationChannel').value = data.verification_channel_id || '';
+            $('verifiedRole').value = data.verified_role_id || '';
+            $('unverifiedRole').value = data.unverified_role_id || '';
+            $('staffRole').value = data.verification_staff_role_id || '';
+            $('staffChannel').value = data.verification_staff_channel_id || '';
+            $('welcomeChannel').value = data.verified_welcome_channel_id || '';
+            $('maxAttempts').value = data.verification_max_attempts ?? 3;
+            $('cooldown').value = data.verification_cooldown ?? 30;
+            $('timeoutMinutes').value = data.verification_timeout_minutes ?? 0;
+            $('timeoutAction').value = data.verification_timeout_action || 'none';
+            $('denyAction').value = data.verification_deny_action || 'none';
+            $('accountAge').value = data.verification_min_account_age_days ?? 0;
+            $('botAction').value = data.verification_bot_action || 'ignore';
+            setBypassValues('role', data.verification_bypass_roles || []);
+            setBypassValues('member', data.verification_bypass_users || []);
+            $('dmInstructions').checked = data.verification_dm_instructions !== false;
+            $('dmResult').checked = data.verification_dm_result !== false;
+            $('deleteSuccessResponse').checked = !!data.verification_delete_response_after_success;
+            $('embedTitle').value = data.verification_embed_title || 'Verify to enter';
+            $('embedDescription').value = data.verification_embed_description || '';
+            $('buttonLabel').value = data.verification_button_label || 'Verify';
+            $('rulesText').value = data.verification_rules_text || '';
+            $('welcomeMessage').value = data.verified_welcome_message || '';
+            syncConditional();
+        }
+        async function load() {
             try {
-                const [rolesRes, channelsRes] = await Promise.all([
-                    SecureAuth.fetch(`/api/guild/${guildId}/roles`, { method: 'GET' }),
-                    SecureAuth.fetch(`/api/guild/${guildId}/channels`, { method: 'GET' })
+                const [rolesResponse, channelsResponse, settingsResponse] = await Promise.all([
+                    SecureAuth.fetch(`/api/guild/${guildId}/roles`),
+                    SecureAuth.fetch(`/api/guild/${guildId}/channels`),
+                    SecureAuth.fetch(`/api/guild/${guildId}/verification`)
                 ]);
-
-                if (rolesRes.ok) {
-                    const rolesData = await rolesRes.json();
-                    // API returns flat array or { roles: [...] }
-                    roles = Array.isArray(rolesData) ? rolesData : (rolesData.roles || []);
-                    const verifiedSelect = document.getElementById('verifiedRole');
-                    const unverifiedSelect = document.getElementById('unverifiedRole');
-                    
-                    roles.forEach(role => {
-                        if (role.name !== '@everyone') {
-                            verifiedSelect.add(new Option(role.name, role.id));
-                            unverifiedSelect.add(new Option(role.name, role.id));
-                        }
-                    });
-                }
-
-                if (channelsRes.ok) {
-                    const channelsData = await channelsRes.json();
-                    const channelList = Array.isArray(channelsData) ? channelsData : (channelsData.channels || []);
-                    channels = channelList.filter(c => c.type === 'GUILD_TEXT' || c.type === 0);
-                    const channelSelect = document.getElementById('verificationChannel');
-                    
-                    channels.forEach(channel => {
-                        channelSelect.add(new Option('#' + channel.name, channel.id));
-                    });
-                }
-            } catch (error) {
-                console.error('Failed to load roles/channels:', error);
-            }
+                if (!rolesResponse.ok || !channelsResponse.ok || !settingsResponse.ok) throw new Error('Could not load verification configuration');
+                const rolesData = await rolesResponse.json();
+                const channelsData = await channelsResponse.json();
+                const result = await settingsResponse.json();
+                const roles = (Array.isArray(rolesData) ? rolesData : rolesData.roles || []).filter(role => role.name !== '@everyone');
+                const channels = (Array.isArray(channelsData) ? channelsData : channelsData.channels || []).filter(channel => channel.type === 0 || channel.type === 'GUILD_TEXT');
+                roles.forEach(role => bypassLabels.role.set(String(role.id), String(role.name || role.id)));
+                populate($('verifiedRole'), roles, 'Select role'); populate($('unverifiedRole'), roles, 'None'); populate($('staffRole'), roles, 'Select role');
+                populate($('verificationChannel'), channels, 'Select channel'); populate($('staffChannel'), channels, 'Select channel'); populate($('welcomeChannel'), channels, 'None');
+                apply(result.settings);
+                const health = result.health || { valid: false, errors: [] };
+                $('health').className = `health ${health.valid ? 'ready' : 'warn'}`;
+                $('healthText').textContent = health.valid ? 'Ready' : 'Needs attention';
+                const warnings = [];
+                if (!health.valid && health.errors?.length) warnings.push(health.errors.join(' '));
+                if (result.loggingWarning) warnings.push(result.loggingWarning);
+                if (warnings.length) { $('warning').textContent = warnings.join(' '); $('warning').classList.add('show'); }
+                setStatus('Settings loaded.');
+            } catch (error) { setStatus(error.message, 'error'); }
         }
-
-        // Load settings
-        async function loadSettings() {
+        async function save() {
+            $('save').disabled = true; setStatus('Saving...');
             try {
-                const response = await SecureAuth.fetch(`/api/guild/${guildId}/settings`, {
-                    method: 'GET'
-                });
-
-                if (response.ok) {
-                    const raw = await response.json();
-                    const data = raw.settings || raw.data || raw;
-                    const enabled = data.verification_enabled || false;
-
-                    document.getElementById('verificationEnabled').checked = enabled;
-                    document.getElementById('verificationType').value = data.verification_method || data.verification_type || 'button';
-                    document.getElementById('verifiedRole').value = data.verified_role_id || '';
-                    document.getElementById('unverifiedRole').value = data.unverified_role_id || '';
-                    document.getElementById('verificationChannel').value = data.verification_channel_id || '';
-                    document.getElementById('verifyTimeout').value = data.verify_timeout || 0;
-                    document.getElementById('dmVerification').checked = data.dm_verification || false;
-                    document.getElementById('verifyMessage').value = data.verify_message || '';
-
-                    if (data.verify_message) {
-                        document.getElementById('previewText').textContent = data.verify_message;
-                    }
-
-                    updateStatus(enabled);
-                }
-            } catch (error) {
-                console.error('Failed to load settings:', error);
-                showStatus('Failed to load settings', 'error');
-            }
-        }
-
-        // Update status indicator
-        function updateStatus(enabled) {
-            const dot = document.getElementById('statusDot');
-            const text = document.getElementById('statusText');
-            
-            if (dot) {
-                dot.style.background = enabled ? '#22c55e' : 'var(--ds-text-muted)';
-            }
-            if (text) {
-                text.textContent = enabled ? 'Enabled' : 'Disabled';
-                text.style.color = enabled ? '#22c55e' : 'var(--ds-text-muted)';
-            }
-        }
-
-        // Message preview
-        document.getElementById('verifyMessage').addEventListener('input', function() {
-            document.getElementById('previewText').textContent = this.value || 'Click the button below to verify and access the server!';
-        });
-
-        // Update status on toggle
-        document.getElementById('verificationEnabled').addEventListener('change', function() {
-            updateStatus(this.checked);
-        });
-
-        // Save settings
-        document.getElementById('saveBtn').addEventListener('click', async function() {
-            const btn = this;
-            const msg = document.getElementById('statusMsg');
-
-            btn.disabled = true;
-            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...';
-
-            try {
-                const settings = {
-                    verification_enabled: document.getElementById('verificationEnabled').checked ? 1 : 0,
-                    verification_method: document.getElementById('verificationType').value,
-                    verification_type: document.getElementById('verificationType').value,
-                    verified_role_id: document.getElementById('verifiedRole').value || null,
-                    unverified_role_id: document.getElementById('unverifiedRole').value || null,
-                    verification_channel_id: document.getElementById('verificationChannel').value || null,
-                    verify_timeout: parseInt(document.getElementById('verifyTimeout').value) || 0,
-                    dm_verification: document.getElementById('dmVerification').checked ? 1 : 0,
-                    verify_message: document.getElementById('verifyMessage').value || null
-                };
-
-                const response = await SecureAuth.fetch(`/api/guild/${guildId}/settings`, {
-                    method: 'PATCH',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(settings)
-                });
-
-                if (response.ok) {
-                    showStatus('Settings saved successfully!', 'success');
+                const response = await SecureAuth.fetch(`/api/guild/${guildId}/verification`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload()) });
+                const result = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(result.error || 'Could not save verification settings');
+                apply(result.settings);
+                $('warning').classList.remove('show');
+                const health = result.health || { valid: false, errors: [] };
+                $('health').className = `health ${health.valid ? 'ready' : 'warn'}`;
+                $('healthText').textContent = health.valid ? 'Ready' : 'Needs attention';
+                const warnings = [...(health.errors || [])];
+                if (result.loggingWarning) warnings.push(result.loggingWarning);
+                if (warnings.length) { $('warning').textContent = warnings.join(' '); $('warning').classList.add('show'); }
+                if (result.panelError) {
+                    setStatus(`Settings saved, but the panel was not deployed: ${result.panelError}`, 'error');
+                } else if (result.panel) {
+                    setStatus('Verification settings saved and the panel was deployed.', 'success');
                 } else {
-                    const err = await response.json().catch(() => ({}));
-                    showStatus(err.message || err.error || 'Failed to save settings', 'error');
+                    setStatus('Verification settings saved.', 'success');
                 }
-            } catch (error) {
-                console.error('Save error:', error);
-                showStatus('Failed to save settings', 'error');
-            } finally {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="fas fa-save"></i> Save Verification Settings';
-            }
-        });
-
-        function showStatus(message, type) {
-            const msg = document.getElementById('statusMsg');
-            msg.textContent = message;
-            msg.className = `status-message ${type}`;
-            setTimeout(() => msg.className = 'status-message', 5000);
+            } catch (error) { setStatus(error.message, 'error'); } finally { $('save').disabled = false; }
         }
-
-        // Initialize
-        loadRolesAndChannels().then(() => loadSettings());
+        async function postPanel() {
+            $('postPanel').disabled = true; setStatus('Posting panel...');
+            try {
+                const response = await SecureAuth.fetch(`/api/guild/${guildId}/verification/panel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channelId: $('verificationChannel').value }) });
+                const result = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(result.error || 'Could not post verification panel');
+                setStatus('Verification panel is live and up to date.', 'success');
+            } catch (error) { setStatus(error.message, 'error'); } finally { $('postPanel').disabled = false; }
+        }
+        bindBypassPicker('role', 'bypassRolePicker');
+        bindBypassPicker('member', 'bypassUserPicker');
+        renderBypassChips('role');
+        renderBypassChips('member');
+        document.querySelectorAll('input[name="method"]').forEach(input => input.addEventListener('change', syncConditional));
+        ['embedTitle', 'embedDescription', 'buttonLabel'].forEach(id => $(id).addEventListener('input', syncConditional));
+        $('save').addEventListener('click', save); $('postPanel').addEventListener('click', postPanel); load();
     </script>
 </body>
 </html>

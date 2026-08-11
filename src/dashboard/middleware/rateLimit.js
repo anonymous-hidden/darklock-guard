@@ -9,6 +9,8 @@
  * - In-memory rate limit state management
  */
 
+const { resolveGuildEntitlement } = require('../../services/tier-enforcement');
+
 /**
  * Create rate limiting middleware factory
  * @param {Object} options - Configuration options
@@ -43,10 +45,12 @@ function createRateLimitMiddleware(options = {}) {
      * @param {string} userId - User ID for tier lookup
      * @returns {Object} { ok: boolean, error?: string }
      */
-    async function enforceLimits(guildId, feature, userId) {
+    async function enforceLimits(guildId, feature) {
         try {
-            const user = await bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-            const tier = (user && user.is_pro) ? 'pro' : 'free';
+            const entitlement = await resolveGuildEntitlement(bot, guildId);
+            const tier = entitlement.state === 'current' && ['pro', 'enterprise'].includes(entitlement.tier)
+                ? 'pro'
+                : 'free';
             const now = Date.now();
             const key = `${guildId}:${feature}`;
             const c = limitState.counters.get(key) || { lastAt: 0, dayCount: 0, dayStart: now };
@@ -86,7 +90,7 @@ function createRateLimitMiddleware(options = {}) {
             return { ok: true };
         } catch (e) {
             console.error('[RateLimit] Error enforcing limits:', e);
-            return { ok: true }; // Fail open on errors
+            return { ok: false, error: 'Rate limit verification is temporarily unavailable.' };
         }
     }
 
@@ -103,7 +107,7 @@ function createRateLimitMiddleware(options = {}) {
                 return next(); // Let auth middleware handle missing user
             }
             
-            const result = await enforceLimits(guildId, feature, userId);
+            const result = await enforceLimits(guildId, feature);
             if (!result.ok) {
                 return res.status(429).json({ error: result.error });
             }

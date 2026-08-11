@@ -3,7 +3,7 @@ module.exports = {
     async execute(message, bot) {
         // Ignore bot messages and system messages
         if (message.author.bot || message.system) return;
-        
+
         // Handle DM messages (verification first, then tickets)
         if (!message.guild) {
             bot.logger?.info && bot.logger.info(`[Events] DM received from ${message.author.id}: "${(message.content||'').trim()}"`);
@@ -17,11 +17,11 @@ module.exports = {
             }
             return; // Ignore DMs if ticket manager not available
         }
-        
+
         const guildId = message.guildId;
         const userId = message.author.id;
         const channelId = message.channelId;
-        
+
         try {
             // Early verification channel processing (code challenges in guild)
             if (bot.userVerification?.handleGuildChannelMessage) {
@@ -36,7 +36,7 @@ module.exports = {
             // Log the message (if enabled)
             if (config && bot.config.get('logging.logMessages', true)) {
                 await bot.database.run(`
-                    INSERT INTO message_logs 
+                    INSERT INTO message_logs
                     (guild_id, channel_id, message_id, user_id, content, attachments, embeds)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 `, [
@@ -44,7 +44,7 @@ module.exports = {
                     channelId,
                     message.id,
                     userId,
-                    bot.config.get('logging.redactSensitiveContent', true) ? 
+                    bot.config.get('logging.redactSensitiveContent', true) ?
                         redactSensitiveContent(message.content) : message.content,
                     JSON.stringify(message.attachments.map(a => ({ name: a.name, size: a.size, type: a.contentType }))),
                     JSON.stringify(message.embeds.map(e => ({ title: e.title, description: e.description })))
@@ -54,7 +54,12 @@ module.exports = {
             // Security checks
             if (config) {
                 // Anti-spam detection (check both field names for compatibility)
-                if ((config.anti_spam_enabled || config.antispam_enabled) && bot.antiSpam) {
+                const antiSpamEnabledRaw = (config.anti_spam_enabled ?? config.antispam_enabled);
+                const antiSpamEnabled = bot.antiSpam?.isEnabledFlag
+                    ? bot.antiSpam.isEnabledFlag(antiSpamEnabledRaw)
+                    : !!antiSpamEnabledRaw;
+
+                if (antiSpamEnabled && bot.antiSpam) {
                     const spamDetected = await bot.antiSpam.checkMessage(message);
                     if (spamDetected) return; // Message was handled by anti-spam
                 }
@@ -126,7 +131,7 @@ async function handleCommand(message, bot) {
     // This is a simplified command handler
     // In a full implementation, you'd parse slash commands properly
     const content = message.content.toLowerCase();
-    
+
     if (content.includes('help') || content.includes('commands')) {
         const helpEmbed = {
             title: '🛡️ Security Bot Commands',
@@ -163,7 +168,7 @@ async function handleCommand(message, bot) {
 
 function redactSensitiveContent(content) {
     if (!content) return content;
-    
+
     // Redact potential tokens, passwords, etc.
     const sensitivePatterns = [
         /[A-Za-z0-9]{24}\.[A-Za-z0-9]{6}\.[A-Za-z0-9_-]{27}/g, // Discord bot tokens
@@ -175,11 +180,11 @@ function redactSensitiveContent(content) {
     ];
 
     let redacted = content;
-    
+
     for (const pattern of sensitivePatterns) {
         redacted = redacted.replace(pattern, '[REDACTED]');
     }
-    
+
     return redacted;
 }
 
@@ -219,7 +224,7 @@ async function handleXPGain(message, bot) {
             `, [guildId, userId, newXP, newLevel]);
         } else {
             await bot.database.run(`
-                UPDATE user_levels 
+                UPDATE user_levels
                 SET xp = ?, level = ?, total_messages = total_messages + 1, last_xp_gain = datetime('now')
                 WHERE guild_id = ? AND user_id = ?
             `, [newXP, newLevel, guildId, userId]);

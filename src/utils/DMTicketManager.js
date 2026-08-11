@@ -65,13 +65,24 @@ class DMTicketManager {
      */
     async createTicket(userId, guildId, category, subject, description) {
         try {
-            // Check for existing open ticket
-            const existing = await this.getUserOpenTicket(userId, guildId);
-            if (existing) {
-                return { 
-                    success: false, 
-                    message: `You already have an open ticket (#${existing.id}). Please wait for staff to respond or close it first.`,
-                    ticketId: existing.id
+            const config = await this.bot.database.getGuildConfig(guildId).catch(() => ({}));
+            const ticketsEnabled = config?.tickets_enabled === true || config?.tickets_enabled === 1 || config?.tickets_enabled === '1';
+            if (!ticketsEnabled) {
+                return { success: false, message: 'The ticket system is disabled for this server.' };
+            }
+
+            const openTickets = await this.bot.database.all(
+                `SELECT id FROM dm_tickets
+                 WHERE user_id = ? AND guild_id = ? AND status = 'open'
+                 ORDER BY created_at ASC`,
+                [userId, guildId]
+            ).catch(() => []);
+            const maxOpen = Math.min(Math.max(Number(config?.ticket_max_open) || 1, 1), 10);
+            if (openTickets.length >= maxOpen) {
+                return {
+                    success: false,
+                    message: `You already have ${openTickets.length} open ticket${openTickets.length === 1 ? '' : 's'} (limit: ${maxOpen}).`,
+                    ticketId: openTickets[0]?.id
                 };
             }
 

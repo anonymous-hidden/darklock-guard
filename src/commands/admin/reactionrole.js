@@ -216,6 +216,20 @@ module.exports = {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             `, [panelId, interaction.guild.id, type, title, description, mode, channel.id, interaction.user.id]);
 
+            const configResult = interaction.client.bot?.configService
+                ? await interaction.client.bot.configService.update(
+                    interaction.guild.id,
+                    { reaction_roles_enabled: true },
+                    interaction.user.id
+                )
+                : { success: true, config: await interaction.client.database.updateGuildConfig(
+                    interaction.guild.id,
+                    { reaction_roles_enabled: true }
+                ) };
+            if (!configResult.success) {
+                throw new Error(configResult.errors?.[0] || 'Could not enable reaction roles');
+            }
+
             const embed = new EmbedBuilder()
                 .setTitle('✅ Reaction Role Panel Created')
                 .setColor(0x06FFA5)

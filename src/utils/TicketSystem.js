@@ -286,6 +286,18 @@ class TicketSystem {
         });
     }
 
+    // Slash command entrypoint for /ticket create
+    async handleCreate(interaction, reason = '') {
+        const draft = this.setDraft(interaction.guild.id, interaction.user.id, {
+            category: 'general',
+            priority: 'normal'
+        });
+
+        this.cleanupDrafts();
+        const prefillTitle = typeof reason === 'string' ? reason.trim().slice(0, 100) : '';
+        return this.handleCreateContinue(interaction, { draft, prefillTitle });
+    }
+
     async handleCreateSelection(interaction) {
         if (!interaction.isStringSelectMenu()) return;
 
@@ -306,8 +318,9 @@ class TicketSystem {
         return interaction.update(this.buildCreatePrompt(draft));
     }
 
-    async handleCreateContinue(interaction) {
-        const draft = this.getDraft(interaction.guild.id, interaction.user.id);
+    async handleCreateContinue(interaction, options = {}) {
+        const draft = options.draft || this.getDraft(interaction.guild.id, interaction.user.id);
+        const prefillTitle = typeof options.prefillTitle === 'string' ? options.prefillTitle.trim() : '';
 
         const modal = new ModalBuilder()
             .setCustomId('ticket_create_modal')
@@ -320,6 +333,10 @@ class TicketSystem {
             .setRequired(true)
             .setMaxLength(100)
             .setPlaceholder('Short summary of your issue');
+
+        if (prefillTitle) {
+            titleInput.setValue(prefillTitle);
+        }
 
         const descriptionInput = new TextInputBuilder()
             .setCustomId('ticket_desc')
@@ -395,6 +412,10 @@ class TicketSystem {
                 content: '❌ Ticket system is not configured. Ask an admin to run `/ticket setup`.\n**Debug:** No configuration found in database.' 
             });
         }
+
+        if (!(config.tickets_enabled === true || config.tickets_enabled === 1 || config.tickets_enabled === '1')) {
+            return interaction.editReply({ content: 'The ticket system is currently disabled for this server.' });
+        }
         
         if (!config.ticket_staff_role) {
             this.bot.logger?.error(`Missing ticket_staff_role in config for guild ${interaction.guild.id}:`, config);
@@ -410,15 +431,18 @@ class TicketSystem {
             });
         }
 
-        // Check existing open ticket
-        const existing = await this.bot.database.get(
-            `SELECT channel_id FROM active_tickets WHERE guild_id = ? AND user_id = ? AND status = 'open'`,
+        // Enforce the dashboard-configured per-member limit.
+        const openTickets = await this.bot.database.all(
+            `SELECT channel_id FROM active_tickets
+             WHERE guild_id = ? AND user_id = ? AND status = 'open'
+             ORDER BY created_at ASC`,
             [interaction.guild.id, interaction.user.id]
-        );
-        if (existing?.channel_id) {
-            const channel = interaction.guild.channels.cache.get(existing.channel_id);
+        ).catch(() => []);
+        const maxOpen = Math.min(Math.max(Number(config.ticket_max_open) || 1, 1), 10);
+        if (openTickets.length >= maxOpen) {
+            const channel = interaction.guild.channels.cache.get(openTickets[0]?.channel_id);
             return interaction.editReply({
-                content: `❌ You already have an open ticket: ${channel ?? `<#${existing.channel_id}>`}`
+                content: `You already have ${openTickets.length} open ticket${openTickets.length === 1 ? '' : 's'} (limit: ${maxOpen}).${channel ? ` Oldest: ${channel}` : ''}`
             });
         }
 
@@ -832,7 +856,9 @@ class TicketSystem {
         try {
             // Query database
             const config = await this.bot.database.get(
-                `SELECT ticket_channel_id, ticket_staff_role, ticket_manage_role, ticket_category_id, ticket_log_channel, log_channel_id
+                `SELECT tickets_enabled, ticket_channel_id, ticket_staff_role, ticket_manage_role,
+                        ticket_category_id, ticket_log_channel, log_channel_id,
+                        ticket_welcome_message, ticket_max_open
                  FROM guild_configs WHERE guild_id = ?`,
                 [guildId]
             );
@@ -900,6 +926,26 @@ class TicketSystem {
     }
 
     async logAction(guild, config, embed) {
+        if (this.bot.discordLogger) {
+            const payload = typeof embed?.toJSON === 'function' ? embed.toJSON() : (embed?.data || {});
+            const fields = new Map((payload.fields || []).map(field => [field.name, field.value]));
+            const title = String(payload.title || 'Ticket Updated');
+            const actorMention = String(fields.get('Actor') || '').match(/<@(\d{16,20})>/)?.[1] || null;
+            const channelMention = String(fields.get('Channel') || '').match(/<#(\d{16,20})>/)?.[1] || null;
+            const ticketId = String(fields.get('Ticket') || '').replace(/^#/, '') || null;
+            const event = title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+
+            return this.bot.discordLogger.logTicket(guild, {
+                event,
+                title,
+                ticketId,
+                staffId: actorMention,
+                channelId: channelMention,
+                status: event.replace(/^ticket_/, ''),
+                reason: fields.get('Reason') || null
+            });
+        }
+
         const channelId = config?.ticket_log_channel || config?.log_channel_id;
         if (!channelId) return;
 
@@ -948,9 +994,15 @@ class TicketSystem {
     /**
      * Claim a ticket initiated from the dashboard
      */
-    async claimFromDashboard(ticketIdOrId, staffId) {
+    async claimFromDashboard(ticketIdOrId, staffId, guildId) {
         try {
-            const ticket = await this.bot.database.get(`SELECT * FROM active_tickets WHERE ticket_id = ? OR id = ?`, [ticketIdOrId, ticketIdOrId]);
+            if (!guildId) return { ok: false, error: 'Guild context is required' };
+            const ticket = await this.bot.database.get(
+                `SELECT * FROM active_tickets
+                 WHERE guild_id = ? AND (ticket_id = ? OR CAST(id AS TEXT) = ?)
+                 LIMIT 1`,
+                [guildId, ticketIdOrId, ticketIdOrId]
+            );
             if (!ticket) return { ok: false, error: 'Ticket not found' };
 
             const guild = this.bot.client.guilds.cache.get(ticket.guild_id);
@@ -958,7 +1010,11 @@ class TicketSystem {
 
             const config = await this.getConfig(guild.id);
 
-            await this.bot.database.run(`UPDATE active_tickets SET assigned_to = ?, claimed_at = CURRENT_TIMESTAMP WHERE id = ?`, [staffId, ticket.id]);
+            await this.bot.database.run(
+                `UPDATE active_tickets SET assigned_to = ?, claimed_at = CURRENT_TIMESTAMP
+                 WHERE guild_id = ? AND id = ?`,
+                [staffId, guildId, ticket.id]
+            );
 
             const channel = guild.channels.cache.get(ticket.channel_id);
             if (channel && channel.isTextBased && channel.isTextBased()) {
@@ -992,9 +1048,15 @@ class TicketSystem {
     /**
      * Close a ticket initiated from the dashboard
      */
-    async closeFromDashboard(ticketIdOrId, closerId, reason) {
+    async closeFromDashboard(ticketIdOrId, closerId, reason, guildId) {
         try {
-            const ticket = await this.bot.database.get(`SELECT * FROM active_tickets WHERE ticket_id = ? OR id = ?`, [ticketIdOrId, ticketIdOrId]);
+            if (!guildId) return { ok: false, error: 'Guild context is required' };
+            const ticket = await this.bot.database.get(
+                `SELECT * FROM active_tickets
+                 WHERE guild_id = ? AND (ticket_id = ? OR CAST(id AS TEXT) = ?)
+                 LIMIT 1`,
+                [guildId, ticketIdOrId, ticketIdOrId]
+            );
             if (!ticket) return { ok: false, error: 'Ticket not found' };
 
             const guild = this.bot.client.guilds.cache.get(ticket.guild_id);
@@ -1002,8 +1064,16 @@ class TicketSystem {
 
             const channel = guild.channels.cache.get(ticket.channel_id);
 
-            await this.bot.database.run(`UPDATE active_tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP, closed_by = ? WHERE id = ?`, [closerId, ticket.id]);
-            await this.bot.database.run(`UPDATE tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP WHERE id = ?`, [ticket.id]);
+            await this.bot.database.run(
+                `UPDATE active_tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP, closed_by = ?
+                 WHERE guild_id = ? AND id = ?`,
+                [closerId, guildId, ticket.id]
+            );
+            await this.bot.database.run(
+                `UPDATE tickets SET status = 'closed', closed_at = CURRENT_TIMESTAMP
+                 WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)`,
+                [guildId, String(ticket.id), String(ticket.ticket_id || ticketIdOrId)]
+            );
 
             // Build transcript and persist
             let transcript = { logs: [], count: 0 };
@@ -1059,9 +1129,15 @@ class TicketSystem {
     /**
      * Reply to a ticket initiated from the dashboard
      */
-    async replyFromDashboard(ticketIdOrId, senderId, messageContent) {
+    async replyFromDashboard(ticketIdOrId, senderId, messageContent, guildId) {
         try {
-            const ticket = await this.bot.database.get(`SELECT * FROM active_tickets WHERE ticket_id = ? OR id = ?`, [ticketIdOrId, ticketIdOrId]);
+            if (!guildId) return { ok: false, error: 'Guild context is required' };
+            const ticket = await this.bot.database.get(
+                `SELECT * FROM active_tickets
+                 WHERE guild_id = ? AND (ticket_id = ? OR CAST(id AS TEXT) = ?)
+                 LIMIT 1`,
+                [guildId, ticketIdOrId, ticketIdOrId]
+            );
             if (!ticket) return { ok: false, error: 'Ticket not found' };
 
             const guild = this.bot.client.guilds.cache.get(ticket.guild_id);

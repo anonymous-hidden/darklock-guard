@@ -14,7 +14,7 @@
     <meta property="og:url" content="https://darklock.net/site/">
     <meta name="twitter:card" content="summary">
     <link rel="icon" type="image/png" href="images/darklock-logo.png">
-    <link rel="stylesheet" href="css/site.css?v=20260802">
+    <link rel="stylesheet" href="css/site.css?v=20260803b">
 </head>
 <body class="public-home">
     <a class="skip-link" href="#main">Skip to content</a>
@@ -46,60 +46,28 @@
         <section class="hero public-hero">
             <div class="container hero-grid">
                 <div class="hero-copy reveal">
-                    <span class="eyebrow">Discord security and moderation</span>
-                    <h1>Protect your Discord server without making moderation harder.</h1>
-                    <p class="lede">Darklock helps server owners stop raids, manage moderation, verify members, review incidents, and control settings from one dashboard.</p>
+                    <span class="eyebrow" data-i18n="publicContent.site.heroEyebrow">Discord security and moderation</span>
+                    <h1 data-i18n="publicContent.site.heroTitle">Protect your Discord server without making moderation harder.</h1>
+                    <p class="lede" data-i18n="publicContent.site.heroLede">Darklock helps server owners stop raids, manage moderation, verify members, review incidents, and control settings from one dashboard.</p>
                     <div class="hero-actions">
-                        <a href="/invite" class="btn btn-primary btn-lg js-invite">Add Darklock</a>
-                        <a href="/dashboard" class="btn btn-ghost btn-lg">Open Dashboard</a>
+                        <a href="/invite" class="btn btn-primary btn-lg js-invite" data-i18n="publicContent.site.addDarklock">Add Darklock</a>
+                        <a href="/dashboard" class="btn btn-ghost btn-lg" data-i18n="publicContent.site.openDashboard">Open Dashboard</a>
                     </div>
                     <ul class="hero-notes" aria-label="Darklock highlights">
-                        <li>Reviewable enforcement</li>
-                        <li>Per server controls</li>
-                        <li>Clear audit history</li>
+                        <li data-i18n="publicContent.site.note1">Reviewable enforcement</li>
+                        <li data-i18n="publicContent.site.note2">Per server controls</li>
+                        <li data-i18n="publicContent.site.note3">Clear audit history</li>
                     </ul>
-                </div>
-
-                <div class="hero-visual reveal">
-                    <div class="product-frame moderation-frame" role="img" aria-label="Darklock moderation dashboard showing a contained raid incident">
-                        <div class="frame-top">
-                            <span class="frame-brand"><img src="images/darklock-logo.png" alt="">Darklock Control</span>
-                            <span class="status-label status-protected"><i></i>Protected</span>
-                        </div>
-                        <div class="incident-layout">
-                            <aside class="mock-sidebar" aria-hidden="true">
-                                <span class="mock-nav active">Overview</span>
-                                <span class="mock-nav">Protection</span>
-                                <span class="mock-nav">Moderation</span>
-                                <span class="mock-nav">Verification</span>
-                                <span class="mock-nav">Audit history</span>
-                            </aside>
-                            <div class="incident-content">
-                                <div class="incident-heading">
-                                    <div><small>ACTIVE INCIDENT</small><strong>Raid contained</strong></div>
-                                    <span class="severity">High risk</span>
-                                </div>
-                                <p>Thirty one accounts joined in nine seconds. New accounts were moved into quarantine for staff review.</p>
-                                <dl class="incident-facts">
-                                    <div><dt>Case ID</dt><dd>1487</dd></div>
-                                    <div><dt>Action</dt><dd>Quarantine</dd></div>
-                                    <div><dt>Source</dt><dd>Join protection</dd></div>
-                                    <div><dt>Status</dt><dd>Awaiting review</dd></div>
-                                </dl>
-                                <div class="mock-actions" aria-hidden="true"><span class="mock-primary">Review incident</span><span>Keep quarantine</span></div>
-                            </div>
-                        </div>
-                    </div>
                 </div>
             </div>
         </section>
 
         <section class="proof-strip" aria-label="Product scope">
             <div class="container proof-list">
-                <span>Raid and spam protection</span>
-                <span>Moderation and logging</span>
-                <span>Verification and member safety</span>
-                <span>Tickets and appeals</span>
+                <span data-i18n="publicContent.site.proof1">Raid and spam protection</span>
+                <span data-i18n="publicContent.site.proof2">Moderation and logging</span>
+                <span data-i18n="publicContent.site.proof3">Verification and member safety</span>
+                <span data-i18n="publicContent.site.proof4">Tickets and appeals</span>
             </div>
         </section>
 
@@ -247,13 +215,13 @@
     <footer class="footer">
         <div class="container">
             <div class="footer-grid">
-                <div><a href="/site/" class="footer-brand"><img src="images/darklock-logo.png" alt="">Darklock</a><p class="footer-tagline">Security and moderation tools for Discord communities.</p></div>
-                <div class="footer-col"><h4>Product</h4><ul><li><a href="/site/features">Features</a></li><li><a href="/site/pricing">Pricing</a></li><li><a href="/invite" class="js-invite">Add Darklock</a></li><li><a href="/dashboard">Dashboard</a></li></ul></div>
-                <div class="footer-col"><h4>Platform</h4><ul><li><a href="/platform">Platform home</a></li><li><a href="/platform/ridgeline">Ridgeline</a></li><li><a href="/platform/status">Status</a></li><li><a href="/platform/downloads">Downloads</a></li></ul></div>
-                <div class="footer-col"><h4>Help</h4><ul><li><a href="/site/docs">Documentation</a></li><li><a href="/site/support">Support</a></li><li><a href="/site/bug-reports">Report a bug</a></li></ul></div>
-                <div class="footer-col"><h4>Legal</h4><ul><li><a href="/site/privacy">Privacy</a></li><li><a href="/site/terms">Terms</a></li><li><a href="/site/security">Security</a></li></ul></div>
+                <div><a href="/site/" class="footer-brand"><img src="images/darklock-logo.png" alt="">Darklock</a><p class="footer-tagline" data-i18n="publicContent.site.footerTagline">Security and moderation tools for Discord communities.</p></div>
+                <div class="footer-col"><h3 data-i18n="publicContent.site.footerProductHeading">Product</h3><ul><li><a href="/site/features" data-i18n="publicNav.features">Features</a></li><li><a href="/site/pricing" data-i18n="publicNav.pricing">Pricing</a></li><li><a href="/invite" class="js-invite" data-i18n="publicNav.addDarklock">Add Darklock</a></li><li><a href="/dashboard" data-i18n="publicNav.dashboard">Dashboard</a></li></ul></div>
+                <div class="footer-col"><h3 data-i18n="publicContent.site.footerPlatformHeading">Platform</h3><ul><li><a href="/platform" data-i18n="publicContent.site.footerPlatformHome">Platform home</a></li><li><a href="/platform/ridgeline" data-i18n="publicNav.ridgeline">Ridgeline</a></li><li><a href="/platform/status" data-i18n="publicNav.status">Status</a></li><li><a href="/platform/downloads" data-i18n="publicContent.site.footerDownloads">Downloads</a></li></ul></div>
+                <div class="footer-col"><h3 data-i18n="publicContent.site.footerHelpHeading">Help</h3><ul><li><a href="/site/docs" data-i18n="publicContent.site.footerDocumentation">Documentation</a></li><li><a href="/site/support" data-i18n="publicNav.support">Support</a></li><li><a href="/site/bug-reports" data-i18n="publicContent.site.footerReportBug">Report a bug</a></li></ul></div>
+                <div class="footer-col"><h3 data-i18n="publicContent.site.footerLegalHeading">Legal</h3><ul><li><a href="/site/privacy" data-i18n="publicContent.site.footerPrivacy">Privacy</a></li><li><a href="/site/terms" data-i18n="publicContent.site.footerTerms">Terms</a></li><li><a href="/site/security" data-i18n="publicNav.security">Security</a></li></ul></div>
             </div>
-            <div class="footer-bottom"><span>&copy; <span id="siteYear"></span> Darklock</span><span>Discord is a trademark of Discord Inc. Darklock is not affiliated with Discord Inc.</span></div>
+            <div class="footer-bottom"><span>&copy; <span id="siteYear"></span> Darklock</span><span data-i18n="publicContent.site.footerTrademark">Discord is a trademark of Discord Inc. Darklock is not affiliated with Discord Inc.</span></div>
         </div>
     </footer>
 

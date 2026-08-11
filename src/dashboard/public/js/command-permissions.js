@@ -1,47 +1,103 @@
 (function(){
   'use strict';
 
-  async function apiFetch(url, opts = {}){
-    opts.headers = opts.headers || {};
-    opts.headers['Content-Type'] = 'application/json';
+  function resolveGuildId(){
+    const params = new URLSearchParams(window.location.search);
+    const candidates = [
+      params.get('guildId'),
+      params.get('guild'),
+      window.selectedGuildId
+    ];
+
     try {
-      const res = await fetch(url, opts);
-      return await res.json();
+      candidates.push(
+        localStorage.getItem('selectedGuildId'),
+        localStorage.getItem('selectedGuild')
+      );
     } catch (e) {
-      console.error('API fetch error', e);
-      return { success: false, error: e.message };
+      // Storage can be unavailable in privacy-restricted browser contexts.
     }
+
+    const guildId = candidates.find(value => typeof value === 'string' && value.trim());
+    return guildId ? guildId.trim() : null;
+  }
+
+  async function apiFetch(url, opts = {}){
+    const headers = { ...(opts.headers || {}) };
+    if (opts.body != null && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    let res;
+    try {
+      res = await fetch(url, { credentials: 'include', ...opts, headers });
+    } catch (error) {
+      throw new Error(`Network request failed: ${error.message}`);
+    }
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (error) {
+      if (res.ok) throw new Error('The server returned an invalid response');
+    }
+
+    if (!res.ok || data?.success === false || data?.ok === false || data?.error) {
+      throw new Error(data?.error || data?.message || `Request failed (${res.status})`);
+    }
+
+    return data;
   }
 
   async function init(){
-    const guildId = new URLSearchParams(window.location.search).get('guildId') || null;
+    const guildId = resolveGuildId();
     const area = document.getElementById('permissions-area');
     const saveBtn = document.getElementById('saveBtn');
     const searchInput = document.getElementById('commandSearch');
     const showLegacyToggle = document.getElementById('showLegacyCommands');
     const hiddenLegacyHint = document.getElementById('hiddenLegacyHint');
+
+    function showError(message){
+      const error = document.createElement('div');
+      error.className = 'error';
+      error.setAttribute('role', 'alert');
+      error.textContent = message;
+      area.replaceChildren(error);
+    }
+
+    saveBtn.disabled = true;
+
     if (!guildId) {
-      area.innerHTML = '<div class="error">guildId missing in URL (use ?guildId=).</div>';
-      saveBtn.disabled = true;
+      showError('Select a server first, or open this page with ?guildId= or ?guild=.');
       return;
     }
 
     area.innerHTML = '<div id="loading">Loading commands and roles…</div>';
+    area.setAttribute('aria-busy', 'true');
 
-    const [cmdRes, rolesRes, permRes] = await Promise.all([
-      apiFetch(`/api/guilds/${encodeURIComponent(guildId)}/commands`),
-      apiFetch('/api/roles?guildId=' + encodeURIComponent(guildId)),
-      apiFetch(`/api/guilds/${encodeURIComponent(guildId)}/permissions`)
-    ]);
+    let cmdRes;
+    let rolesRes;
+    let permRes;
+    try {
+      [cmdRes, rolesRes, permRes] = await Promise.all([
+        apiFetch(`/api/guilds/${encodeURIComponent(guildId)}/commands`),
+        apiFetch('/api/roles?guildId=' + encodeURIComponent(guildId)),
+        apiFetch(`/api/guilds/${encodeURIComponent(guildId)}/permissions`)
+      ]);
 
-    if (!cmdRes || !cmdRes.commands) {
-      area.innerHTML = '<div class="error">Failed to load commands</div>';
+      if (!Array.isArray(cmdRes?.commands)) throw new Error('Commands response is unavailable');
+      if (!Array.isArray(rolesRes?.roles)) throw new Error('Roles response is unavailable');
+      if (!Array.isArray(permRes?.entries)) throw new Error('Permissions response is unavailable');
+    } catch (error) {
+      showError(`Failed to load command permissions: ${error.message}`);
       return;
+    } finally {
+      area.removeAttribute('aria-busy');
     }
 
     const commands = cmdRes.commands;
-    const roles = (rolesRes && rolesRes.roles) || [];
-    const entries = (permRes && permRes.entries) || [];
+    const roles = rolesRes.roles;
+    const entries = permRes.entries;
 
     // Build quick lookup for existing permissions
     const permMap = {};
@@ -52,7 +108,7 @@
     const selectedRolesByCommand = new Map();
     commands.forEach(cmd => {
       const key = `command:${cmd.name}`;
-      selectedRolesByCommand.set(cmd.name, new Set(permMap[key] || []));
+      selectedRolesByCommand.set(cmd.name, new Set((permMap[key] || []).map(String)));
     });
 
     function commandMatchesSearch(cmd, query) {
@@ -92,51 +148,66 @@
       const table = document.createElement('div');
       table.className = 'permissions-table';
 
-      visibleCommands.forEach(cmd => {
+      visibleCommands.forEach((cmd, commandIndex) => {
         const row = document.createElement('div');
         row.className = 'permission-row';
         if (cmd.legacy) row.classList.add('permission-row-legacy');
 
         const label = document.createElement('div');
         label.className = 'permission-label';
+        label.id = `permission-label-${commandIndex}`;
 
-        let legacyMeta = '';
-        if (cmd.legacy && cmd.movedTo) {
-          legacyMeta = `<div class="legacy-meta">Moved to ${cmd.movedTo}</div>`;
-        } else if (cmd.legacy) {
-          legacyMeta = '<div class="legacy-meta">Legacy command alias</div>';
+        const name = document.createElement('strong');
+        name.textContent = cmd.name;
+        label.appendChild(name);
+
+        if (cmd.legacy) {
+          const badge = document.createElement('span');
+          badge.className = 'legacy-badge';
+          badge.textContent = 'Legacy';
+          name.append(' ', badge);
         }
 
-        label.innerHTML = `<strong>${cmd.name}${cmd.legacy ? ' <span class="legacy-badge">Legacy</span>' : ''}</strong><div class="muted">${cmd.description || ''}</div>${legacyMeta}`;
+        const description = document.createElement('div');
+        description.className = 'muted';
+        description.textContent = cmd.description || '';
+        label.appendChild(description);
+
+        if (cmd.legacy) {
+          const legacyMeta = document.createElement('div');
+          legacyMeta.className = 'legacy-meta';
+          legacyMeta.textContent = cmd.movedTo ? `Moved to ${cmd.movedTo}` : 'Legacy command alias';
+          label.appendChild(legacyMeta);
+        }
 
         const controls = document.createElement('div');
         controls.className = 'permission-controls';
+        controls.setAttribute('role', 'group');
+        controls.setAttribute('aria-labelledby', label.id);
 
         const selected = selectedRolesByCommand.get(cmd.name) || new Set();
 
-        roles.forEach(r => {
-          const id = `chk_${cmd.name}_${r.id}`;
+        roles.forEach((r, roleIndex) => {
+          const roleId = String(r.id);
+          const id = `permission-${commandIndex}-role-${roleIndex}`;
           const wrapper = document.createElement('label');
-          wrapper.style.marginRight = '8px';
-          wrapper.style.display = 'inline-flex';
-          wrapper.style.alignItems = 'center';
+          wrapper.className = 'permission-role';
 
           const cb = document.createElement('input');
           cb.type = 'checkbox';
           cb.id = id;
-          cb.dataset.roleId = r.id;
+          cb.dataset.roleId = roleId;
           cb.dataset.command = cmd.name;
-          cb.checked = selected.has(r.id);
+          cb.checked = selected.has(roleId);
           cb.addEventListener('change', () => {
             const current = selectedRolesByCommand.get(cmd.name) || new Set();
-            if (cb.checked) current.add(r.id);
-            else current.delete(r.id);
+            if (cb.checked) current.add(roleId);
+            else current.delete(roleId);
             selectedRolesByCommand.set(cmd.name, current);
           });
 
           const span = document.createElement('span');
-          span.textContent = r.name;
-          span.style.marginLeft = '6px';
+          span.textContent = r.name || roleId;
 
           wrapper.appendChild(cb);
           wrapper.appendChild(span);
@@ -147,6 +218,13 @@
         row.appendChild(controls);
         table.appendChild(row);
       });
+
+      if (!visibleCommands.length) {
+        const empty = document.createElement('div');
+        empty.className = 'permissions-empty';
+        empty.textContent = 'No commands match the current filters.';
+        table.appendChild(empty);
+      }
 
       area.innerHTML = '';
       area.appendChild(table);
@@ -161,9 +239,12 @@
       showLegacyToggle.addEventListener('change', renderCommands);
     }
 
+    saveBtn.disabled = false;
+
     saveBtn.addEventListener('click', async () => {
       saveBtn.disabled = true;
       saveBtn.textContent = 'Saving…';
+      saveBtn.setAttribute('aria-busy', 'true');
 
       // Build payload group by command
       const payloads = commands.map(cmd => ({
@@ -181,10 +262,11 @@
         }
         alert('Permissions saved');
       } catch (e) {
-        alert('Failed to save permissions');
+        alert(`Failed to save permissions: ${e.message}`);
       } finally {
         saveBtn.disabled = false;
         saveBtn.textContent = 'Save Permissions';
+        saveBtn.removeAttribute('aria-busy');
       }
     });
   }

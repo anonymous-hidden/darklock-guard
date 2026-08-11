@@ -12,15 +12,14 @@
 
 const db = require('./database');
 const crypto = require('crypto');
+const {
+    getLegacyRbacPermissionDefinitions,
+    getLegacyRbacRoles
+} = require('../../src/core/capabilities');
 
-// Role hierarchy levels (higher = more power)
-const ROLE_LEVELS = {
-    owner: 100,
-    'co-owner': 90,
-    admin: 70,
-    moderator: 50,
-    helper: 30
-};
+// Compatibility names are retained for the legacy schema, but their levels
+// come from the canonical capability registry.
+const ROLE_LEVELS = getLegacyRbacRoles();
 
 const ROLE_NAMES = Object.keys(ROLE_LEVELS);
 
@@ -299,13 +298,20 @@ async function initializeRBACTables() {
  * Seed default roles
  */
 async function seedDefaultRoles() {
-    const defaultRoles = [
-        { name: 'owner', rank_level: 100, description: 'Full system access, cannot be demoted', color: '#dc2626', is_system: 1 },
-        { name: 'co-owner', rank_level: 90, description: 'Nearly full access, manages admins', color: '#ea580c', is_system: 1 },
-        { name: 'admin', rank_level: 70, description: 'Manages services and configurations', color: '#7c3aed', is_system: 1 },
-        { name: 'moderator', rank_level: 50, description: 'Operational management tools', color: '#2563eb', is_system: 1 },
-        { name: 'helper', rank_level: 30, description: 'Limited operational access', color: '#059669', is_system: 1 }
-    ];
+    const metadata = {
+        owner: { description: 'Full system access, cannot be demoted', color: '#dc2626' },
+        'co-owner': { description: 'Nearly full access, manages admins', color: '#ea580c' },
+        admin: { description: 'Manages services and configurations', color: '#7c3aed' },
+        moderator: { description: 'Operational management tools', color: '#2563eb' },
+        helper: { description: 'Limited operational access', color: '#059669' }
+    };
+    const defaultRoles = Object.entries(ROLE_LEVELS).map(([name, rank_level]) => ({
+        name,
+        rank_level,
+        description: metadata[name].description,
+        color: metadata[name].color,
+        is_system: 1
+    }));
 
     for (const role of defaultRoles) {
         const existing = await db.get(`SELECT id FROM roles WHERE name = ?`, [role.name]);
@@ -322,77 +328,7 @@ async function seedDefaultRoles() {
  * Seed default permissions
  */
 async function seedDefaultPermissions() {
-    const permissions = [
-        // Overview
-        { key: 'dashboard.view', category: 'overview', description: 'View dashboard overview' },
-        { key: 'dashboard.health', category: 'overview', description: 'View system health' },
-        { key: 'dashboard.quick_actions', category: 'overview', description: 'Use quick actions', min_role_level: 50 },
-        
-        // Status & Monitoring
-        { key: 'status.view', category: 'monitoring', description: 'View service status' },
-        { key: 'status.detailed', category: 'monitoring', description: 'View detailed metrics', min_role_level: 50 },
-        
-        // Maintenance
-        { key: 'maintenance.view', category: 'maintenance', description: 'View maintenance status' },
-        { key: 'maintenance.toggle', category: 'maintenance', description: 'Toggle maintenance mode', min_role_level: 70, is_dangerous: 1 },
-        { key: 'maintenance.schedule', category: 'maintenance', description: 'Schedule maintenance', min_role_level: 70 },
-        
-        // Users & Roles (OWNER/CO-OWNER ONLY)
-        { key: 'users.view', category: 'users', description: 'View admin users', min_role_level: 90 },
-        { key: 'users.invite', category: 'users', description: 'Invite new admins', min_role_level: 90, is_dangerous: 1 },
-        { key: 'users.edit', category: 'users', description: 'Edit admin users', min_role_level: 90, is_dangerous: 1 },
-        { key: 'users.suspend', category: 'users', description: 'Suspend admin users', min_role_level: 90, is_dangerous: 1 },
-        { key: 'users.delete', category: 'users', description: 'Delete admin users', min_role_level: 100, is_dangerous: 1 },
-        
-        // Permissions (OWNER/CO-OWNER ONLY)
-        { key: 'permissions.view', category: 'permissions', description: 'View permission settings', min_role_level: 90 },
-        { key: 'permissions.edit', category: 'permissions', description: 'Edit role permissions', min_role_level: 90, is_dangerous: 1 },
-        
-        // Discord Bot
-        { key: 'bot.view', category: 'bot', description: 'View bot status' },
-        { key: 'bot.config', category: 'bot', description: 'Configure bot settings', min_role_level: 70 },
-        { key: 'bot.commands', category: 'bot', description: 'Manage bot commands', min_role_level: 70 },
-        { key: 'bot.shards', category: 'bot', description: 'Manage bot shards', min_role_level: 90, is_dangerous: 1 },
-        { key: 'bot.restart', category: 'bot', description: 'Restart bot', min_role_level: 90, is_dangerous: 1 },
-        { key: 'bot.lockdown', category: 'bot', description: 'Emergency lockdown', min_role_level: 90, is_dangerous: 1 },
-        
-        // Platform Control
-        { key: 'platform.view', category: 'platform', description: 'View platform status' },
-        { key: 'platform.features', category: 'platform', description: 'Manage feature flags', min_role_level: 70 },
-        { key: 'platform.announcements', category: 'platform', description: 'Manage announcements', min_role_level: 70 },
-        { key: 'platform.cache', category: 'platform', description: 'Purge cache', min_role_level: 70 },
-        { key: 'platform.deploy', category: 'platform', description: 'View deploy info', min_role_level: 50 },
-        
-        // Logs
-        { key: 'logs.view', category: 'logs', description: 'View logs' },
-        { key: 'logs.export', category: 'logs', description: 'Export logs', min_role_level: 70 },
-        { key: 'logs.live', category: 'logs', description: 'View live logs', min_role_level: 50 },
-        
-        // Audit Trail
-        { key: 'audit.view', category: 'audit', description: 'View audit trail' },
-        { key: 'audit.detailed', category: 'audit', description: 'View detailed audit', min_role_level: 70 },
-        { key: 'audit.export', category: 'audit', description: 'Export audit logs', min_role_level: 90 },
-        
-        // Security Center
-        { key: 'security.view', category: 'security', description: 'View security overview' },
-        { key: 'security.events', category: 'security', description: 'View security events', min_role_level: 70 },
-        { key: 'security.sessions', category: 'security', description: 'Manage sessions', min_role_level: 90, is_dangerous: 1 },
-        { key: 'security.secrets', category: 'security', description: 'View secrets status', min_role_level: 90 },
-        
-        // Integrations
-        { key: 'integrations.view', category: 'integrations', description: 'View integrations' },
-        { key: 'integrations.webhooks', category: 'integrations', description: 'Manage webhooks', min_role_level: 70 },
-        { key: 'integrations.api_keys', category: 'integrations', description: 'Manage API keys', min_role_level: 90, is_dangerous: 1 },
-        
-        // Settings
-        { key: 'settings.view', category: 'settings', description: 'View settings' },
-        { key: 'settings.edit', category: 'settings', description: 'Edit settings', min_role_level: 70 },
-        { key: 'settings.branding', category: 'settings', description: 'Edit branding', min_role_level: 70 },
-        
-        // Services
-        { key: 'services.restart', category: 'services', description: 'Restart services', min_role_level: 90, is_dangerous: 1 },
-        { key: 'services.config', category: 'services', description: 'Configure services', min_role_level: 70 }
-    ];
+    const permissions = getLegacyRbacPermissionDefinitions();
 
     for (const perm of permissions) {
         const existing = await db.get(`SELECT id FROM permissions WHERE key = ?`, [perm.key]);

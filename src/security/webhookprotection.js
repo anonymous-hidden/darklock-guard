@@ -4,6 +4,7 @@
  */
 
 const { EmbedBuilder, AuditLogEvent } = require('discord.js');
+const { getEntitlementService } = require('../services/entitlements');
 
 class WebhookProtection {
     constructor(bot) {
@@ -11,6 +12,17 @@ class WebhookProtection {
         this.db = bot.database.db;
         this.webhookActivity = new Map(); // Track webhook message rates
         this.webhookCache = new Map(); // Cache guild webhooks
+    }
+
+    async hasProtectionEntitlement(guildId) {
+        try {
+            const entitlement = await getEntitlementService(this.bot).guildHasTier(guildId, 'pro');
+            if (entitlement.state === 'unavailable') return true;
+            return entitlement.state === 'current' && entitlement.allowed === true;
+        } catch (error) {
+            this.bot?.logger?.warn?.('[WebhookProtection] Billing state unavailable; preserving enabled protection.');
+            return true;
+        }
     }
 
     async initialize() {
@@ -205,6 +217,8 @@ class WebhookProtection {
         const config = await this.getConfig(message.guildId);
         if (!config?.enabled) return { allowed: true };
 
+        if (!await this.hasProtectionEntitlement(message.guildId)) return { allowed: true };
+
         // Check whitelist
         const whitelisted = await this.isWhitelisted(message.guildId, message.webhookId);
         if (whitelisted) return { allowed: true };
@@ -241,6 +255,11 @@ class WebhookProtection {
 
             if (config.auto_delete_spam) {
                 try {
+                    this.bot.discordLogger?.markMessageRemoval(message, {
+                        event: 'webhook_spam_message_deleted',
+                        title: 'Webhook Spam Message Removed',
+                        module: 'Webhook Protection'
+                    });
                     await message.delete();
                     return { allowed: false, action: 'deleted', reason: 'Rate limit exceeded' };
                 } catch (error) {
@@ -258,6 +277,7 @@ class WebhookProtection {
     async handleWebhookCreate(webhook) {
         const config = await this.getConfig(webhook.guildId);
         if (!config?.enabled) return;
+        if (!await this.hasProtectionEntitlement(webhook.guildId)) return;
 
         await this.logActivity(webhook.guildId, {
             webhookId: webhook.id,
@@ -276,6 +296,7 @@ class WebhookProtection {
     async handleWebhookDelete(webhook) {
         const config = await this.getConfig(webhook.guildId);
         if (!config?.enabled) return;
+        if (!await this.hasProtectionEntitlement(webhook.guildId)) return;
 
         await this.logActivity(webhook.guildId, {
             webhookId: webhook.id,
@@ -293,6 +314,7 @@ class WebhookProtection {
     async handleWebhookUpdate(channel) {
         const config = await this.getConfig(channel.guildId);
         if (!config?.enabled) return;
+        if (!await this.hasProtectionEntitlement(channel.guildId)) return;
 
         await this.logActivity(channel.guildId, {
             channelId: channel.id,
@@ -332,6 +354,22 @@ class WebhookProtection {
 
     // Send log notification
     async sendLogNotification(guild, config, action, webhook) {
+        if (this.bot.discordLogger) {
+            const settings = await this.bot.discordLogger.getSettings(guild.id);
+            const embed = this.bot.discordLogger._buildEmbed('webhook', {
+                title: action === 'rate_limit' ? 'Webhook Protection Triggered' : `Webhook ${action}`,
+                fields: [
+                    { name: 'Webhook', value: `${webhook.name || 'Unknown'}\n\`${webhook.id || 'Unknown'}\``, inline: true },
+                    webhook.channelId ? { name: 'Channel', value: `<#${webhook.channelId}>`, inline: true } : null,
+                    { name: 'Action', value: action === 'rate_limit' ? 'Messages deleted' : action, inline: true }
+                ]
+            }, settings);
+            return this.bot.discordLogger._send(guild, 'webhook', embed, {
+                settings,
+                eventKey: `webhook_${action}`,
+                dedupeKey: `${guild.id}:webhook-protection:${action}:${webhook.id || ''}`
+            });
+        }
         if (!config.log_channel_id) return;
 
         const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);
@@ -396,6 +434,12 @@ class WebhookProtection {
     // Delete a webhook
     async deleteWebhook(guild, webhookId, reason = 'Deleted by webhook protection') {
         try {
+            const config = await this.getConfig(guild.id);
+            if (!config?.enabled) return { success: false, error: 'Webhook protection is disabled' };
+            if (!await this.hasProtectionEntitlement(guild.id)) {
+                return { success: false, error: 'Webhook protection is unavailable' };
+            }
+
             const webhooks = await guild.fetchWebhooks();
             const webhook = webhooks.get(webhookId);
             

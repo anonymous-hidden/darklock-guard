@@ -193,7 +193,7 @@ module.exports = {
                 c => c.name === 'mod-logs' || c.name === 'audit-logs'
             );
 
-            if (logChannel) {
+            if (!bot.discordLogger && logChannel) {
                 try {
                     const logEmbed = new EmbedBuilder()
                         .setTitle('🦵 Member Kicked')

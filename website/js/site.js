@@ -4,12 +4,13 @@
 
     var supportedLanguages = [
         { code: 'en', label: 'English' },
-        { code: 'es', label: 'Espanol' },
-        { code: 'fr', label: 'Francais' },
+        { code: 'es', label: 'Español' },
+        { code: 'fr', label: 'Français' },
         { code: 'de', label: 'Deutsch' },
-        { code: 'pt', label: 'Portugues' }
+        { code: 'pt', label: 'Português' }
     ];
     var languageStorageKey = 'darklock-public-language';
+    var activeTranslations = null;
 
     document.querySelectorAll('.js-invite').forEach(function (link) {
         link.setAttribute('href', '/invite');
@@ -26,15 +27,18 @@
 
     function setMenu(open) {
         if (!toggle || !links) return;
+        var wasOpen = toggle.getAttribute('aria-expanded') === 'true';
         links.classList.toggle('open', open);
         toggle.setAttribute('aria-expanded', String(open));
-        toggle.setAttribute('aria-label', open ? 'Close navigation menu' : 'Open navigation menu');
+        toggle.setAttribute('aria-label', open
+            ? localizedText('publicContent.accessibility.closeNavigation', 'Close navigation menu')
+            : localizedText('publicContent.accessibility.openNavigation', 'Open navigation menu'));
         document.body.classList.toggle('nav-open', open && isMobileNav());
         if (open) {
             lastFocused = document.activeElement;
             var first = links.querySelector('a, button');
             if (first) first.focus();
-        } else if (lastFocused && typeof lastFocused.focus === 'function') {
+        } else if (wasOpen && lastFocused && typeof lastFocused.focus === 'function') {
             lastFocused.focus();
         }
     }
@@ -88,7 +92,13 @@
         }, object);
     }
 
+    function localizedText(key, fallback) {
+        var value = activeTranslations ? getNested(activeTranslations, key) : null;
+        return typeof value === 'string' && value.trim() ? value : fallback;
+    }
+
     function applyPublicNavigation(translations) {
+        activeTranslations = translations;
         var routeKeys = {
             '/site/features': 'features',
             '/site/security': 'security',
@@ -108,6 +118,22 @@
         document.querySelectorAll('[data-public-i18n]').forEach(function (element) {
             var value = getNested(translations, 'publicNav.' + element.getAttribute('data-public-i18n'));
             if (typeof value === 'string' && value.trim()) element.textContent = value;
+        });
+        document.querySelectorAll('[data-i18n]').forEach(function (element) {
+            var value = getNested(translations, element.getAttribute('data-i18n'));
+            if (typeof value === 'string' && value.trim()) element.textContent = value;
+        });
+        document.querySelectorAll('[data-i18n-content]').forEach(function (element) {
+            var value = getNested(translations, element.getAttribute('data-i18n-content'));
+            if (typeof value === 'string' && value.trim()) element.setAttribute('content', value);
+        });
+        document.querySelectorAll('[data-i18n-aria-label]').forEach(function (element) {
+            var value = getNested(translations, element.getAttribute('data-i18n-aria-label'));
+            if (typeof value === 'string' && value.trim()) element.setAttribute('aria-label', value);
+        });
+        document.querySelectorAll('[data-i18n-placeholder]').forEach(function (element) {
+            var value = getNested(translations, element.getAttribute('data-i18n-placeholder'));
+            if (typeof value === 'string' && value.trim()) element.setAttribute('placeholder', value);
         });
     }
 
@@ -146,9 +172,12 @@
         var trigger = document.createElement('button');
         trigger.type = 'button';
         trigger.className = 'language-trigger';
+        trigger.id = 'public-language-trigger';
         trigger.setAttribute('aria-haspopup', 'menu');
         trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-controls', 'public-language-menu');
         trigger.setAttribute('aria-label', 'Choose language');
+        trigger.setAttribute('data-i18n-aria-label', 'publicContent.accessibility.chooseLanguage');
 
         var globe = document.createElement('span');
         globe.className = 'globe';
@@ -160,7 +189,9 @@
 
         var menu = document.createElement('div');
         menu.className = 'language-menu';
+        menu.id = 'public-language-menu';
         menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-labelledby', trigger.id);
         menu.hidden = true;
 
         function closeLanguageMenu(restoreFocus) {
@@ -203,8 +234,32 @@
                 if (checked) checked.focus();
             }
         });
+        trigger.addEventListener('keydown', function (event) {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            event.preventDefault();
+            menu.hidden = false;
+            trigger.setAttribute('aria-expanded', 'true');
+            var options = Array.from(menu.querySelectorAll('.language-option'));
+            var destination = event.key === 'ArrowUp' ? options[options.length - 1] : options[0];
+            if (destination) destination.focus();
+        });
         wrapper.addEventListener('keydown', function (event) {
-            if (event.key === 'Escape' && !menu.hidden) closeLanguageMenu(true);
+            if (event.key === 'Escape' && !menu.hidden) {
+                event.preventDefault();
+                closeLanguageMenu(true);
+                return;
+            }
+            if (menu.hidden || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+            var options = Array.from(menu.querySelectorAll('.language-option'));
+            if (!options.length) return;
+            event.preventDefault();
+            var currentIndex = options.indexOf(document.activeElement);
+            var nextIndex;
+            if (event.key === 'Home') nextIndex = 0;
+            else if (event.key === 'End') nextIndex = options.length - 1;
+            else if (event.key === 'ArrowDown') nextIndex = (currentIndex + 1 + options.length) % options.length;
+            else nextIndex = (currentIndex - 1 + options.length) % options.length;
+            options[nextIndex].focus();
         });
         document.addEventListener('pointerdown', function (event) {
             if (!wrapper.contains(event.target)) closeLanguageMenu(false);

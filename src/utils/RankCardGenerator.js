@@ -4,6 +4,7 @@
  */
 
 const path = require('path');
+const { xpForLevel } = require('./levelFormula');
 
 // Gracefully handle missing canvas module
 let createCanvas = null;
@@ -353,7 +354,7 @@ class RankCardGenerator {
     }
 
     getXPForLevel(level) {
-        return Math.floor(Math.pow(level, 2) * 100);
+        return xpForLevel(level);
     }
 }
 

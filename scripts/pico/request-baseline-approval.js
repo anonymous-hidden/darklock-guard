@@ -2,6 +2,7 @@
 'use strict';
 
 const { getHardwareSecurityHub } = require('../../darklock/services/HardwareSecurityHubService');
+const { writeBaselineApprovalCredential } = require('../../file-protection/agent/rfid-challenge-store');
 
 async function main() {
     const hub = getHardwareSecurityHub();
@@ -13,6 +14,11 @@ async function main() {
         metadata: {
             source: 'script:request-baseline-approval'
         }
+    });
+    writeBaselineApprovalCredential({
+        challengeId: challenge.id,
+        challengeToken: challenge.challengeToken,
+        expiresAt: challenge.expiresAt,
     });
 
     console.log('RFID baseline challenge created.');

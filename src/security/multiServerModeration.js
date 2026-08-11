@@ -19,6 +19,7 @@
  */
 
 const crypto = require('crypto');
+const { resolveGuildEntitlement } = require('../services/tier-enforcement');
 const {
     EmbedBuilder,
     ActionRowBuilder,
@@ -118,6 +119,59 @@ class MultiServerModeration {
         return id;
     }
 
+    _entitlementError(entitlement) {
+        const unavailable = entitlement?.state === 'unavailable';
+        const error = new Error(unavailable
+            ? 'Enterprise access could not be verified. Try again shortly.'
+            : 'Multi-Server Moderation requires an active Enterprise plan.');
+        error.code = unavailable ? 'ENTITLEMENT_UNAVAILABLE' : 'ENTERPRISE_REQUIRED';
+        error.status = unavailable ? 503 : 403;
+        return error;
+    }
+
+    async _requireEnterpriseGuild(guildId) {
+        const entitlement = await resolveGuildEntitlement(this.bot, String(guildId || ''));
+        if (entitlement.state !== 'current' || entitlement.tier !== 'enterprise') {
+            throw this._entitlementError(entitlement);
+        }
+        return entitlement;
+    }
+
+    async _requireEnterpriseNetwork(networkOrId) {
+        const network = typeof networkOrId === 'object' && networkOrId
+            ? networkOrId
+            : await this.getNetworkById(networkOrId);
+        if (!network) throw new Error('Network not found.');
+        await this._requireEnterpriseGuild(network.main_guild_id);
+        return network;
+    }
+
+    _isSafetyOnlySyncUpdate(settings = {}) {
+        const safeValues = {
+            sync_bans: false,
+            sync_unbans: false,
+            sync_kicks: false,
+            sync_timeouts: false,
+            sync_warns: false,
+            accept_watchlist: false,
+            staff_only_review: true,
+            enabled: false,
+            paused_in: true,
+            paused_out: true,
+            enforcement_mode: 'manual',
+            announce_mode: 'off',
+            announce_channel_id: null
+        };
+        const entries = Object.entries(settings || {});
+        if (entries.length === 0) return true;
+        return entries.every(([key, value]) => {
+            if (!Object.prototype.hasOwnProperty.call(safeValues, key)) return false;
+            if (key === 'announce_channel_id') return value === null || String(value || '').trim() === '';
+            if (typeof safeValues[key] === 'boolean') return Boolean(value) === safeValues[key];
+            return String(value || '').toLowerCase() === safeValues[key];
+        });
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // AUDIT
     // ─────────────────────────────────────────────────────────────────────
@@ -170,6 +224,7 @@ class MultiServerModeration {
     async createNetwork(guildId, ownerUserId, name, actor) {
         this.assertSnowflake(guildId, 'guild id');
         this.assertSnowflake(ownerUserId, 'owner id');
+        await this._requireEnterpriseGuild(guildId);
 
         const existing = await this.getNetworkByGuild(guildId);
         if (existing) {
@@ -232,6 +287,7 @@ class MultiServerModeration {
         this.assertSnowflake(targetGuildId, 'target guild id');
         const network = await this.getNetworkById(networkId);
         if (!network) throw new Error('Network not found.');
+        await this._requireEnterpriseNetwork(network);
 
         // The target must not already be in ANY network.
         const targetMembership = await this.db.get(
@@ -437,6 +493,12 @@ class MultiServerModeration {
             return interaction.reply({ content: '❌ Invitation declined. No link was created.', ephemeral: false }).catch(() => {});
         }
 
+        try {
+            await this._requireEnterpriseNetwork(request.network_id);
+        } catch (error) {
+            return reply(`⚠️ ${error.message}`);
+        }
+
         // Approve — re-check the one-network-per-guild invariant right before commit.
         const already = await this.db.get(
             `SELECT 1 FROM msm_network_members WHERE guild_id = ?`, [request.target_guild_id]
@@ -520,6 +582,9 @@ class MultiServerModeration {
      * Update a member guild's sync settings. Whitelisted keys only.
      */
     async updateSyncSettings(networkId, guildId, settings, actor) {
+        if (!this._isSafetyOnlySyncUpdate(settings)) {
+            await this._requireEnterpriseNetwork(networkId);
+        }
         const member = await this.db.get(
             `SELECT * FROM msm_network_members WHERE network_id = ? AND guild_id = ?`,
             [networkId, guildId]
@@ -581,6 +646,10 @@ class MultiServerModeration {
     async updateNetworkSettings(networkId, settings, actor) {
         const network = await this.getNetworkById(networkId);
         if (!network) throw new Error('Network not found.');
+        const safetyOnly = Object.keys(settings || {}).length > 0
+            && Object.keys(settings || {}).every(key => key === 'status')
+            && ['paused', 'disabled'].includes(String(settings.status || '').toLowerCase());
+        if (!safetyOnly) await this._requireEnterpriseNetwork(network);
 
         const updates = {};
         if ('name' in settings) {
@@ -630,6 +699,11 @@ class MultiServerModeration {
             [networkId, guildId]
         );
         if (!member) throw new Error('That server is not part of this network.');
+        const unpausesIncoming = member.paused_in && !paused_in;
+        const unpausesOutgoing = member.paused_out && !paused_out;
+        if (unpausesIncoming || unpausesOutgoing) {
+            await this._requireEnterpriseNetwork(networkId);
+        }
         const pin = paused_in ? 1 : 0;
         const pout = paused_out ? 1 : 0;
         await this.db.run(
@@ -741,6 +815,7 @@ class MultiServerModeration {
     // ─────────────────────────────────────────────────────────────────────
 
     async setPanic(networkId, disabled, reason, actor) {
+        if (!disabled) await this._requireEnterpriseNetwork(networkId);
         await this.db.run(
             `UPDATE msm_networks SET disabled = ?, disabled_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
             [disabled ? 1 : 0, disabled ? (reason || 'Manually disabled') : null, networkId]
@@ -795,6 +870,10 @@ class MultiServerModeration {
             if (!link) return; // origin not in a network
             const { network } = link;
 
+            // Paid propagation must stop immediately on expiry or when the
+            // authoritative billing store cannot be consulted.
+            await this._requireEnterpriseNetwork(network);
+
             // Panic switch / network status halts everything.
             if (network.disabled || (network.status && network.status !== 'active')) {
                 this.logger.info?.(`[MSM] Network ${network.id} is not active (panic/paused). Skipping propagation.`);
@@ -835,6 +914,7 @@ class MultiServerModeration {
     }
 
     async _propagateToGuild({ network, member, actionType, targetUserId, targetUserTag, moderatorId, reason, durationMs, originGuildId }) {
+        await this._requireEnterpriseNetwork(network);
         const targetGuildId = member.guild_id;
 
         // Record the intended action first so nothing is silently lost.
@@ -885,6 +965,12 @@ class MultiServerModeration {
      * exists to prevent a linked server from abusing the network.
      */
     async executeCrossServerAction({ network, targetGuildId, actionType, targetUserId, reason, durationMs, moderatorId }) {
+        try {
+            await this._requireEnterpriseNetwork(network);
+        } catch (error) {
+            return { status: 'failed', reason: error.message };
+        }
+
         // 1) The bot must still be in the target guild.
         const guild = this.bot.client?.guilds?.cache?.get(targetGuildId);
         if (!guild) return { status: 'failed', reason: 'Bot is no longer in the target server.' };
@@ -996,6 +1082,7 @@ class MultiServerModeration {
      * Approve a queued action — runs it through the same safety executor.
      */
     async approveReviewAction(networkId, actionId, actor) {
+        await this._requireEnterpriseNetwork(networkId);
         const action = await this.db.get(
             `SELECT * FROM msm_synced_actions WHERE id = ? AND network_id = ? AND status = 'awaiting_review'`,
             [actionId, networkId]
@@ -1213,6 +1300,7 @@ class MultiServerModeration {
     async createAnnouncement(networkId, originGuildId, { type, urgency, title, body }, actor) {
         const network = await this.getNetworkById(networkId);
         if (!network) throw new Error('Network not found.');
+        await this._requireEnterpriseNetwork(network);
         if (originGuildId !== network.main_guild_id) {
             throw new Error('Only the main server can publish announcements.');
         }
@@ -1327,6 +1415,7 @@ class MultiServerModeration {
      * A member server approves an announcement it was reviewing → post it.
      */
     async approveAnnouncementDelivery(networkId, guildId, announcementId, actor) {
+        await this._requireEnterpriseNetwork(networkId);
         const delivery = await this.db.get(
             `SELECT * FROM msm_announcement_deliveries
              WHERE announcement_id = ? AND network_id = ? AND target_guild_id = ? AND status = 'pending_review'`,
@@ -1377,6 +1466,12 @@ class MultiServerModeration {
             );
             return { status: 'failed', reason };
         };
+
+        try {
+            await this._requireEnterpriseNetwork(network);
+        } catch (error) {
+            return fail(error.message);
+        }
 
         const guild = this.bot.client?.guilds?.cache?.get(targetGuildId);
         if (!guild) return fail('Bot is no longer in the target server.');
@@ -1439,6 +1534,7 @@ class MultiServerModeration {
     async addWatchlistEntry(networkId, sourceGuildId, { userId, reason, severity, evidence, actionMode, expiresAt }, actor) {
         const network = await this.getNetworkById(networkId);
         if (!network) throw new Error('Network not found.');
+        await this._requireEnterpriseNetwork(network);
         this.assertSnowflake(userId, 'user ID');
         // Never allow watchlisting the guild owner or the bot itself.
         if (userId === this.bot.client?.user?.id) throw new Error('Cannot watchlist the bot.');
@@ -1534,6 +1630,7 @@ class MultiServerModeration {
             const link = await this.getNetworkByGuild(guildId);
             if (!link) return;
             const { network, membership } = link;
+            await this._requireEnterpriseNetwork(network);
             if (network.disabled || (network.status && network.status !== 'active')) return;
             if (membership.status !== 'active' || membership.enabled === 0) return;
             if (membership.accept_watchlist === 0) return;

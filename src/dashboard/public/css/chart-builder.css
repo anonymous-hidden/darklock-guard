@@ -154,6 +154,9 @@
 
 /* ── Selectable tile ──────────────────────────────────── */
 .cb-tile {
+    width: 100%;
+    color: inherit;
+    font: inherit;
     background: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
@@ -170,6 +173,13 @@
     background: rgba(0, 212, 255, 0.06);
     border-color: rgba(0, 212, 255, 0.3);
 }
+.cb-tile:focus-visible,
+.cb-close:focus-visible,
+.cb-btn:focus-visible,
+.ws-btn:focus-visible {
+    outline: 2px solid var(--dl-focus-ring, #60a5fa);
+    outline-offset: 2px;
+}
 .cb-tile.selected {
     background: rgba(0, 212, 255, 0.12);
     border-color: rgba(0, 212, 255, 0.6);
@@ -179,6 +189,42 @@
 .cb-tile span { font-size: 0.72rem; color: rgba(255, 255, 255, 0.65); }
 .cb-tile.selected span { color: #fff; }
 .cb-tile--disabled { opacity: 0.3; pointer-events: none !important; }
+
+.analytics-collection-notice {
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    margin-bottom: 1rem;
+    padding: 0.9rem 1rem;
+    color: var(--text-primary, #f3f4f6);
+    background: rgba(59, 130, 246, 0.09);
+    border: 1px solid rgba(96, 165, 250, 0.32);
+    border-radius: 10px;
+}
+.analytics-collection-notice > i { color: #60a5fa; }
+.analytics-collection-notice > div { display: grid; flex: 1; gap: 0.2rem; min-width: 0; }
+.analytics-collection-notice strong { font-size: 0.9rem; }
+.analytics-collection-notice span { color: var(--text-muted, #9ca3af); font-size: 0.78rem; line-height: 1.45; }
+
+.statistics-disabled-state {
+    display: flex;
+    min-height: 190px;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 1.25rem;
+    color: var(--text-muted, #9ca3af);
+    text-align: center;
+}
+.statistics-disabled-state i { color: #60a5fa; font-size: 1.5rem; }
+.statistics-disabled-state strong { color: var(--text-primary, #f3f4f6); font-size: 0.95rem; }
+.statistics-disabled-state span { max-width: 36rem; font-size: 0.8rem; line-height: 1.5; }
+
+@media (max-width: 720px) {
+    .analytics-collection-notice { align-items: flex-start; flex-wrap: wrap; }
+    .analytics-collection-notice .btn { width: 100%; }
+}
 
 /* ── Color swatch tile ────────────────────────────────── */
 .cb-color-tile {

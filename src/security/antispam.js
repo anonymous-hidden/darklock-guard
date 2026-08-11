@@ -1,6 +1,7 @@
 const { PermissionsBitField } = require('discord.js');
 const StandardEmbedBuilder = require('../utils/embed-builder');
 const BoundedMap = require('../utils/BoundedMap');
+const { getRuntimeGuildConfig } = require('../services/runtime-guild-config');
 
 class AntiSpam {
     constructor(bot) {
@@ -33,7 +34,7 @@ class AntiSpam {
         const userId = message.author.id;
         const channelId = message.channelId;
         const now = Date.now();
-        
+
         try {
             // Skip bots, webhooks, and non-guild messages
             if (!guildId || message.author?.bot || message.webhookId) {
@@ -45,7 +46,7 @@ class AntiSpam {
                 this.bot.logger.debug(`Skipping spam check for moderator: ${message.author.username}`);
                 return false;
             }
-            
+
             // Skip if user was recently punished (grace period of 30 seconds)
             const punishmentKey = `${guildId}_${userId}`;
             const lastPunishment = this.recentlyPunished.get(punishmentKey);
@@ -53,17 +54,18 @@ class AntiSpam {
                 this.bot.logger.debug(`Skipping spam check for ${message.author.username} - in grace period after punishment`);
                 return false;
             }
-            
-            const config = await this.bot.database.getGuildConfig(guildId);
+
+            const config = await getRuntimeGuildConfig(this.bot, guildId);
             const guildNameSafe = message.guild?.name || guildId;
             if (!config) {
                 this.bot.logger.debug(`Anti-spam: no config found for guild ${guildNameSafe}, skipping check`);
                 return false;
             }
-            
-            // Check both field names (anti_spam_enabled and antispam_enabled) for compatibility
-            // Must explicitly check for truthy values (1, true, etc) not just existence
-            const isEnabled = !!(config.anti_spam_enabled || config.antispam_enabled);
+
+            // Check both field names (anti_spam_enabled and antispam_enabled) for compatibility.
+            // Prefer explicit flag parsing so values like '0' are treated as disabled.
+            const antiSpamRaw = (config.anti_spam_enabled ?? config.antispam_enabled);
+            const isEnabled = this.isEnabledFlag(antiSpamRaw);
             this.bot.logger.debug(`Anti-spam config for ${guildNameSafe}: anti_spam_enabled=${config.anti_spam_enabled}, antispam_enabled=${config.antispam_enabled}, final=${isEnabled}`);
 
             if (!isEnabled) {
@@ -77,27 +79,32 @@ class AntiSpam {
                 this.bot.logger.debug(`Skipping spam check in bypass channel ${channelId} for guild ${guildNameSafe}`);
                 return false;
             }
-            
+
             // Get spam configuration from DATABASE (not hardcoded config file)
             // Read all antispam thresholds from guild_configs
             // SECURITY: Use ?? (nullish coalescing) instead of || so that 0 is respected as a valid config value
-            const maxMessages = config.antispam_flood_messages ?? config.spam_threshold ?? 5;
+            const maxMessages = config.antispam_flood_messages ?? config.antispam_flood_mid ?? config.spam_threshold ?? 5;
             const timeWindow = (config.antispam_flood_seconds ?? 10) * 1000; // Convert to milliseconds
             const maxDuplicates = config.antispam_duplicate_mid ?? 3;
             const maxMentions = config.antispam_mention_threshold ?? 5;
             const maxEmojis = config.antispam_emoji_mid ?? 10;
             const maxLinks = config.antispam_link_threshold ?? 2;
-            const capsRatio = (config.antispam_caps_ratio ?? 70) / 100; // Convert percentage to decimal
+            const rawCapsRatio = config.antispam_caps_ratio ?? 70;
+            const numericCapsRatio = Number(rawCapsRatio);
+            // Accept both legacy percent (70) and normalized decimal (0.7) formats.
+            const capsRatio = Number.isFinite(numericCapsRatio)
+                ? Math.max(0, Math.min(1, numericCapsRatio > 1 ? numericCapsRatio / 100 : numericCapsRatio))
+                : 0.7;
             const capsMinLength = config.antispam_caps_min_letters ?? 15;
             const spamAction = config.spam_action || 'timeout'; // delete | warn | timeout | kick (string, so || is fine)
-            
+
             this.bot.logger.debug(`Anti-spam thresholds for ${guildNameSafe}: flood=${maxMessages}/${timeWindow}ms, dup=${maxDuplicates}, mention=${maxMentions}, emoji=${maxEmojis}, links=${maxLinks}, caps=${capsRatio*100}%/${capsMinLength}chars, action=${spamAction}`);
-            
+
             this.bot.logger.debug(`Checking message from ${message.author.username}: "${message.content.substring(0, 50)}"`);
-            
+
             let spamDetected = false;
             let spamTypes = [];
-            
+
             // Check message flood (per-channel)
             const floodDetected = await this.checkMessageFlood(message, maxMessages, timeWindow);
             if (floodDetected) {
@@ -105,7 +112,7 @@ class AntiSpam {
                 spamTypes.push('MESSAGE_FLOOD');
                 this.bot.logger.debug(`Flood detected for ${message.author.username}`);
             }
-            
+
             // Check cross-channel flood (global per-user) — prevents spreading 4 msgs across 5 channels
             if (!floodDetected) {
                 const globalFlood = this.checkGlobalFlood(message, maxMessages, timeWindow);
@@ -115,52 +122,52 @@ class AntiSpam {
                     this.bot.logger.debug(`Cross-channel flood detected for ${message.author.username}`);
                 }
             }
-            
+
             // Check duplicate messages
             const duplicateDetected = await this.checkDuplicateSpam(message, maxDuplicates);
             if (duplicateDetected) {
                 spamDetected = true;
                 spamTypes.push('DUPLICATE_SPAM');
             }
-            
+
             // Check mention spam
             const mentionSpam = await this.checkMentionSpam(message, maxMentions);
             if (mentionSpam) {
                 spamDetected = true;
                 spamTypes.push('MENTION_SPAM');
             }
-            
+
             // Check emoji spam
             const emojiSpam = await this.checkEmojiSpam(message, maxEmojis);
             if (emojiSpam) {
                 spamDetected = true;
                 spamTypes.push('EMOJI_SPAM');
             }
-            
+
             // Check link spam
             const linkSpam = await this.checkLinkSpam(message, maxLinks);
             if (linkSpam) {
                 spamDetected = true;
                 spamTypes.push('LINK_SPAM');
             }
-            
+
             // Check caps spam (with configurable ratio and min length)
             const capsSpam = await this.checkCapsSpam(message, capsRatio, capsMinLength);
             if (capsSpam) {
                 spamDetected = true;
                 spamTypes.push('CAPS_SPAM');
             }
-            
+
             if (spamDetected) {
                 await this.handleSpamDetection(message, spamTypes, spamAction, config);
                 return true;
             }
-            
+
             // Update message tracking data
             await this.updateMessageTracking(message);
-            
+
             return false;
-            
+
         } catch (error) {
             this.bot.logger.error(`Anti-spam check failed for user ${userId}:`, error);
             return false;
@@ -171,18 +178,18 @@ class AntiSpam {
         const userId = message.author.id;
         const channelId = message.channelId;
         const now = Date.now();
-        
+
         // Get or create user message times
         const key = `${userId}_${channelId}`;
         let messageTimes = this.userChannelMessages.get(key) || [];
-        
+
         // Add current message time
         messageTimes.push(now);
-        
+
         // Remove old messages outside time window
         messageTimes = messageTimes.filter(time => now - time <= timeWindow);
         this.userChannelMessages.set(key, messageTimes);
-        
+
         return messageTimes.length > maxMessages;
     }
 
@@ -194,12 +201,12 @@ class AntiSpam {
     checkGlobalFlood(message, maxMessages, timeWindow) {
         const userId = message.author.id;
         const now = Date.now();
-        
+
         let globalTimes = this.userGlobalMessages.get(userId) || [];
         globalTimes.push(now);
         globalTimes = globalTimes.filter(time => now - time <= timeWindow);
         this.userGlobalMessages.set(userId, globalTimes);
-        
+
         // Use 2x the per-channel limit for global detection
         // (e.g., if per-channel limit is 5, global limit is 10 across all channels)
         return globalTimes.length > maxMessages * 2;
@@ -210,9 +217,9 @@ class AntiSpam {
         const userId = message.author.id;
         const content = message.content.toLowerCase().trim();
         const now = Date.now();
-        
+
         if (content.length < 5) return false; // Ignore very short messages
-        
+
         // Use per-user duplicate tracking (not guild-wide)
         const userKey = `${guildId}_${userId}`;
         let userDuplicates = this.duplicateMessages.get(userKey);
@@ -220,28 +227,28 @@ class AntiSpam {
             userDuplicates = new Map();
             this.duplicateMessages.set(userKey, userDuplicates);
         }
-        
+
         // Get existing entry for this content
         const existing = userDuplicates.get(content);
-        
+
         // If entry exists but is older than 60 seconds, reset it
         if (existing && (now - existing.timestamp) > 60000) {
             userDuplicates.delete(content);
         }
-        
+
         // Count this message
         const currentData = userDuplicates.get(content) || { count: 0, timestamp: now };
         currentData.count += 1;
         currentData.timestamp = now;
         userDuplicates.set(content, currentData);
-        
+
         // Clean old entries (keep only last 30 seconds)
         for (const [key, data] of userDuplicates.entries()) {
             if (now - data.timestamp > 30000) {
                 userDuplicates.delete(key);
             }
         }
-        
+
         // Limit map size
         if (userDuplicates.size > 20) {
             const entries = Array.from(userDuplicates.entries());
@@ -251,53 +258,53 @@ class AntiSpam {
                 userDuplicates.set(key, value);
             });
         }
-        
+
         return currentData.count > maxDuplicates;
     }
 
     async checkMentionSpam(message, maxMentions) {
         const mentions = message.mentions;
         const totalMentions = mentions.users.size + mentions.roles.size;
-        
+
         // Check for @everyone or @here abuse
         if (mentions.everyone) {
             return true;
         }
-        
+
         // Check total mention count
         if (totalMentions > maxMentions) {
             return true;
         }
-        
+
         // Check for repeated mentions of the same user/role
         const userMentions = Array.from(mentions.users.keys());
         const roleMentions = Array.from(mentions.roles.keys());
-        
+
         const uniqueUserMentions = [...new Set(userMentions)];
         const uniqueRoleMentions = [...new Set(roleMentions)];
-        
+
         // If there are duplicate mentions in the same message
-        if (userMentions.length !== uniqueUserMentions.length || 
+        if (userMentions.length !== uniqueUserMentions.length ||
             roleMentions.length !== uniqueRoleMentions.length) {
             return true;
         }
-        
+
         return false;
     }
 
     async checkEmojiSpam(message, maxEmojis) {
         const content = message.content;
-        
+
         // Count Unicode emojis
         const unicodeEmojiRegex = /[\u{1F600}-\u{1F64F}]|[\u{1F300}-\u{1F5FF}]|[\u{1F680}-\u{1F6FF}]|[\u{1F1E0}-\u{1F1FF}]|[\u{2600}-\u{26FF}]|[\u{2700}-\u{27BF}]/gu;
         const unicodeEmojis = (content.match(unicodeEmojiRegex) || []).length;
-        
+
         // Count custom emojis
         const customEmojiRegex = /<a?:\w+:\d+>/g;
         const customEmojis = (content.match(customEmojiRegex) || []).length;
-        
+
         const totalEmojis = unicodeEmojis + customEmojis;
-        
+
         return totalEmojis > maxEmojis;
     }
 
@@ -305,47 +312,47 @@ class AntiSpam {
         const content = message.content;
         const userId = message.author.id;
         const now = Date.now();
-        
+
         // URL regex
         const urlRegex = /https?:\/\/[^\s]+/gi;
         const urls = content.match(urlRegex) || [];
-        
+
         if (urls.length === 0) return false;
-        
+
         // Check if too many links in single message
         if (urls.length > maxLinks) {
             return true;
         }
-        
+
         // Check link frequency (time-based)
         const lastLinkTime = this.linkCooldowns.get(userId) || 0;
         const timeSinceLastLink = now - lastLinkTime;
-        
+
         if (urls.length > 0) {
             this.linkCooldowns.set(userId, now);
-            
+
             // If user posted links very recently (less than 5 seconds)
             if (timeSinceLastLink < 5000) {
                 return true;
             }
         }
-        
+
         return false;
     }
 
     async checkCapsSpam(message, capsThreshold = 0.7, minLength = 15) {
         const content = message.content;
-        
+
         if (content.length < minLength) return false; // Ignore short messages based on config
-        
+
         // Count uppercase letters
         const uppercaseCount = (content.match(/[A-Z]/g) || []).length;
         const totalLetters = (content.match(/[A-Za-z]/g) || []).length;
-        
+
         if (totalLetters === 0) return false;
-        
+
         const capsRatio = uppercaseCount / totalLetters;
-        
+
         // Use configurable caps ratio threshold
         return capsRatio > capsThreshold && content.length >= minLength;
     }
@@ -354,21 +361,21 @@ class AntiSpam {
         const guildId = message.guildId;
         const userId = message.author.id;
         const channelId = message.channelId;
-        
+
         this.bot.logger.info(`🚨 SPAM DETECTED! User: ${message.author.username}, Types: ${spamTypes.join(', ')}, Guild: ${message.guild.name}, Action: ${configuredAction}`);
-        
+
         // Broadcast analytics_update for real-time charts
         if (this.bot.analyticsManager) {
             this.bot.analyticsManager.trackSpamEvent(guildId);
         }
-        
+
         // Broadcast to console
         try {
             if (this.bot && typeof this.bot.broadcastConsole === 'function') {
                 this.bot.broadcastConsole(guildId, `[ANTI-SPAM] ${message.author.username} - ${spamTypes.join(', ')} in #${message.channel.name}`);
             }
         } catch (_) {}
-        
+
         // Capture all message data BEFORE deleting anything
         const messageData = {
             content: message.content,
@@ -381,13 +388,13 @@ class AntiSpam {
             createdAt: message.author.createdAt,
             joinedAt: message.member?.joinedAt
         };
-        
+
         this.bot.logger.debug(`Message data cached for ${messageData.authorTag}`);
-        
+
         try {
             // Log spam detection
             await this.bot.database.run(`
-                INSERT INTO spam_detection 
+                INSERT INTO spam_detection
                 (guild_id, user_id, channel_id, spam_type, message_count, time_window, content_sample)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             `, [
@@ -404,12 +411,19 @@ class AntiSpam {
             await this.bot.database.logSecurityIncident(guildId, 'SPAM_DETECTED', 'MEDIUM', {
                 userId: userId,
                 channelId: channelId,
+                action: 'Message deleted and escalation evaluated',
+                module: 'Anti-Spam',
                 spamTypes: spamTypes,
                 content: messageData.content.substring(0, 200)
             });
 
             // Delete the message EARLY to stop spam immediately
             try {
+                this.bot.discordLogger?.markMessageRemoval(message, {
+                    event: 'spam_message_deleted',
+                    title: 'Spam Message Removed',
+                    module: 'Anti-Spam'
+                });
                 await message.delete();
             } catch (error) {
                 this.bot.logger.error(`Failed to delete spam message:`, error);
@@ -420,10 +434,10 @@ class AntiSpam {
             const decayKey = `${guildId}_${userId}`;
             const lastWarningTime = this.userWarningDecay.get(decayKey) || 0;
             const now = Date.now();
-            
+
             // Get current warning count from DB
             let dbWarningCount = userRecord?.warning_count || 0;
-            
+
             // Apply decay: if last warning was more than 10 minutes ago, reduce count
             // This prevents old warnings from escalating punishment forever
             const timeSinceLastWarning = now - lastWarningTime;
@@ -433,11 +447,11 @@ class AntiSpam {
                 dbWarningCount = Math.max(0, dbWarningCount - decayAmount);
                 this.bot.logger.debug(`Warning decay applied for ${message.author.username}: -${decayAmount} warnings`);
             }
-            
+
             // Now increment for current violation
             let warningCount = dbWarningCount + 1;
             let trustScore = Math.max(0, (userRecord?.trust_score || 50) - 10);
-            
+
             // Update last warning time
             this.userWarningDecay.set(decayKey, now);
 
@@ -452,10 +466,10 @@ class AntiSpam {
             let actionDuration = null;
 
             // Use passed guildConfig or fetch if needed
-            const config = guildConfig || await this.bot.database?.getGuildConfig(guildId);
+            const config = guildConfig || await getRuntimeGuildConfig(this.bot, guildId);
             const autoActionEnabled = config?.auto_action_enabled;
             const punishmentThreshold = config?.spam_punishment_threshold ?? 10; // Default threshold for auto-escalation
-            
+
             // Apply the configured spam_action from dashboard
             // configuredAction values: 'delete' | 'warn' | 'timeout' | 'mute' | 'kick' | 'ban'
             if (configuredAction === 'delete') {
@@ -498,7 +512,7 @@ class AntiSpam {
                     this.bot.logger.info(`[ANTI-SPAM] Auto-escalating to BAN: ${message.author.username} exceeded threshold but not kickable (${warningCount})`);
                 }
             }
-            
+
             // Additional escalation: Auto-kick at 5+ warnings if auto_action_enabled (original behavior)
             if (autoActionEnabled && warningCount >= 5 && message.member && message.member.kickable && action !== 'KICK' && action !== 'BAN') {
                 action = 'KICK';
@@ -585,15 +599,15 @@ class AntiSpam {
             const dmCooldownKey = `${messageData.guild.id}_${messageData.authorId}`;
             const lastDm = this.dmCooldowns.get(dmCooldownKey);
             const now = Date.now();
-            
+
             if (lastDm && (now - lastDm) < 60000) {
                 this.bot.logger.debug(`Skipping spam DM for ${messageData.authorTag} - DM cooldown active (${Math.round((60000 - (now - lastDm))/1000)}s remaining)`);
                 return;
             }
-            
+
             // Set DM cooldown
             this.dmCooldowns.set(dmCooldownKey, now);
-            
+
             const warningEmbed = {
                 title: '⚠️ Spam Detection Warning',
                 description: `Your message was automatically removed for spam detection.`,
@@ -640,31 +654,32 @@ class AntiSpam {
 
     async notifyModerators(message, spamTypes, warningCount) {
         try {
+            if (this.bot.discordLogger) return;
             // This method is deprecated - notifyModeratorsWithActions is preferred
             // But keep for backwards compatibility
-            const config = await this.bot.database.getGuildConfig(message.guildId);
-            
+            const config = await getRuntimeGuildConfig(this.bot, message.guildId);
+
             // Check notification cooldown
             const cooldownKey = `${message.guildId}_${message.author.id}`;
             const lastNotification = this.notificationCooldowns.get(cooldownKey);
             const now = Date.now();
-            
+
             if (lastNotification && (now - lastNotification) < 10000) {
                 this.bot.logger.debug(`Skipping duplicate notification for ${message.author.username} - cooldown active`);
                 return;
             }
             this.notificationCooldowns.set(cooldownKey, now);
-            
+
             // Find log channel
-            const logChannel = config.log_channel_id ? 
-                message.guild.channels.cache.get(config.log_channel_id) : 
-                message.guild.channels.cache.find(c => 
+            const logChannel = config.log_channel_id ?
+                message.guild.channels.cache.get(config.log_channel_id) :
+                message.guild.channels.cache.find(c =>
                     c.name.includes('log') || c.name.includes('mod')
                 );
 
             if (logChannel) {
                 const messageContent = message.content ? message.content.substring(0, 200) : 'No content';
-                
+
                 const alertEmbed = {
                     title: '🚨 Spam Alert - Moderator Attention Required',
                     description: `Repeated spam detected from **${message.author.username}**`,
@@ -719,34 +734,35 @@ class AntiSpam {
 
     async notifyModeratorsWithActions(messageData, spamTypes, warningCount, action, actionDuration, punishmentThreshold = 10) {
         try {
+            if (this.bot.discordLogger) return;
             const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-            
+
             // Check notification cooldown (prevent duplicate notifications within 10 seconds)
             const cooldownKey = `${messageData.guild.id}_${messageData.authorId}`;
             const lastNotification = this.notificationCooldowns.get(cooldownKey);
             const now = Date.now();
-            
+
             if (lastNotification && (now - lastNotification) < 10000) {
                 this.bot.logger.debug(`Skipping duplicate notification for ${messageData.authorTag} - cooldown active`);
                 return;
             }
-            
+
             // Set cooldown
             this.notificationCooldowns.set(cooldownKey, now);
-            
+
             this.bot.logger.info(`🔔 Spam notification triggered for ${messageData.authorTag} in ${messageData.guild.name}`);
-            
-            const config = await this.bot.database.getGuildConfig(messageData.guild.id);
-            
+
+            const config = await getRuntimeGuildConfig(this.bot, messageData.guild.id);
+
             // Verify we have guild data
             if (!messageData.guild || !messageData.guild.channels) {
                 this.bot.logger.error(`❌ Cannot send spam notification: guild or channels not available`);
                 return;
             }
-            
+
             // Find log channel with multiple fallbacks
             let logChannel = null;
-            
+
             // Try configured log channel first
             if (config && config.log_channel_id) {
                 logChannel = messageData.guild.channels.cache.get(config.log_channel_id);
@@ -757,12 +773,12 @@ class AntiSpam {
                     this.bot.logger.warn(`⚠️ Configured log channel is not a text channel`);
                 }
             }
-            
+
             // Fallback: find channel with 'log' or 'mod' in name
             if (!logChannel) {
-                logChannel = messageData.guild.channels.cache.find(c => 
+                logChannel = messageData.guild.channels.cache.find(c =>
                     c.isTextBased() && (
-                        c.name.toLowerCase().includes('log') || 
+                        c.name.toLowerCase().includes('log') ||
                         c.name.toLowerCase().includes('mod') ||
                         c.name.toLowerCase().includes('security')
                     )
@@ -771,7 +787,7 @@ class AntiSpam {
                     this.bot.logger.info(`✅ Using auto-discovered log channel: #${logChannel.name}`);
                 }
             }
-            
+
             // Final fallback: use the channel where spam occurred
             if (!logChannel) {
                 logChannel = messageData.channel;
@@ -781,15 +797,15 @@ class AntiSpam {
                     logChannel = null;
                 }
             }
-            
+
             if (!logChannel) {
                 this.bot.logger.error(`❌ Cannot send spam notification: no valid text channel found in guild ${messageData.guild.name}`);
                 this.bot.logger.error(`Available channels: ${messageData.guild.channels.cache.map(c => `#${c.name} (${c.type})`).join(', ')}`);
                 // Still send to dashboard and database even if Discord channel fails
             }
 
-            const actionTaken = action === 'TIMEOUT' ? 
-                `Timed out for ${Math.round(actionDuration / 60000)} minutes` : 
+            const actionTaken = action === 'TIMEOUT' ?
+                `Timed out for ${Math.round(actionDuration / 60000)} minutes` :
                 'Message deleted and user warned';
 
             // Build notification data for both Discord and Dashboard
@@ -857,7 +873,7 @@ class AntiSpam {
             let discordMessageSent = false;
             if (logChannel) {
                 try {
-                    const sentMessage = await logChannel.send({ 
+                    const sentMessage = await logChannel.send({
                         embeds: [alertEmbed],
                         components: [actionRow]
                     });
@@ -866,11 +882,11 @@ class AntiSpam {
                     discordMessageSent = true;
                 } catch (sendError) {
                     this.bot.logger.error(`❌ Failed to send Discord notification:`, sendError);
-                    
+
                     // Try fallback without buttons
                     if (sendError.code === 50013) {
                         try {
-                            await logChannel.send({ 
+                            await logChannel.send({
                                 content: `⚠️ **Spam Detected**\nUser: ${messageData.authorTag} (\`${messageData.authorId}\`)\nViolation: ${spamTypes.join(', ')}\nAction: ${actionTaken}`,
                             });
                             discordMessageSent = true;
@@ -901,7 +917,7 @@ class AntiSpam {
             try {
                 await this.bot.database.run(`
                     INSERT INTO security_logs (
-                        guild_id, event_type, severity, user_id, channel_id, 
+                        guild_id, event_type, severity, user_id, channel_id,
                         action_taken, description, timestamp
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 `, [
@@ -933,11 +949,11 @@ class AntiSpam {
     async updateMessageTracking(message) {
         const userId = message.author.id;
         const now = Date.now();
-        
+
         // Update global user message times
         let userTimes = this.userMessageTimes.get(userId) || [];
         userTimes.push(now);
-        
+
         // Keep only recent messages (last 10 minutes)
         userTimes = userTimes.filter(time => now - time <= 600000);
         this.userMessageTimes.set(userId, userTimes);
@@ -954,6 +970,19 @@ class AntiSpam {
                member.permissions.has(PermissionsBitField.Flags.ModerateMembers) ||
                member.permissions.has(PermissionsBitField.Flags.ManageGuild) ||
                member.permissions.has(PermissionsBitField.Flags.Administrator);
+    }
+
+    isEnabledFlag(value) {
+        if (value === true || value === 1 || value === '1') return true;
+        if (value === false || value === 0 || value === '0' || value === null || value === undefined) return false;
+
+        if (typeof value === 'string') {
+            const normalized = value.trim().toLowerCase();
+            if (normalized === 'true' || normalized === 'yes' || normalized === 'on') return true;
+            if (normalized === 'false' || normalized === 'no' || normalized === 'off' || normalized === '') return false;
+        }
+
+        return Boolean(value);
     }
 
     parseBypassChannels(raw) {
@@ -980,10 +1009,10 @@ class AntiSpam {
         const now = Date.now();
         const created = new Date(date).getTime();
         const ageMs = now - created;
-        
+
         const days = Math.floor(ageMs / (1000 * 60 * 60 * 24));
         const hours = Math.floor((ageMs % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-        
+
         if (days > 0) {
             return `${days}d ${hours}h`;
         } else {
@@ -994,49 +1023,49 @@ class AntiSpam {
     // Clear all tracking data for a specific user (called after punishment)
     clearUserTracking(guildId, userId) {
         const userKey = `${guildId}_${userId}`;
-        
+
         // Clear message times
         this.userMessageTimes.delete(userId);
-        
+
         // Clear cross-channel global tracking
         this.userGlobalMessages.delete(userId);
-        
+
         // Clear channel-specific tracking for all channels
         for (const key of this.userChannelMessages.keys()) {
             if (key.startsWith(`${userId}_`)) {
                 this.userChannelMessages.delete(key);
             }
         }
-        
+
         // Clear duplicate tracking
         this.duplicateMessages.delete(userKey);
-        
+
         // Clear link cooldown
         this.linkCooldowns.delete(userId);
-        
+
         // Clear mention cooldown
         this.mentionCooldowns.delete(userId);
-        
+
         this.bot.logger.debug(`Cleared spam tracking data for user ${userId} in guild ${guildId}`);
     }
-    
+
     // Reset warning count for a user (can be called when mod manually removes timeout)
     async resetUserWarnings(guildId, userId) {
         try {
             const userKey = `${guildId}_${userId}`;
-            
+
             // Clear in-memory tracking
             this.clearUserTracking(guildId, userId);
             this.userWarningDecay.delete(userKey);
             this.recentlyPunished.delete(userKey);
-            
+
             // Reset database warning count
             await this.bot.database.createOrUpdateUserRecord(guildId, userId, {
                 warning_count: 0,
                 trust_score: 50, // Reset to neutral
                 flags: JSON.stringify({ warningsReset: true, resetAt: new Date().toISOString() })
             });
-            
+
             this.bot.logger.info(`Reset spam warnings for user ${userId} in guild ${guildId}`);
             return true;
         } catch (error) {
@@ -1050,7 +1079,7 @@ class AntiSpam {
     cleanup() {
         const now = Date.now();
         const maxAge = 600000; // 10 minutes
-        
+
         // Clean message tracking data (arrays stored inside BoundedMap)
         for (const [key, times] of this.userMessageTimes.entries()) {
             if (!Array.isArray(times)) continue;

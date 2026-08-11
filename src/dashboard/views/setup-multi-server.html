@@ -132,6 +132,18 @@
         .selector-option-name { font-weight: 600; font-size: 13px; }
         .selector-option-meta { font-size: 12px; color: var(--ds-text-muted); }
         .selector-empty { padding: 10px; color: var(--ds-text-muted); font-size: 12px; }
+        .server-aware-field { flex: 1; min-width: 220px; --darklock-selector-surface: var(--ds-surface-2); --darklock-selector-border: var(--ds-border); --darklock-selector-text: var(--ds-text-primary); --darklock-selector-focus: var(--ds-primary); --darklock-selector-hover: var(--ds-surface-3); --darklock-selector-active: var(--ds-primary); }
+        .server-aware-field > .muted { display: block; margin-bottom: 4px; }
+        .invite-server-field { flex: 1; min-width: 220px; }
+        .invite-server-field .muted { display: block; margin-bottom: 4px; }
+
+        @media (max-width: 640px) {
+            .setup-container { padding-right: 12px; padding-left: 12px; }
+            .invite-row { align-items: stretch; }
+            .invite-row .invite-server-field, .invite-row .ds-btn, .server-aware-field { width: 100%; min-width: 0; }
+            .toggle-row { align-items: flex-start; flex-wrap: wrap; }
+            .toggle-row > .ds-input { width: 100% !important; }
+        }
 
         /* Enterprise lock overlay */
         .ent-lock { position: fixed; inset: 0; z-index: 9000; background: rgba(6,6,12,.92); display: flex; align-items: center; justify-content: center; padding: 20px; }
@@ -141,6 +153,7 @@
         .ent-lock-card h2 { color: var(--ds-text-primary); margin: 0 0 12px; font-size: 24px; }
         .ent-lock-card p { color: var(--ds-text-muted); margin: 0 0 26px; line-height: 1.6; }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="setup-page">
     <!-- Enterprise lock (shown when backend reports the guild is not Enterprise) -->
@@ -280,8 +293,13 @@
                     <div class="setup-card-body">
                         <p class="muted" style="margin-top:0;">Darklock sends an invitation with a <strong>Join</strong> button into the target
                            server. An admin there must approve before any link is created. No force-linking.</p>
-                        <div class="row">
-                            <input class="ds-input" id="targetGuildId" placeholder="Target server ID (must have Darklock)" style="flex:1;min-width:220px;">
+                        <div class="row invite-row">
+                            <label class="invite-server-field" for="targetGuildId">
+                                <span class="muted">Target server</span>
+                                <select class="ds-input" id="targetGuildId" disabled>
+                                    <option value="">Loading available servers...</option>
+                                </select>
+                            </label>
                             <button class="ds-btn ds-btn-primary" id="sendInviteBtn"><i class="fas fa-paper-plane"></i> Send Invitation</button>
                         </div>
                         <div class="status-msg" id="inviteMsg"></div>
@@ -340,9 +358,9 @@
                                 <option value="normal">Normal &amp; above</option>
                                 <option value="urgent">Urgent only</option>
                             </select></div>
-                        <div style="margin-top:10px;">
-                            <label class="muted">Announcement channel ID (where posts go)</label>
-                            <input class="ds-input" id="announceChannelId" placeholder="Channel ID" style="margin-top:4px;">
+                        <div class="server-aware-field" style="margin-top:10px;">
+                            <label class="muted" for="announceChannelId">Announcement channel</label>
+                            <input class="ds-input" id="announceChannelId" data-darklock-selector="channel" data-placeholder="Select an announcement channel" data-required-permissions="view send" aria-label="Announcement channel">
                         </div>
                         <div class="row" style="justify-content:flex-end;margin-top:14px;">
                             <button class="ds-btn ds-btn-primary" id="saveAnnounceBtn"><i class="fas fa-save"></i> Save</button>
@@ -533,6 +551,7 @@
     </main>
 
     <script src="/js/secure-auth.js"></script>
+    <script src="/js/server-selectors.js"></script>
     <script>
         const SNOWFLAKE_RE = /^\d{17,20}$/;
         let guildId = null;
@@ -542,6 +561,20 @@
 
         function isValidSnowflake(id) {
             return SNOWFLAKE_RE.test(String(id || '').trim());
+        }
+
+        function setGuildContext(id) {
+            guildId = String(id).trim();
+            localStorage.setItem('selectedGuildId', guildId);
+            const channelSelector = document.getElementById('announceChannelId');
+            if (channelSelector) {
+                channelSelector.setAttribute('data-guild-id', guildId);
+                const selector = window.DarklockSelectors?.get(channelSelector);
+                if (window.DarklockSelectors && (!selector || selector.guildId !== guildId)) {
+                    window.DarklockSelectors.refresh(channelSelector);
+                }
+            }
+            return guildId;
         }
 
         function appendGuildId(path, id) {
@@ -567,9 +600,7 @@
 
             const stored = readStoredGuildId();
             if (stored) {
-                guildId = stored;
-                localStorage.setItem('selectedGuildId', guildId);
-                return guildId;
+                return setGuildContext(stored);
             }
 
             // Fallback for direct navigation/bookmarks where localStorage is stale or empty.
@@ -578,9 +609,7 @@
                 const data = await res.json().catch(() => ({}));
                 const candidate = data?.user?.currentGuildId || data?.user?.accessGuild || data?.user?.guildId;
                 if (isValidSnowflake(candidate)) {
-                    guildId = String(candidate).trim();
-                    localStorage.setItem('selectedGuildId', guildId);
-                    return guildId;
+                    return setGuildContext(candidate);
                 }
             } catch (_) {}
 
@@ -751,6 +780,44 @@
             if (!el) return;
             el.textContent = text || '';
             el.className = 'status-msg ' + (ok ? 'ok' : 'err');
+        }
+
+        async function loadAvailableTargetServers() {
+            const select = document.getElementById('targetGuildId');
+            const inviteButton = document.getElementById('sendInviteBtn');
+            const previousValue = select.value;
+            select.disabled = true;
+            inviteButton.disabled = true;
+            select.replaceChildren(new Option('Loading available servers...', ''));
+
+            try {
+                const response = await SecureAuth.fetch('/api/servers/list', {
+                    credentials: 'include',
+                    headers: { Accept: 'application/json' }
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || 'Could not load servers');
+
+                const servers = (Array.isArray(data.servers) ? data.servers : [])
+                    .filter(server => server?.id && String(server.id) !== String(guildId));
+                const placeholder = new Option(servers.length ? 'Select a server' : 'No other servers available', '');
+                select.replaceChildren(placeholder);
+                servers.forEach(server => {
+                    const option = document.createElement('option');
+                    option.value = String(server.id);
+                    option.textContent = String(server.name || 'Unnamed server');
+                    select.appendChild(option);
+                });
+
+                if (previousValue && servers.some(server => String(server.id) === previousValue)) {
+                    select.value = previousValue;
+                }
+                select.disabled = !servers.length;
+                inviteButton.disabled = !servers.length;
+            } catch (error) {
+                select.replaceChildren(new Option('Servers unavailable', ''));
+                setMsg('inviteMsg', error.message, false);
+            }
         }
 
         // Tabs
@@ -1017,7 +1084,11 @@
             // Announcement handling
             document.getElementById('announceMode').value = s.membership.announce_mode || 'review';
             document.getElementById('announceMinUrgency').value = s.membership.announce_min_urgency || 'normal';
-            document.getElementById('announceChannelId').value = s.membership.announce_channel_id || '';
+            const announceChannel = document.getElementById('announceChannelId');
+            announceChannel.value = s.membership.announce_channel_id || '';
+            if (announceChannel.value) announceChannel.setAttribute('data-selected-label', 'Saved announcement channel');
+            else announceChannel.removeAttribute('data-selected-label');
+            announceChannel.dispatchEvent(new Event('change', { bubbles: true }));
 
             // Server pause
             document.getElementById('pausedIn').checked = s.membership.paused_in;
@@ -1037,7 +1108,10 @@
         async function load() {
             try {
                 await ensureGuildId();
-                const s = await api('/api/multi-server/status');
+                const [s] = await Promise.all([
+                    api('/api/multi-server/status'),
+                    loadAvailableTargetServers()
+                ]);
                 render(s);
             } catch (err) {
                 if (err.message === 'enterprise') return; // lock already shown
@@ -1067,6 +1141,10 @@
 
         document.getElementById('sendInviteBtn').addEventListener('click', async () => {
             const targetGuildId = document.getElementById('targetGuildId').value.trim();
+            if (!targetGuildId) {
+                setMsg('inviteMsg', 'Choose a server to invite.', false);
+                return;
+            }
             try {
                 const r = await api('/api/multi-server/link-request', 'POST', { targetGuildId });
                 setMsg('inviteMsg', 'Invitation sent (' + (r.via || 'delivered') + '). Waiting for the other server to approve.', true);

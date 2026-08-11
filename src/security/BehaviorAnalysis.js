@@ -302,11 +302,25 @@ class BehaviorAnalysis {
      * Send safety alert to moderators
      */
     async sendSafetyAlert(guild, message, analysisResults) {
+        if (this.bot.discordLogger) {
+            const confidence = Math.max(...Object.values(analysisResults.scores));
+            await this.bot.discordLogger.logSecurity(guild, {
+                event: 'concerning_content_detected',
+                title: 'Concerning Content Detected',
+                user: message.author,
+                channel: message.channel,
+                severity: confidence >= 0.9 ? 'High' : 'Medium',
+                action: analysisResults.shouldDelete ? 'Message deleted' : 'Flagged for staff review',
+                reason: analysisResults.threats.join(', ') || 'Behavior threshold exceeded',
+                module: 'Behavior Analysis',
+                details: { confidence: `${(confidence * 100).toFixed(0)}%` }
+            });
+        }
         const config = await this.db.getGuildConfig(guild.id);
-        if (!config?.log_channel_id) return;
+        if (!this.bot.discordLogger && !config?.log_channel_id) return;
 
-        const logChannel = guild.channels.cache.get(config.log_channel_id);
-        if (!logChannel) return;
+        const logChannel = this.bot.discordLogger ? null : guild.channels.cache.get(config.log_channel_id);
+        if (!this.bot.discordLogger && !logChannel) return;
 
         const embed = new EmbedBuilder()
             .setTitle('⚠️ Concerning Content Detected')
@@ -323,7 +337,7 @@ class BehaviorAnalysis {
             embed.addFields({ name: '🗑️ Action', value: 'Message auto-deleted' });
         }
 
-        await logChannel.send({ embeds: [embed] });
+        if (logChannel) await logChannel.send({ embeds: [embed] });
 
         // Log to safety_alerts table
         await this.db.run(`

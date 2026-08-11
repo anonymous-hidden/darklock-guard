@@ -1,7 +1,7 @@
 /**
  * Darklock Platform - Profile Routes
  * Handles user profile management, security settings, and 2FA
- * 
+ *
  * Security Features:
  * - Fresh 2FA verification required for sensitive actions
  * - Password confirmation for dangerous operations
@@ -21,14 +21,17 @@ const QRCode = require('qrcode');
 const { requireAuth } = require('./dashboard');
 const authModule = require('./auth');
 const db = require('../utils/database');
+const { hashPassword, verifyPassword } = require('../services/PasswordHasher');
+const { TwoFactorSecretStore, DEFAULT_PENDING_TTL_MS } = require('../services/TwoFactorSecretStore');
+const { TenantEncryptionService } = require('../../src/security/TenantEncryptionService');
+const { SqliteTenantKeyRepository } = require('../../src/security/SqliteTenantKeyRepository');
+const { validateUpload } = require('../../src/security/UploadValidator');
 
 // Security utilities
 const {
     atomicWriteJSON,
     safeReadJSON,
-    rateLimitMiddleware,
-    markVerified,
-    isRecentlyVerified
+    rateLimitMiddleware
 } = require('../utils/security');
 
 // Data paths
@@ -107,6 +110,56 @@ function parseObjectField(value) {
     }
 }
 
+async function revokeAllSessionsAfterSecurityChange(source, userId) {
+    const revokedAt = new Date().toISOString();
+    if (source === 'db') {
+        await db.revokeAllUserSessions(userId);
+        return;
+    }
+
+    const sessionsData = await loadSessions();
+    sessionsData.sessions = sessionsData.sessions.map(session => (
+        session.userId === userId && !session.revokedAt
+            ? { ...session, revokedAt }
+            : session
+    ));
+    await saveSessions(sessionsData);
+}
+
+function finishSecurityChange(req, res, message, extra = {}) {
+    authModule.clearAuthCookie(res, req);
+    return res.json({
+        success: true,
+        message,
+        reauthenticate: true,
+        ...extra
+    });
+}
+
+async function isPasswordValid(password, encodedHash) {
+    return (await verifyPassword(password, encodedHash)).valid;
+}
+
+function userAuditReference(userId) {
+    return crypto.createHash('sha256').update(String(userId), 'utf8').digest('hex').slice(0, 16);
+}
+
+let twoFactorSecretStore = null;
+
+function getTwoFactorSecretStore() {
+    if (!twoFactorSecretStore) {
+        const encryptionService = new TenantEncryptionService({
+            keyRepository: new SqliteTenantKeyRepository(db),
+        });
+        twoFactorSecretStore = new TwoFactorSecretStore({
+            database: db,
+            encryptionService,
+            saveJsonUsers: saveUsers,
+        });
+    }
+    return twoFactorSecretStore;
+}
+
 // ============================================================================
 // PROFILE API ROUTES
 // ============================================================================
@@ -116,16 +169,15 @@ function parseObjectField(value) {
  */
 router.get('/api/overview', requireAuth, async (req, res) => {
     try {
-        const usersData = await loadUsers();
-        const user = usersData.users.find(u => u.id === req.user.userId);
-        
+        const { user } = await getUserRecord(req.user.userId);
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         res.json({
             success: true,
             profile: {
@@ -140,7 +192,7 @@ router.get('/api/overview', requireAuth, async (req, res) => {
                 settings: user.settings
             }
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Overview error:', err);
         res.status(500).json({
@@ -155,19 +207,25 @@ router.get('/api/overview', requireAuth, async (req, res) => {
  */
 router.put('/api/update', requireAuth, async (req, res) => {
     try {
-        const { username, email } = req.body;
+        const { username } = req.body;
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'email')) {
+            return res.status(400).json({
+                success: false,
+                error: 'Use the protected email-change flow to update your email address'
+            });
+        }
         const usersData = await loadUsers();
         const userIndex = usersData.users.findIndex(u => u.id === req.user.userId);
-        
+
         if (userIndex === -1) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         const user = usersData.users[userIndex];
-        
+
         // Check for duplicate username
         if (username && username !== user.username) {
             const existing = usersData.users.find(
@@ -181,29 +239,15 @@ router.put('/api/update', requireAuth, async (req, res) => {
             }
             user.username = username.trim();
         }
-        
-        // Check for duplicate email
-        if (email && email !== user.email) {
-            const existing = usersData.users.find(
-                u => u.email.toLowerCase() === email.toLowerCase() && u.id !== user.id
-            );
-            if (existing) {
-                return res.status(400).json({
-                    success: false,
-                    error: 'Email is already registered'
-                });
-            }
-            user.email = email.toLowerCase().trim();
-        }
-        
+
         user.updatedAt = new Date().toISOString();
         await saveUsers(usersData);
-        
+
         res.json({
             success: true,
             message: 'Profile updated successfully'
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Update error:', err);
         res.status(500).json({
@@ -220,7 +264,7 @@ router.put('/api/update', requireAuth, async (req, res) => {
 router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), async (req, res) => {
     try {
         const { currentPassword, newPassword, confirmPassword, totpCode } = req.body;
-        
+
         if (!currentPassword || !newPassword || !confirmPassword) {
             req.recordAttempt(false);
             return res.status(400).json({
@@ -228,7 +272,7 @@ router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), 
                 error: 'All password fields are required'
             });
         }
-        
+
         if (newPassword !== confirmPassword) {
             req.recordAttempt(false);
             return res.status(400).json({
@@ -236,7 +280,7 @@ router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), 
                 error: 'New passwords do not match'
             });
         }
-        
+
         // Validate new password strength
         if (newPassword.length < 8) {
             req.recordAttempt(false);
@@ -245,19 +289,18 @@ router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), 
                 error: 'Password must be at least 8 characters'
             });
         }
-        
-        const usersData = await loadUsers();
-        const user = usersData.users.find(u => u.id === req.user.userId);
-        
+
+        const { source, user, usersData } = await getUserRecord(req.user.userId);
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         // Verify current password
-        const validPassword = await bcrypt.compare(currentPassword, user.password);
+        const validPassword = await isPasswordValid(currentPassword, user.password);
         if (!validPassword) {
             req.recordAttempt(false);
             return res.status(401).json({
@@ -265,9 +308,12 @@ router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), 
                 error: 'Current password is incorrect'
             });
         }
-        
+
         // If 2FA is enabled, require TOTP verification
-        if (user.twoFactorEnabled) {
+        const twoFactorEnabled = source === 'db'
+            ? (user.two_factor_enabled === 1 || user.two_factor_enabled === true)
+            : !!user.twoFactorEnabled;
+        if (twoFactorEnabled) {
             if (!totpCode) {
                 return res.status(400).json({
                     success: false,
@@ -275,14 +321,26 @@ router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), 
                     error: 'Two-factor authentication code required'
                 });
             }
-            
+
+            const twoFactorSecret = await getTwoFactorSecretStore().getActiveSecret({
+                source,
+                user,
+                usersData,
+            });
+            if (!twoFactorSecret) {
+                return res.status(409).json({
+                    success: false,
+                    error: 'Two-factor authentication must be set up again before changing your password'
+                });
+            }
+
             const verified = speakeasy.totp.verify({
-                secret: user.twoFactorSecret,
+                secret: twoFactorSecret,
                 encoding: 'base32',
                 token: totpCode.toString().replace(/\s/g, ''),
                 window: 1
             });
-            
+
             if (!verified) {
                 req.recordAttempt(false);
                 return res.status(401).json({
@@ -291,32 +349,27 @@ router.put('/api/password', requireAuth, rateLimitMiddleware('passwordChange'), 
                 });
             }
         }
-        
-        // Hash and save new password
-        user.password = await bcrypt.hash(newPassword, 12);
-        user.updatedAt = new Date().toISOString();
-        user.passwordChangedAt = new Date().toISOString();
-        await saveUsers(usersData);
-        
-        // Invalidate all other sessions (security best practice)
-        const sessionsData = await loadSessions();
-        const currentJti = req.user.jti;
-        sessionsData.sessions = sessionsData.sessions.map(s => {
-            if (s.userId === user.id && s.jti !== currentJti && !s.revokedAt) {
-                return { ...s, revokedAt: new Date().toISOString() };
-            }
-            return s;
-        });
-        await saveSessions(sessionsData);
-        
+
+        const passwordChangedAt = new Date().toISOString();
+        const passwordHash = await hashPassword(newPassword);
+        if (source === 'db') {
+            await db.updateUser(user.id, {
+                password: passwordHash,
+                passwordChangedAt
+            });
+        } else {
+            user.password = passwordHash;
+            user.updatedAt = passwordChangedAt;
+            user.passwordChangedAt = passwordChangedAt;
+            await saveUsers(usersData);
+        }
+        await revokeAllSessionsAfterSecurityChange(source, user.id);
+
         req.recordAttempt(true);
-        console.log(`[Darklock Profile] Password changed for user: ${user.username}`);
-        
-        res.json({
-            success: true,
-            message: 'Password changed successfully. All other sessions have been logged out.'
-        });
-        
+        console.log(`[Darklock Profile] Password changed for subject: ${userAuditReference(user.id)}`);
+
+        return finishSecurityChange(req, res, 'Password changed successfully. Sign in again to continue.');
+
     } catch (err) {
         console.error('[Darklock Profile] Password change error:', err);
         res.status(500).json({
@@ -333,18 +386,18 @@ router.get('/api/security', requireAuth, async (req, res) => {
     try {
         // Get user from database
         const user = await db.getUserById(req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         // Get active sessions count
         const sessions = await db.getUserSessions(user.id);
         const activeSessions = sessions.filter(s => !s.revoked_at).length;
-        
+
         res.json({
             success: true,
             security: {
@@ -357,7 +410,7 @@ router.get('/api/security', requireAuth, async (req, res) => {
                 accountCreated: user.created_at
             }
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Security overview error:', err);
         res.status(500).json({
@@ -378,62 +431,53 @@ router.get('/api/security', requireAuth, async (req, res) => {
 router.post('/api/2fa/setup', requireAuth, async (req, res) => {
     try {
         const { password } = req.body;
-        
-        const usersData = await loadUsers();
-        const user = usersData.users.find(u => u.id === req.user.userId);
-        
+        const userRecord = await getUserRecord(req.user.userId);
+        const { user } = userRecord;
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        if (user.twoFactorEnabled) {
+
+        const secretStore = getTwoFactorSecretStore();
+        if (secretStore.isEnabled(userRecord)) {
             return res.status(400).json({
                 success: false,
                 error: 'Two-factor authentication is already enabled'
             });
         }
-        
-        // Require password verification to start 2FA setup
-        if (password) {
-            const validPassword = await bcrypt.compare(password, user.password);
-            if (!validPassword) {
-                return res.status(401).json({
-                    success: false,
-                    error: 'Invalid password'
-                });
-            }
-            // Mark as verified for this action
-            markVerified(user.id, '2fa-setup');
-        } else if (!isRecentlyVerified(user.id, '2fa-setup')) {
+
+        if (!password) {
             return res.status(400).json({
                 success: false,
                 requiresPassword: true,
                 error: 'Password verification required to enable 2FA'
             });
         }
-        
+
+        const validPassword = await isPasswordValid(password, user.password);
+        if (!validPassword) {
+            return res.status(401).json({
+                success: false,
+                error: 'Invalid password'
+            });
+        }
+
         // Generate secret
         const secret = speakeasy.generateSecret({
             name: `Darklock:${user.username}`,
             issuer: 'Darklock',
             length: 32
         });
-        
-        // Store pending secret (not yet verified)
-        user.twoFactorPendingSecret = secret.base32;
-        await saveUsers(usersData);
-        
-        // Also store in DB for cross-source consistency
-        await db.updateUser(req.user.userId, {
-            two_factor_secret: secret.base32
-        });
-        
+
+        const pendingExpiresAt = new Date(Date.now() + DEFAULT_PENDING_TTL_MS).toISOString();
+        await secretStore.setPending(userRecord, secret.base32, pendingExpiresAt);
+
         // Generate QR code
         const qrCodeUrl = await QRCode.toDataURL(secret.otpauth_url);
-        
+
         res.json({
             success: true,
             secret: secret.base32,
@@ -444,7 +488,7 @@ router.post('/api/2fa/setup', requireAuth, async (req, res) => {
                 account: user.username
             }
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] 2FA setup error:', err);
         res.status(500).json({
@@ -461,7 +505,7 @@ router.post('/api/2fa/setup', requireAuth, async (req, res) => {
 router.post('/api/2fa/verify', requireAuth, rateLimitMiddleware('2fa'), async (req, res) => {
     try {
         const { code } = req.body;
-        
+
         if (!code) {
             req.recordAttempt(false);
             return res.status(400).json({
@@ -469,32 +513,34 @@ router.post('/api/2fa/verify', requireAuth, rateLimitMiddleware('2fa'), async (r
                 error: 'Verification code is required'
             });
         }
-        
-        const usersData = await loadUsers();
-        const user = usersData.users.find(u => u.id === req.user.userId);
-        
+
+        const userRecord = await getUserRecord(req.user.userId);
+        const { user } = userRecord;
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        if (!user.twoFactorPendingSecret) {
+
+        const secretStore = getTwoFactorSecretStore();
+        const pendingSecret = await secretStore.getPendingSecret(userRecord);
+        if (!pendingSecret) {
             return res.status(400).json({
                 success: false,
                 error: 'No pending 2FA setup found. Please start the setup process again.'
             });
         }
-        
+
         // Verify the code
         const verified = speakeasy.totp.verify({
-            secret: user.twoFactorPendingSecret,
+            secret: pendingSecret,
             encoding: 'base32',
             token: code.toString().replace(/\s/g, ''),
             window: 2
         });
-        
+
         if (!verified) {
             req.recordAttempt(false);
             return res.status(400).json({
@@ -502,42 +548,32 @@ router.post('/api/2fa/verify', requireAuth, rateLimitMiddleware('2fa'), async (r
                 error: 'Invalid verification code. Please try again.'
             });
         }
-        
-        // Enable 2FA
-        user.twoFactorSecret = user.twoFactorPendingSecret;
-        user.twoFactorEnabled = true;
-        user.twoFactorEnabledAt = new Date().toISOString();
-        delete user.twoFactorPendingSecret;
-        
+
         // Generate backup codes
         const backupCodes = [];
         for (let i = 0; i < 8; i++) {
             backupCodes.push(crypto.randomBytes(4).toString('hex').toUpperCase());
         }
-        const hashedBackupCodes = backupCodes.map(code => 
+        const hashedBackupCodes = backupCodes.map(code =>
             bcrypt.hashSync(code, 10)
         );
-        user.twoFactorBackupCodes = hashedBackupCodes;
-        
-        await saveUsers(usersData);
-        
-        // Sync 2FA state to database
-        await db.updateUser(req.user.userId, {
-            two_factor_enabled: 1,
-            two_factor_secret: user.twoFactorSecret,
-            two_factor_backup_codes: JSON.stringify(hashedBackupCodes),
-            two_factor_enabled_at: user.twoFactorEnabledAt
+        const enabledAt = new Date().toISOString();
+        await secretStore.activate(userRecord, pendingSecret, {
+            backupCodes: hashedBackupCodes,
+            enabledAt,
         });
-        
+        await revokeAllSessionsAfterSecurityChange(userRecord.source, user.id);
+
         req.recordAttempt(true);
-        console.log(`[Darklock Profile] 2FA enabled for user: ${user.username}`);
-        
-        res.json({
-            success: true,
-            message: 'Two-factor authentication enabled successfully',
-            backupCodes
-        });
-        
+        console.log(`[Darklock Profile] 2FA enabled for subject: ${userAuditReference(user.id)}`);
+
+        return finishSecurityChange(
+            req,
+            res,
+            'Two-factor authentication enabled. Save your backup codes, then sign in again.',
+            { backupCodes }
+        );
+
     } catch (err) {
         console.error('[Darklock Profile] 2FA verify error:', err);
         res.status(500).json({
@@ -554,40 +590,41 @@ router.post('/api/2fa/verify', requireAuth, rateLimitMiddleware('2fa'), async (r
 router.post('/api/2fa/disable', requireAuth, async (req, res) => {
     try {
         const { password, code } = req.body;
-        
+
         if (!password) {
             return res.status(400).json({
                 success: false,
                 error: 'Password is required to disable 2FA'
             });
         }
-        
-        const usersData = await loadUsers();
-        const user = usersData.users.find(u => u.id === req.user.userId);
-        
+
+        const userRecord = await getUserRecord(req.user.userId);
+        const { user } = userRecord;
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        if (!user.twoFactorEnabled) {
+
+        const secretStore = getTwoFactorSecretStore();
+        if (!secretStore.isEnabled(userRecord)) {
             return res.status(400).json({
                 success: false,
                 error: 'Two-factor authentication is not enabled'
             });
         }
-        
+
         // Verify password
-        const validPassword = await bcrypt.compare(password, user.password);
+        const validPassword = await isPasswordValid(password, user.password);
         if (!validPassword) {
             return res.status(401).json({
                 success: false,
                 error: 'Invalid password'
             });
         }
-        
+
         // Require TOTP code verification (not optional!)
         if (!code) {
             return res.status(400).json({
@@ -596,44 +633,36 @@ router.post('/api/2fa/disable', requireAuth, async (req, res) => {
                 error: 'Authentication code is required to disable 2FA'
             });
         }
-        
+
+        const activeSecret = await secretStore.getActiveSecret(userRecord);
+        if (!activeSecret) {
+            return res.status(409).json({
+                success: false,
+                error: 'Two-factor authentication must be set up again before it can be disabled'
+            });
+        }
+
         const verified = speakeasy.totp.verify({
-            secret: user.twoFactorSecret,
+            secret: activeSecret,
             encoding: 'base32',
             token: code.toString().replace(/\s/g, ''),
             window: 1
         });
-        
+
         if (!verified) {
             return res.status(400).json({
                 success: false,
                 error: 'Invalid authentication code'
             });
         }
-        
-        // Disable 2FA
-        user.twoFactorEnabled = false;
-        user.twoFactorSecret = null;
-        user.twoFactorBackupCodes = null;
-        user.twoFactorDisabledAt = new Date().toISOString();
-        
-        await saveUsers(usersData);
-        
-        // Sync 2FA disable to database
-        await db.updateUser(req.user.userId, {
-            two_factor_enabled: 0,
-            two_factor_secret: null,
-            two_factor_backup_codes: null,
-            two_factor_enabled_at: null
-        });
-        
-        console.log(`[Darklock Profile] 2FA disabled for user: ${user.username}`);
-        
-        res.json({
-            success: true,
-            message: 'Two-factor authentication disabled'
-        });
-        
+
+        await secretStore.disable(userRecord);
+        await revokeAllSessionsAfterSecurityChange(userRecord.source, user.id);
+
+        console.log(`[Darklock Profile] 2FA disabled for subject: ${userAuditReference(user.id)}`);
+
+        return finishSecurityChange(req, res, 'Two-factor authentication disabled. Sign in again to continue.');
+
     } catch (err) {
         console.error('[Darklock Profile] 2FA disable error:', err);
         res.status(500).json({
@@ -648,35 +677,30 @@ router.post('/api/2fa/disable', requireAuth, async (req, res) => {
  */
 router.get('/api/2fa/status', requireAuth, async (req, res) => {
     try {
-        // Get user from database
-        const user = await db.getUserById(req.user.userId);
-        
+        const userRecord = await getUserRecord(req.user.userId);
+        const { user } = userRecord;
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        let hasBackupCodes = false;
-        try {
-            const parsedCodes = user.two_factor_backup_codes
-                ? JSON.parse(user.two_factor_backup_codes)
-                : [];
-            hasBackupCodes = Array.isArray(parsedCodes) && parsedCodes.length > 0;
-        } catch {
-            hasBackupCodes = false;
-        }
+
+        const secretStore = getTwoFactorSecretStore();
+        const hasBackupCodes = secretStore.getBackupCodes(userRecord).length > 0;
 
         res.json({
             success: true,
             twoFactor: {
-                enabled: user.two_factor_enabled || false,
-                enabledAt: user.two_factor_enabled_at || null,
+                enabled: secretStore.isEnabled(userRecord),
+                enabledAt: userRecord.source === 'db'
+                    ? user.two_factor_enabled_at || null
+                    : user.twoFactorEnabledAt || null,
                 hasBackupCodes
             }
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] 2FA status error:', err);
         res.status(500).json({
@@ -693,40 +717,41 @@ router.get('/api/2fa/status', requireAuth, async (req, res) => {
 router.post('/api/2fa/regenerate-backup', requireAuth, async (req, res) => {
     try {
         const { password, code } = req.body;
-        
+
         if (!password) {
             return res.status(400).json({
                 success: false,
                 error: 'Password is required'
             });
         }
-        
-        const usersData = await loadUsers();
-        const user = usersData.users.find(u => u.id === req.user.userId);
-        
+
+        const { source, user, usersData } = await getUserRecord(req.user.userId);
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        if (!user.twoFactorEnabled) {
+
+        const userRecord = { source, user, usersData };
+        const secretStore = getTwoFactorSecretStore();
+        if (!secretStore.isEnabled(userRecord)) {
             return res.status(400).json({
                 success: false,
                 error: 'Two-factor authentication is not enabled'
             });
         }
-        
+
         // Verify password
-        const validPassword = await bcrypt.compare(password, user.password);
+        const validPassword = await isPasswordValid(password, user.password);
         if (!validPassword) {
             return res.status(401).json({
                 success: false,
                 error: 'Invalid password'
             });
         }
-        
+
         // Require TOTP verification to view/regenerate backup codes
         if (!code) {
             return res.status(400).json({
@@ -735,45 +760,45 @@ router.post('/api/2fa/regenerate-backup', requireAuth, async (req, res) => {
                 error: 'Authentication code is required'
             });
         }
-        
-        const totp2faSecret = source === 'db' ? user.two_factor_secret : user.twoFactorSecret;
+
+        const totp2faSecret = await secretStore.getActiveSecret(userRecord);
+        if (!totp2faSecret) {
+            return res.status(409).json({
+                success: false,
+                error: 'Two-factor authentication must be set up again before backup codes can be changed'
+            });
+        }
         const verified = speakeasy.totp.verify({
             secret: totp2faSecret,
             encoding: 'base32',
             token: code.toString().replace(/\s/g, ''),
             window: 1
         });
-        
+
         if (!verified) {
             return res.status(400).json({
                 success: false,
                 error: 'Invalid authentication code'
             });
         }
-        
+
         // Generate new backup codes
         const backupCodes = [];
         for (let i = 0; i < 8; i++) {
             backupCodes.push(crypto.randomBytes(4).toString('hex').toUpperCase());
         }
         const hashedCodes = backupCodes.map(c => bcrypt.hashSync(c, 10));
-        
-        if (source === 'json') {
-            user.twoFactorBackupCodes = hashedCodes;
-            await saveUsers(usersData);
-        }
-        
-        // Always sync to database
-        await db.updateUser(req.user.userId, {
-            two_factor_backup_codes: JSON.stringify(hashedCodes)
-        });
-        
-        res.json({
-            success: true,
-            message: 'Backup codes regenerated',
-            backupCodes
-        });
-        
+
+        await secretStore.updateBackupCodes(userRecord, hashedCodes);
+        await revokeAllSessionsAfterSecurityChange(source, user.id);
+
+        return finishSecurityChange(
+            req,
+            res,
+            'Backup codes regenerated. Save them, then sign in again.',
+            { backupCodes }
+        );
+
     } catch (err) {
         console.error('[Darklock Profile] Regenerate backup codes error:', err);
         res.status(500).json({
@@ -790,56 +815,54 @@ router.post('/api/2fa/regenerate-backup', requireAuth, async (req, res) => {
 router.post('/api/2fa/verify-backup', requireAuth, rateLimitMiddleware('2fa'), async (req, res) => {
     try {
         const { backupCode } = req.body;
-        
+
         if (!backupCode) {
             return res.status(400).json({
                 success: false,
                 error: 'Backup code is required'
             });
         }
-        
-        // Use authenticated user identity, never trust client-supplied username
-        const username = req.user.username;
-        const usersData = await loadUsers();
-        const user = usersData.users.find(
-            u => u.username.toLowerCase() === username.toLowerCase()
-        );
-        
-        if (!user || !user.twoFactorEnabled || !user.twoFactorBackupCodes) {
+
+        const userRecord = await getUserRecord(req.user.userId);
+        const { user } = userRecord;
+        const secretStore = getTwoFactorSecretStore();
+        const backupCodes = user ? secretStore.getBackupCodes(userRecord) : [];
+
+        if (!user || !secretStore.isEnabled(userRecord) || backupCodes.length === 0) {
             return res.status(401).json({
                 success: false,
                 error: 'Invalid backup code'
             });
         }
-        
+
         // Check backup codes
         const normalizedCode = backupCode.toUpperCase().replace(/\s/g, '');
         let codeIndex = -1;
-        
-        for (let i = 0; i < user.twoFactorBackupCodes.length; i++) {
-            if (await bcrypt.compare(normalizedCode, user.twoFactorBackupCodes[i])) {
+
+        for (let i = 0; i < backupCodes.length; i++) {
+            if (await bcrypt.compare(normalizedCode, backupCodes[i])) {
                 codeIndex = i;
                 break;
             }
         }
-        
+
         if (codeIndex === -1) {
             return res.status(401).json({
                 success: false,
                 error: 'Invalid backup code'
             });
         }
-        
+
         // Remove used backup code
-        user.twoFactorBackupCodes.splice(codeIndex, 1);
-        await saveUsers(usersData);
-        
+        backupCodes.splice(codeIndex, 1);
+        await secretStore.updateBackupCodes(userRecord, backupCodes);
+
         res.json({
             success: true,
             message: 'Backup code accepted',
-            remainingCodes: user.twoFactorBackupCodes.length
+            remainingCodes: backupCodes.length
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Backup code verification error:', err);
         res.status(500).json({
@@ -861,13 +884,63 @@ try {
     console.warn('[Darklock Profile] sharp not installed; avatar processing disabled');
 }
 const fs = require('fs').promises;
+const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
+const BANNER_MAX_BYTES = 8 * 1024 * 1024;
+const AVATARS_DIR = path.resolve(DATA_DIR, 'avatars');
+const BANNERS_DIR = path.resolve(DATA_DIR, 'banners');
+
+async function processProfileImage(file, { storageRoot, maxBytes, width, height, quality }) {
+    validateUpload({
+        buffer: file.buffer,
+        originalName: file.originalname,
+        suppliedMime: file.mimetype,
+        allowedTypes: ['png', 'jpeg', 'webp'],
+        maxBytes,
+        storageRoot,
+    });
+
+    const processedImage = await sharp(file.buffer, {
+        failOn: 'warning',
+        limitInputPixels: 40_000_000,
+        sequentialRead: true,
+    })
+        .rotate()
+        .resize(width, height, { fit: 'cover' })
+        .jpeg({ quality, mozjpeg: true })
+        .toBuffer();
+
+    const output = validateUpload({
+        buffer: processedImage,
+        originalName: 'profile-image.jpg',
+        suppliedMime: 'image/jpeg',
+        allowedTypes: ['jpeg'],
+        maxBytes,
+        storageRoot,
+    });
+    await fs.mkdir(storageRoot, { recursive: true });
+    await fs.writeFile(output.storagePath, processedImage, { flag: 'wx', mode: 0o600 });
+    return output;
+}
+
+function imageUploadMiddleware(upload, fieldName, maxBytes) {
+    return (req, res, next) => upload.single(fieldName)(req, res, error => {
+        if (!error) return next();
+        const oversized = error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE';
+        return res.status(400).json({
+            success: false,
+            error: oversized
+                ? `The image exceeds the ${Math.floor(maxBytes / (1024 * 1024))} MB limit`
+                : 'The uploaded image type is not supported'
+        });
+    });
+}
 
 // Setup multer for avatar uploads
 const avatarStorage = multer.memoryStorage();
 const avatarUpload = multer({
     storage: avatarStorage,
     limits: {
-        fileSize: 5 * 1024 * 1024 // 5MB limit
+        fileSize: AVATAR_MAX_BYTES
     },
     fileFilter: (req, file, cb) => {
         if (file.mimetype.match(/^image\/(png|jpeg|jpg|webp)$/)) {
@@ -881,7 +954,12 @@ const avatarUpload = multer({
 /**
  * POST /profile/api/avatar - Upload avatar
  */
-router.post('/api/avatar', requireAuth, avatarUpload.single('avatar'), async (req, res) => {
+router.post(
+    '/api/avatar',
+    requireAuth,
+    imageUploadMiddleware(avatarUpload, 'avatar', AVATAR_MAX_BYTES),
+    async (req, res) => {
+    let storedImagePath = null;
     try {
         if (!sharp) {
             return res.status(503).json({
@@ -895,64 +973,65 @@ router.post('/api/avatar', requireAuth, avatarUpload.single('avatar'), async (re
                 error: 'No image file provided'
             });
         }
-        
+
         const { source, user, usersData } = await getUserRecord(req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        // Process image with sharp (resize and optimize)
-        const processedImage = await sharp(req.file.buffer)
-            .resize(256, 256, { fit: 'cover' })
-            .jpeg({ quality: 90 })
-            .toBuffer();
-        
-        // Create avatars directory if it doesn't exist
-        const avatarsDir = path.join(DATA_DIR, 'avatars');
-        await fs.mkdir(avatarsDir, { recursive: true });
-        
-        // Generate filename
-        const filename = `${user.id}-${Date.now()}.jpg`;
-        const filepath = path.join(avatarsDir, filename);
-        
-        // Save file
-        await fs.writeFile(filepath, processedImage);
-        
-        // Delete old avatar if exists
-        const oldAvatar = user.avatar;
-        if (oldAvatar && oldAvatar.startsWith('/platform/avatars/')) {
-            const oldFilename = path.basename(oldAvatar);
-            const oldFilepath = path.join(avatarsDir, oldFilename);
-            try { await fs.unlink(oldFilepath); } catch (e) { /* ignore */ }
+
+        let storedImage;
+        try {
+            storedImage = await processProfileImage(req.file, {
+                storageRoot: AVATARS_DIR,
+                maxBytes: AVATAR_MAX_BYTES,
+                width: 256,
+                height: 256,
+                quality: 90,
+            });
+            storedImagePath = storedImage.storagePath;
+        } catch {
+            return res.status(400).json({
+                success: false,
+                error: 'The avatar file is invalid or uses an unsupported image format'
+            });
         }
-        
-        // Update user record
-        const avatarUrl = `/platform/avatars/${filename}`;
+
+        const oldAvatar = user.avatar;
+        const avatarUrl = `/platform/avatars/${storedImage.generatedName}`;
         if (source === 'json') {
             user.avatar = avatarUrl;
-            await saveUsers(usersData);
+            if (!await saveUsers(usersData)) throw new Error('Failed to save avatar metadata');
+        } else {
+            await db.updateUser(req.user.userId, { avatar: avatarUrl });
         }
-        
-        // Always sync avatar to database
-        await db.updateUser(req.user.userId, { avatar: avatarUrl });
-        
+
+        if (oldAvatar && oldAvatar.startsWith('/platform/avatars/')) {
+            const oldFilename = path.basename(oldAvatar);
+            const oldFilepath = path.join(AVATARS_DIR, oldFilename);
+            try { await fs.unlink(oldFilepath); } catch (e) { /* ignore */ }
+        }
+
         res.json({
             success: true,
             avatarUrl
         });
-        
+
     } catch (err) {
+        if (storedImagePath) {
+            try { await fs.unlink(storedImagePath); } catch { /* best-effort cleanup */ }
+        }
         console.error('[Darklock Profile] Avatar upload error:', err);
         res.status(500).json({
             success: false,
             error: 'Failed to upload avatar'
         });
     }
-});
+    }
+);
 
 // ============================================================================
 // BANNER UPLOAD
@@ -961,7 +1040,7 @@ router.post('/api/avatar', requireAuth, avatarUpload.single('avatar'), async (re
 const bannerUpload = multer({
     storage: avatarStorage, // reuse memory storage
     limits: {
-        fileSize: 8 * 1024 * 1024 // 8MB limit for banners
+        fileSize: BANNER_MAX_BYTES
     },
     fileFilter: (req, file, cb) => {
         if (file.mimetype.match(/^image\/(png|jpeg|jpg|webp)$/)) {
@@ -975,7 +1054,12 @@ const bannerUpload = multer({
 /**
  * POST /profile/api/banner - Upload profile banner
  */
-router.post('/api/banner', requireAuth, bannerUpload.single('banner'), async (req, res) => {
+router.post(
+    '/api/banner',
+    requireAuth,
+    imageUploadMiddleware(bannerUpload, 'banner', BANNER_MAX_BYTES),
+    async (req, res) => {
+    let storedImagePath = null;
     try {
         if (!sharp) {
             return res.status(503).json({
@@ -989,64 +1073,65 @@ router.post('/api/banner', requireAuth, bannerUpload.single('banner'), async (re
                 error: 'No image file provided'
             });
         }
-        
+
         const { source, user, usersData } = await getUserRecord(req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
-        // Process banner image (wider format)
-        const processedImage = await sharp(req.file.buffer)
-            .resize(1200, 400, { fit: 'cover' })
-            .jpeg({ quality: 85 })
-            .toBuffer();
-        
-        // Create banners directory if it doesn't exist
-        const bannersDir = path.join(DATA_DIR, 'banners');
-        await fs.mkdir(bannersDir, { recursive: true });
-        
-        // Generate filename
-        const filename = `banner-${user.id}-${Date.now()}.jpg`;
-        const filepath = path.join(bannersDir, filename);
-        
-        // Save file
-        await fs.writeFile(filepath, processedImage);
-        
-        // Delete old banner if exists
-        const oldBanner = user.banner;
-        if (oldBanner && oldBanner.startsWith('/platform/banners/')) {
-            const oldFilename = path.basename(oldBanner);
-            const oldFilepath = path.join(bannersDir, oldFilename);
-            try { await fs.unlink(oldFilepath); } catch (e) { /* ignore */ }
+
+        let storedImage;
+        try {
+            storedImage = await processProfileImage(req.file, {
+                storageRoot: BANNERS_DIR,
+                maxBytes: BANNER_MAX_BYTES,
+                width: 1200,
+                height: 400,
+                quality: 85,
+            });
+            storedImagePath = storedImage.storagePath;
+        } catch {
+            return res.status(400).json({
+                success: false,
+                error: 'The banner file is invalid or uses an unsupported image format'
+            });
         }
-        
-        // Update user record
-        const bannerUrl = `/platform/banners/${filename}`;
+
+        const oldBanner = user.banner;
+        const bannerUrl = `/platform/banners/${storedImage.generatedName}`;
         if (source === 'json') {
             user.banner = bannerUrl;
-            await saveUsers(usersData);
+            if (!await saveUsers(usersData)) throw new Error('Failed to save banner metadata');
+        } else {
+            await db.updateUser(req.user.userId, { banner: bannerUrl });
         }
-        
-        // Always sync banner to database
-        await db.updateUser(req.user.userId, { banner: bannerUrl });
-        
+
+        if (oldBanner && oldBanner.startsWith('/platform/banners/')) {
+            const oldFilename = path.basename(oldBanner);
+            const oldFilepath = path.join(BANNERS_DIR, oldFilename);
+            try { await fs.unlink(oldFilepath); } catch (e) { /* ignore */ }
+        }
+
         res.json({
             success: true,
             bannerUrl
         });
-        
+
     } catch (err) {
+        if (storedImagePath) {
+            try { await fs.unlink(storedImagePath); } catch { /* best-effort cleanup */ }
+        }
         console.error('[Darklock Profile] Banner upload error:', err);
         res.status(500).json({
             success: false,
             error: 'Failed to upload banner'
         });
     }
-});
+    }
+);
 
 /**
  * DELETE /profile/api/banner - Remove profile banner
@@ -1055,16 +1140,15 @@ router.delete('/api/banner', requireAuth, async (req, res) => {
     try {
         const { source, user, usersData } = await getUserRecord(req.user.userId);
         if (!user) return res.status(404).json({ success: false, error: 'User not found' });
-        
+
         const currentBanner = user.banner;
         if (currentBanner && currentBanner.startsWith('/platform/banners/')) {
-            const bannersDir = path.join(DATA_DIR, 'banners');
-            try { await fs.unlink(path.join(bannersDir, path.basename(currentBanner))); } catch (e) { /* ignore */ }
+            try { await fs.unlink(path.join(BANNERS_DIR, path.basename(currentBanner))); } catch (e) { /* ignore */ }
         }
-        
+
         if (source === 'json') { user.banner = null; await saveUsers(usersData); }
         await db.updateUser(req.user.userId, { banner: null });
-        
+
         res.json({ success: true, message: 'Banner removed' });
     } catch (err) {
         console.error('[Darklock Profile] Banner remove error:', err);
@@ -1079,16 +1163,15 @@ router.delete('/api/avatar', requireAuth, async (req, res) => {
     try {
         const { source, user, usersData } = await getUserRecord(req.user.userId);
         if (!user) return res.status(404).json({ success: false, error: 'User not found' });
-        
+
         const currentAvatar = user.avatar;
         if (currentAvatar && currentAvatar.startsWith('/platform/avatars/')) {
-            const avatarsDir = path.join(DATA_DIR, 'avatars');
-            try { await fs.unlink(path.join(avatarsDir, path.basename(currentAvatar))); } catch (e) { /* ignore */ }
+            try { await fs.unlink(path.join(AVATARS_DIR, path.basename(currentAvatar))); } catch (e) { /* ignore */ }
         }
-        
+
         if (source === 'json') { user.avatar = null; await saveUsers(usersData); }
         await db.updateUser(req.user.userId, { avatar: null });
-        
+
         res.json({ success: true, message: 'Avatar removed' });
     } catch (err) {
         console.error('[Darklock Profile] Avatar remove error:', err);
@@ -1107,11 +1190,11 @@ router.delete('/api/avatar', requireAuth, async (req, res) => {
 router.get('/api/sync', requireAuth, async (req, res) => {
     try {
         const user = await db.getUserById(req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({ success: false, error: 'User not found' });
         }
-        
+
         res.json({
             success: true,
             profile: {
@@ -1139,17 +1222,17 @@ router.post('/api/sync', requireAuth, async (req, res) => {
     try {
         const { avatar, banner, displayName } = req.body;
         const updates = {};
-        
+
         if (avatar !== undefined) updates.avatar = avatar;
         if (banner !== undefined) updates.banner = banner;
         if (displayName !== undefined) updates.display_name = displayName;
-        
+
         if (Object.keys(updates).length === 0) {
             return res.status(400).json({ success: false, error: 'No updates provided' });
         }
-        
+
         await db.updateUser(req.user.userId, updates);
-        
+
         // Also update JSON file for backward compatibility
         const usersData = await loadUsers();
         const user = usersData.users.find(u => u.id === req.user.userId);
@@ -1159,7 +1242,7 @@ router.post('/api/sync', requireAuth, async (req, res) => {
             if (displayName !== undefined) user.displayName = displayName;
             await saveUsers(usersData);
         }
-        
+
         res.json({
             success: true,
             message: 'Profile synced across services'
@@ -1183,14 +1266,14 @@ router.put('/api/info', requireAuth, async (req, res) => {
 
         const { source, user, usersData } = await getUserRecord(req.user.userId);
         const updates = {};
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         // Validate display name
         if (displayName !== undefined) {
             const normalizedDisplayName = String(displayName).trim();
@@ -1205,7 +1288,7 @@ router.put('/api/info', requireAuth, async (req, res) => {
                 user.displayName = normalizedDisplayName;
             }
         }
-        
+
         // Validate and update timezone
         if (timezone !== undefined) {
             const normalizedTimezone = String(timezone);
@@ -1214,7 +1297,7 @@ router.put('/api/info', requireAuth, async (req, res) => {
                 user.timezone = normalizedTimezone;
             }
         }
-        
+
         // Validate and update language
         if (language !== undefined) {
             const normalizedLanguage = String(language);
@@ -1231,12 +1314,12 @@ router.put('/api/info', requireAuth, async (req, res) => {
         if (Object.keys(updates).length > 0) {
             await db.updateUser(user.id, updates);
         }
-        
+
         res.json({
             success: true,
             message: 'Personal info updated successfully'
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Personal info update error:', err);
         res.status(500).json({
@@ -1256,16 +1339,16 @@ router.put('/api/info', requireAuth, async (req, res) => {
 router.put('/api/preferences', requireAuth, async (req, res) => {
     try {
         const { source, user, usersData } = await getUserRecord(req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         const preferences = parseObjectField(user.preferences);
-        
+
         // Update preferences (only allow specific keys)
         const allowedKeys = ['theme', 'reducedMotion', 'compactLayout'];
         for (const key of allowedKeys) {
@@ -1280,13 +1363,13 @@ router.put('/api/preferences', requireAuth, async (req, res) => {
         }
 
         await db.updateUser(user.id, { preferences });
-        
+
         res.json({
             success: true,
             message: 'Preferences updated successfully',
             preferences
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Preferences update error:', err);
         res.status(500).json({
@@ -1306,16 +1389,16 @@ router.put('/api/preferences', requireAuth, async (req, res) => {
 router.put('/api/notifications', requireAuth, async (req, res) => {
     try {
         const { source, user, usersData } = await getUserRecord(req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         const notifications = parseObjectField(user.notifications);
-        
+
         // Update notification settings (only allow specific keys)
         const allowedKeys = ['securityAlerts', 'productUpdates', 'emailNotifications'];
         for (const key of allowedKeys) {
@@ -1330,13 +1413,13 @@ router.put('/api/notifications', requireAuth, async (req, res) => {
         }
 
         await db.updateUser(user.id, { notifications });
-        
+
         res.json({
             success: true,
             message: 'Notification settings updated successfully',
             notifications
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Notifications update error:', err);
         res.status(500).json({
@@ -1357,19 +1440,19 @@ router.put('/api/settings', requireAuth, async (req, res) => {
     try {
         const usersData = await loadUsers();
         const user = usersData.users.find(u => u.id === req.user.userId);
-        
+
         if (!user) {
             return res.status(404).json({
                 success: false,
                 error: 'User not found'
             });
         }
-        
+
         // Initialize settings if not exists
         if (!user.settings) {
             user.settings = {};
         }
-        
+
         // Update settings (only allow specific keys)
         const allowedKeys = ['defaultLandingPage', 'rememberLastApp', 'fontScaling', 'highContrast', 'betaFeatures'];
         for (const key of allowedKeys) {
@@ -1377,14 +1460,14 @@ router.put('/api/settings', requireAuth, async (req, res) => {
                 user.settings[key] = req.body[key];
             }
         }
-        
+
         await saveUsers(usersData);
-        
+
         res.json({
             success: true,
             message: 'Settings updated successfully'
         });
-        
+
     } catch (err) {
         console.error('[Darklock Profile] Settings update error:', err);
         res.status(500).json({
@@ -1422,7 +1505,7 @@ router.post('/api/disable', requireAuth, async (req, res) => {
             });
         }
 
-        const passwordValid = await bcrypt.compare(password, user.password);
+        const passwordValid = await isPasswordValid(password, user.password);
         if (!passwordValid) {
             return res.status(401).json({
                 success: false,
@@ -1444,7 +1527,7 @@ router.post('/api/disable', requireAuth, async (req, res) => {
             await saveSessions(sessionsData);
         }
 
-        console.log(`[Darklock Profile] Account disabled: ${user.username}`);
+        console.log(`[Darklock Profile] Account disabled: ${userAuditReference(user.id)}`);
 
         res.json({
             success: true,
@@ -1491,7 +1574,7 @@ router.delete('/api/delete', requireAuth, async (req, res) => {
             });
         }
 
-        const passwordValid = await bcrypt.compare(password, user.password);
+        const passwordValid = await isPasswordValid(password, user.password);
         if (!passwordValid) {
             return res.status(401).json({
                 success: false,
@@ -1511,10 +1594,21 @@ router.delete('/api/delete', requireAuth, async (req, res) => {
                 });
             }
 
+            const activeSecret = await getTwoFactorSecretStore().getActiveSecret({
+                source,
+                user,
+                usersData,
+            });
+            if (!activeSecret) {
+                return res.status(409).json({
+                    success: false,
+                    error: 'Two-factor authentication must be set up again before deleting this account'
+                });
+            }
             const verified = speakeasy.totp.verify({
-                secret: source === 'db' ? user.two_factor_secret : user.twoFactorSecret,
+                secret: activeSecret,
                 encoding: 'base32',
-                token: totpCode,
+                token: totpCode.toString().replace(/\s/g, ''),
                 window: 2
             });
 
@@ -1538,7 +1632,7 @@ router.delete('/api/delete', requireAuth, async (req, res) => {
             await saveSessions(sessionsData);
         }
 
-        console.log(`[Darklock Profile] Account deleted: ${user.username} (${user.email})`);
+        console.log(`[Darklock Profile] Account deleted: ${userAuditReference(user.id)}`);
 
         res.json({
             success: true,
@@ -1579,7 +1673,7 @@ router.put('/api/email', requireAuth, rateLimitMiddleware('profileUpdate'), asyn
             return res.status(404).json({ success: false, error: 'User not found' });
         }
 
-        const passwordValid = await bcrypt.compare(password, user.password);
+        const passwordValid = await isPasswordValid(password, user.password);
         if (!passwordValid) {
             return res.status(401).json({ success: false, error: 'Invalid password' });
         }
@@ -1593,10 +1687,21 @@ router.put('/api/email', requireAuth, rateLimitMiddleware('profileUpdate'), asyn
             if (!totpCode) {
                 return res.status(400).json({ success: false, error: '2FA code is required', requires2FA: true });
             }
+            const activeSecret = await getTwoFactorSecretStore().getActiveSecret({
+                source,
+                user,
+                usersData,
+            });
+            if (!activeSecret) {
+                return res.status(409).json({
+                    success: false,
+                    error: 'Two-factor authentication must be set up again before changing your email'
+                });
+            }
             const verified = speakeasy.totp.verify({
-                secret: source === 'db' ? user.two_factor_secret : user.twoFactorSecret,
+                secret: activeSecret,
                 encoding: 'base32',
-                token: totpCode,
+                token: totpCode.toString().replace(/\s/g, ''),
                 window: 2
             });
             if (!verified) {
@@ -1621,8 +1726,10 @@ router.put('/api/email', requireAuth, rateLimitMiddleware('profileUpdate'), asyn
             await saveUsers(usersData);
         }
 
-        console.log(`[Darklock Profile] Email changed for ${user.username}: ${newEmail}`);
-        res.json({ success: true, message: 'Email updated successfully' });
+        await revokeAllSessionsAfterSecurityChange(source, user.id);
+
+        console.log(`[Darklock Profile] Email changed for subject: ${userAuditReference(user.id)}`);
+        return finishSecurityChange(req, res, 'Email updated successfully. Sign in again to continue.');
     } catch (err) {
         console.error('[Darklock Profile] Email change error:', err);
         res.status(500).json({ success: false, error: 'Failed to update email' });
@@ -1658,7 +1765,7 @@ router.put('/api/username', requireAuth, rateLimitMiddleware('profileUpdate'), a
             return res.status(404).json({ success: false, error: 'User not found' });
         }
 
-        const passwordValid = await bcrypt.compare(password, user.password);
+        const passwordValid = await isPasswordValid(password, user.password);
         if (!passwordValid) {
             return res.status(401).json({ success: false, error: 'Invalid password' });
         }
@@ -1735,7 +1842,7 @@ router.get('/api/export', requireAuth, async (req, res) => {
             }
         };
 
-        console.log(`[Darklock Profile] Data exported for: ${user.username}`);
+        console.log(`[Darklock Profile] Data exported for subject: ${userAuditReference(user.id)}`);
         res.json(exportData);
     } catch (err) {
         console.error('[Darklock Profile] Data export error:', err);

@@ -1,23 +1,29 @@
 const fs = require('fs');
 const path = require('path');
+const {
+  DEFAULT_LOCALE,
+  getSupportedLocaleCodes,
+  normalizeLocale
+} = require('../src/i18n/locale-registry');
 
 const LOCALE_DIR = __dirname;
 const cache = {};
 
 function loadLocale(lang) {
-  if (cache[lang]) return cache[lang];
-  const file = path.join(LOCALE_DIR, `${lang}.json`);
+  const normalized = normalizeLocale(lang);
+  if (cache[normalized]) return cache[normalized];
+  const file = path.join(LOCALE_DIR, `${normalized}.json`);
   try {
     const raw = fs.readFileSync(file, 'utf8');
-    cache[lang] = JSON.parse(raw);
+    cache[normalized] = JSON.parse(raw);
   } catch (e) {
-    cache[lang] = {}; // fallback empty
+    cache[normalized] = {};
   }
-  return cache[lang];
+  return cache[normalized];
 }
 
-const base = loadLocale('en');
-['es','de','fr','pt'].forEach(loadLocale);
+const base = loadLocale(DEFAULT_LOCALE);
+getSupportedLocaleCodes().forEach(loadLocale);
 
 function interpolate(str, vars) {
   if (!vars) return str;
@@ -40,8 +46,8 @@ function resolveKey(langObj, key) {
 }
 
 function t(lang, key, vars) {
-  if (!lang) lang = 'en';
-  const langObj = loadLocale(lang) || {};
+  const normalized = normalizeLocale(lang);
+  const langObj = loadLocale(normalized) || {};
   let template = resolveKey(langObj, key);
   if (!template) {
     template = resolveKey(base, key);
@@ -50,4 +56,4 @@ function t(lang, key, vars) {
   return interpolate(template, vars);
 }
 
-module.exports = { t, loadLocale };
+module.exports = { t, loadLocale, getSupportedLocaleCodes, normalizeLocale };

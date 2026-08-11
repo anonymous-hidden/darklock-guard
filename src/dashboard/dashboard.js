@@ -9,12 +9,43 @@ const bcrypt = require('bcrypt');
 const helmet = require('helmet');
 const cors = require('cors');
 const { requireGuildAccess, BoundedMap } = require('./middleware/guildGuard');
+const { resolveGuildEntitlement, enforceTierLimits } = require('../services/tier-enforcement');
+const { featuresForTier } = require('../services/plan-catalog');
+const {
+    buildPublicBillingCatalog,
+    getConfiguredPriceId,
+    normalizeBillingInterval
+} = require('./billing-catalog');
+const {
+    buildPublicTelemetry,
+    unavailablePublicTelemetry
+} = require('./public-telemetry');
+const { buildDashboardStatusSnapshot } = require('./status-snapshot');
+const {
+    ANNOUNCEMENT_CHANNEL_KEY,
+    BOOLEAN_KEYS,
+    CHANNEL_KEYS,
+    publicNotificationSettings,
+    normalizeNotificationInput
+} = require('./notification-settings');
 const rateLimit = require('express-rate-limit');
 const axios = require('axios');
 const Stripe = require('stripe');
 const cookieParser = require('cookie-parser');
 const DarklockPlatform = require('../../darklock/server');
+const { registerPublicBugReportRoutes } = require('../../darklock/admin-v4/public-bug-reports');
 // const FileIntegrityMonitor = require('../security/fileIntegrity'); // Disabled - file not in repo
+
+const DASHBOARD_ACCESS_LEVELS = new Set(['viewer', 'moderator', 'admin']);
+
+function normalizeDashboardAccessLevel(value, fallback = 'viewer') {
+    const normalized = String(value || '').trim().toLowerCase();
+    return DASHBOARD_ACCESS_LEVELS.has(normalized) ? normalized : fallback;
+}
+
+function dashboardAccessCanManage(level) {
+    return ['moderator', 'admin'].includes(normalizeDashboardAccessLevel(level));
+}
 
 class SecurityDashboard {
     constructor(bot) {
@@ -57,7 +88,7 @@ class SecurityDashboard {
             const cspDirectives = {
                 'default-src': ["'self'"],
                 'script-src': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", "https://js.stripe.com", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "'unsafe-hashes'"],
-                'script-src-elem': ["'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", "https://js.stripe.com", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "'unsafe-hashes'"],
+                'script-src-elem': ["'self'", "'unsafe-inline'", "https://js.stripe.com", "https://cdn.jsdelivr.net", "https://static.cloudflareinsights.com", "'unsafe-hashes'"],
                 'script-src-attr': ["'unsafe-inline'"],
                 'frame-src': ["https://js.stripe.com", "https://hooks.stripe.com", "https://accounts.google.com"],
                 'connect-src': ["'self'", "https://api.stripe.com", "https://cdn.jsdelivr.net", "https://accounts.google.com", "https://oauth2.googleapis.com", "https://www.googleapis.com", wsUrl],
@@ -107,7 +138,7 @@ class SecurityDashboard {
             origin: corsOrigin,
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
+            allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-CSRF-Token']
         }));
         this.server = null;
         // WebSocket server is created when starting.
@@ -124,11 +155,14 @@ class SecurityDashboard {
         this.stripe = stripeSecretKey ? new Stripe(stripeSecretKey, { apiVersion: '2024-06-20' }) : null;
         this.billingConfig = {
             proPriceId: process.env.STRIPE_PRO_PRICE_ID,
+            proYearlyPriceId: process.env.STRIPE_PRO_YEARLY_PRICE_ID || '',
             enterprisePriceId: process.env.STRIPE_ENTERPRISE_PRICE_ID,
+            enterpriseYearlyPriceId: process.env.STRIPE_ENTERPRISE_YEARLY_PRICE_ID || '',
             domain: process.env.DOMAIN,
             publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || process.env.STRIPE_PUBLISHABLE || ''
         };
         this._stripePriceModeCache = new Map();
+        this._publicBillingCatalogCache = null;
 
         // In-memory rate limit tracking for dashboard endpoints
         // SECURITY FIX: Use BoundedMap to prevent unbounded memory growth
@@ -201,7 +235,11 @@ class SecurityDashboard {
         });
 
         // Stripe checkout session endpoint (REQUIRES AUTH)
-        this.app.post('/api/stripe/create-checkout-session', this.authenticateToken.bind(this), async (req, res) => {
+        this.app.post(
+            '/api/stripe/create-checkout-session',
+            this.authenticateToken.bind(this),
+            this.validateCSRF.bind(this),
+            async (req, res) => {
             try {
                 console.log('[Stripe Checkout] Creating session for user:', req.user);
                 
@@ -229,16 +267,22 @@ class SecurityDashboard {
                     return res.status(400).json({ error: 'Invalid plan selected' });
                 }
 
+                // Billing interval: monthly (default) or yearly. Accepts a few aliases.
+                const billingInterval = normalizeBillingInterval(
+                    req.body?.interval || req.body?.billingInterval || 'monthly'
+                );
+                if (!billingInterval) {
+                    return res.status(400).json({ error: 'Invalid billing interval selected' });
+                }
+
                 // Map requested plan to internal plan name + price ID
                 const isEnterprise = requestedPlan === 'enterprise';
                 const plan = isEnterprise ? 'enterprise' : 'pro';
-                const priceId = isEnterprise
-                    ? (this.billingConfig.enterprisePriceId || this.billingConfig.proPriceId)
-                    : this.billingConfig.proPriceId;
+                const priceId = getConfiguredPriceId(this.billingConfig, plan, billingInterval);
 
                 if (!priceId) {
-                    console.error('[Stripe Checkout] Price ID not configured for plan:', plan);
-                    return res.status(503).json({ error: `Stripe ${plan} price is not configured` });
+                    console.error('[Stripe Checkout] Price ID not configured for plan:', plan, billingInterval);
+                    return res.status(503).json({ error: `Stripe ${plan} ${billingInterval} price is not configured` });
                 }
 
                 // Enterprise: user-wide — no specific guild required
@@ -261,6 +305,9 @@ class SecurityDashboard {
                     // (A user CAN still buy Pro for a different, unpaid server.)
                     try {
                         const currentPlan = await this.bot.getGuildPlan(guildId);
+                        if (currentPlan?.entitlement_state === 'unavailable') {
+                            return res.status(503).json({ error: 'Plan verification is temporarily unavailable' });
+                        }
                         if (currentPlan?.is_active) {
                             const effective = currentPlan.effectivePlan || currentPlan.plan;
                             if (effective === 'enterprise') {
@@ -271,7 +318,8 @@ class SecurityDashboard {
                             }
                         }
                     } catch (planErr) {
-                        console.warn('[Stripe Checkout] Could not verify existing guild plan:', planErr.message);
+                        this.bot.logger?.error('[Stripe Checkout] Existing guild plan lookup failed:', planErr);
+                        return res.status(503).json({ error: 'Plan verification is temporarily unavailable' });
                     }
                 } else {
                     // Enterprise covers every server the user is in — block buying it twice.
@@ -287,11 +335,12 @@ class SecurityDashboard {
                             return res.status(400).json({ error: 'You already have an active DarkLock Enterprise subscription.' });
                         }
                     } catch (entErr) {
-                        console.warn('[Stripe Checkout] Could not verify existing enterprise plan:', entErr.message);
+                        this.bot.logger?.error('[Stripe Checkout] Existing Enterprise lookup failed:', entErr);
+                        return res.status(503).json({ error: 'Plan verification is temporarily unavailable' });
                     }
                 }
 
-                const priceModeCheck = await this.validateStripePriceMode(priceId);
+                const priceModeCheck = await this.validateStripePriceMode(priceId, billingInterval);
                 if (!priceModeCheck.ok) {
                     console.error('[Stripe Checkout] Price mode validation failed:', priceModeCheck.error);
                     return res.status(503).json({ error: priceModeCheck.error });
@@ -306,7 +355,7 @@ class SecurityDashboard {
                             headers: { Authorization: `Bearer ${tokenData.accessToken}` }
                         });
                         customerEmail = userResponse.data.email;
-                        console.log('[Stripe Checkout] Retrieved customer email:', customerEmail);
+                        console.log('[Stripe Checkout] Retrieved billing email from Discord OAuth');
                     } catch (e) {
                         console.warn('[Stripe Checkout] Could not retrieve user email:', e.message);
                     }
@@ -315,7 +364,15 @@ class SecurityDashboard {
                 console.log('[Stripe Checkout] Creating session with metadata:', { userId, guildId, plan });
                 const baseUrl = process.env.DASHBOARD_ORIGIN || this.billingConfig.domain || 'http://localhost:3001';
 
-                const session = await this.stripe.checkout.sessions.create({
+                // Success/cancel URLs are env-overridable; the success URL must
+                // carry the Stripe session id placeholder for post-payment status.
+                let successUrl = process.env.STRIPE_SUCCESS_URL || `${baseUrl}/payment-success.html`;
+                if (!successUrl.includes('{CHECKOUT_SESSION_ID}')) {
+                    successUrl += (successUrl.includes('?') ? '&' : '?') + 'session_id={CHECKOUT_SESSION_ID}';
+                }
+                const cancelUrl = process.env.STRIPE_CANCEL_URL || `${baseUrl}/payment-failed.html?error=cancelled`;
+
+                const checkoutOptions = {
                     payment_method_types: ['card'],
                     line_items: [{
                         price: priceId,
@@ -328,6 +385,7 @@ class SecurityDashboard {
                             user_id: userId,
                             guild_id: isEnterprise ? '' : (guildId || ''),
                             plan: plan,
+                            billing_interval: billingInterval,
                             ...(isEnterprise ? { all_guilds: 'true' } : {})
                         }
                     },
@@ -335,11 +393,16 @@ class SecurityDashboard {
                         user_id: userId,
                         guild_id: isEnterprise ? '' : (guildId || ''),
                         plan: plan,
+                        billing_interval: billingInterval,
                         ...(isEnterprise ? { all_guilds: 'true' } : {})
                     },
-                    success_url: `${baseUrl}/payment-success.html?session_id={CHECKOUT_SESSION_ID}`,
-                    cancel_url: `${baseUrl}/payment-failed.html?error=cancelled`,
-                });
+                    success_url: successUrl,
+                    cancel_url: cancelUrl,
+                };
+                const idempotencyKey = crypto.createHash('sha256')
+                    .update(`${userId}:${plan}:${guildId || 'user'}:${billingInterval}:${Math.floor(Date.now() / 300000)}`)
+                    .digest('hex');
+                const session = await this.stripe.checkout.sessions.create(checkoutOptions, { idempotencyKey });
 
                 console.log('[Stripe Checkout] Session created:', session.id);
                 res.json({ 
@@ -416,130 +479,62 @@ class SecurityDashboard {
                     }
                 }
 
-                // Generate activation code (one-time use for initial setup)
-                const crypto = require('crypto');
-                const code = crypto.randomBytes(8).toString('hex').toUpperCase();
-                const customerEmail = session.customer_details?.email || '';
+                // ── Idempotent post-payment sync ────────────────────────────
+                // The Stripe webhook is the source of truth for entitlements.
+                // This endpoint only (a) reports status back to the success page
+                // and (b) acts as a fallback sync if the webhook is delayed.
+                // Revisiting the page must NOT mint new codes or re-send email.
                 const subscriptionId = session.subscription?.id || session.subscription;
-                const customerId = session.customer;
-                // Honor the purchased tier (pro vs enterprise) instead of assuming pro.
                 const metadataPlan = (String(session.metadata?.plan || '').toLowerCase() === 'enterprise') ? 'enterprise' : 'pro';
 
-                // Save subscription to database
-                if (this.bot?.database?.db) {
-                    // Save activation code linked to subscription
-                    this.bot.database.db.run(
-                        `INSERT INTO pro_codes (code, created_by, status, duration_days, max_uses, expires_at, created_at) 
-                         VALUES (?, ?, 'active', 30, 1, datetime('now', '+30 days'), datetime('now'))`,
-                        [code, `stripe_sub:${subscriptionId}`],
-                        (err) => {
-                            if (err) {
-                                console.error('[Stripe] Failed to save pro code:', err);
-                            } else {
-                                console.log('[Stripe] Pro code saved:', code, '(Subscription:', subscriptionId, ')');
-                            }
-                        }
-                    );
-
-                    // Create subscriptions table if it doesn't exist
-                    this.bot.database.db.run(`
-                        CREATE TABLE IF NOT EXISTS stripe_subscriptions (
-                            subscription_id TEXT PRIMARY KEY,
-                            customer_id TEXT NOT NULL,
-                            customer_email TEXT,
-                            guild_id TEXT,
-                            user_id TEXT,
-                            status TEXT NOT NULL,
-                            plan_type TEXT,
-                            current_period_start INTEGER,
-                            current_period_end INTEGER,
-                            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-                        )
-                    `);
-
-                    // Save subscription info
-                    this.bot.database.db.run(
-                        `INSERT OR REPLACE INTO stripe_subscriptions 
-                         (subscription_id, customer_id, customer_email, guild_id, user_id, status, plan_type, current_period_start, current_period_end, updated_at) 
-                         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, datetime('now'))`,
-                        [
-                            subscriptionId,
-                            customerId,
-                            customerEmail,
-                            metadataGuildId || null,
-                            userId,
-                            metadataPlan,
-                            session.subscription?.current_period_start,
-                            session.subscription?.current_period_end
-                        ],
-                        (err) => {
-                            if (err) {
-                                console.error('[Stripe] Failed to save subscription:', err);
-                            } else {
-                                console.log('[Stripe] Subscription saved:', subscriptionId);
-                            }
-                        }
-                    );
+                if (!subscriptionId) {
+                    return res.status(400).json({ error: 'No subscription attached to this session' });
                 }
 
-                // Bind subscription to a guild so /commands and dashboard tier checks work
-                if (metadataGuildId && this.bot?.database?.setGuildSubscription) {
+                // Has this subscription already been recorded (webhook or earlier visit)?
+                const existingSub = await this.bot.database.get(
+                    `SELECT subscription_id, status, plan_type FROM stripe_subscriptions WHERE subscription_id = ?`,
+                    [subscriptionId]
+                ).catch(() => null);
+
+                // Fallback: webhook hasn't landed yet — sync server-side from the
+                // live Stripe subscription (upsert-idempotent, real status).
+                if (!existingSub) {
                     try {
-                        await this.bot.database.setGuildSubscription(metadataGuildId, {
-                            plan: metadataPlan,
-                            status: 'active',
-                            current_period_end: session.subscription?.current_period_end || null,
-                            stripe_customer_id: customerId,
-                            stripe_subscription_id: subscriptionId
-                        });
-                        console.log('[Stripe] Guild subscription set:', metadataGuildId, '->', metadataPlan);
-                    } catch (e) {
-                        console.error('[Stripe] Failed to set guild subscription:', e.message);
+                        const liveSubscription = typeof session.subscription === 'object' && session.subscription?.items
+                            ? session.subscription
+                            : await this.stripe.subscriptions.retrieve(subscriptionId);
+                        const mergedMetadata = {
+                            ...(session.metadata || {}),
+                            ...(liveSubscription.metadata || {})
+                        };
+                        await this.processSubscriptionEvent({ ...liveSubscription, metadata: mergedMetadata });
+                        console.log('[Stripe Session] Fallback sync applied for subscription:', subscriptionId);
+                    } catch (syncErr) {
+                        console.error('[Stripe Session] Fallback sync failed:', syncErr.message);
                     }
                 }
 
-                // Bust cached plan lookups so the new tier applies immediately
-                // (covers Enterprise, which has no guild binding).
+                // Bust cached plan lookups so the new tier applies immediately.
                 this.clearUserPlanCache(userId);
+                try {
+                    const entitlements = require('../services/entitlements').getEntitlementService(this.bot);
+                    entitlements.clearCache(userId);
+                    if (metadataGuildId) entitlements.clearCache(metadataGuildId);
+                } catch (e) { /* non-fatal */ }
 
-                // Send email
-                if (customerEmail) {
-                    console.log('[Stripe Session] Attempting to send email to:', customerEmail);
-                    try {
-                        const emailUtil = require('../utils/email');
-                        const emailSent = await emailUtil.sendEmail({
-                            to: customerEmail,
-                            subject: 'DarkLock Pro Activation Code',
-                            text: `Hi there,
+                // Report the REAL recorded status (webhook-confirmed if present).
+                const recordedSub = existingSub || await this.bot.database.get(
+                    `SELECT subscription_id, status, plan_type FROM stripe_subscriptions WHERE subscription_id = ?`,
+                    [subscriptionId]
+                ).catch(() => null);
 
-Thank you for subscribing to DarkLock Pro.
-
-Your activation code is:
-
-${code}
-
-Your selected Discord server is being upgraded automatically. Keep this code as a fallback if you need to activate Pro manually.
-
-Stripe manages the subscription amount and billing interval shown during checkout. You can manage billing through the authenticated DarkLock dashboard when a billing profile exists for the server.
-
-If you need help, use the support channel linked on darklock.net.
-
-DarkLock`
-                        });
-                        console.log('[Stripe Session] Email send result:', emailSent ? 'SUCCESS' : 'FAILED');
-                    } catch (e) {
-                        console.error('[Stripe Session] Failed to send activation code email:', e.message, e.stack);
-                    }
-                } else {
-                    console.log('[Stripe Session] No customer email available; skipping activation email');
-                }
-
-                console.log('[Stripe Session] Sending response with code:', code);
-                res.json({ 
-                    code, 
-                    email: customerEmail,
+                res.json({
                     subscriptionId,
+                    plan: recordedSub?.plan_type || metadataPlan,
+                    status: recordedSub?.status || 'processing',
+                    guildId: metadataGuildId || null,
+                    webhookConfirmed: Boolean(existingSub),
                     planType: 'subscription'
                 });
             } catch (error) {
@@ -552,80 +547,18 @@ DarkLock`
             }
         });
 
-        // ============================
-        // Premium gating middleware - Checks Stripe subscriptions
-        // ============================
-        this.requirePremium = async (req, res, next) => {
-            try {
-                const userId = req.user?.userId;
-                if (!userId) {
-                    // For HTML pages, redirect to login
-                    if (req.path.endsWith('.html') || !req.path.startsWith('/api/')) {
-                        return res.redirect('/login?premium_required=true');
-                    }
-                    return res.status(401).json({ error: 'Unauthorized - valid JWT required', premium: true });
-                }
-
-                const entitlement = await this.getUserPlan(userId);
-                req.user.plan = entitlement.plan;
-                req.user.isPremium = entitlement.isPremium;
-
-                if (!entitlement.isPremium) {
-                    console.log('[Premium Gate] Access denied for user:', userId);
-                    // For HTML pages, show upgrade page
-                    if (req.path.endsWith('.html') || !req.path.startsWith('/api/')) {
-                        return res.status(403).send(`
-                            <!DOCTYPE html>
-                            <html>
-                            <head>
-                                <title>Premium Required - DarkLock</title>
-                                <link rel="stylesheet" href="/css/premium-gating.css">
-                                <style>
-                                    body { margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); font-family: 'Inter', sans-serif; }
-                                    .premium-required { background: white; border-radius: 20px; padding: 60px 40px; max-width: 500px; text-align: center; box-shadow: 0 25px 80px rgba(0,0,0,0.3); }
-                                    .premium-required h1 { margin: 0 0 20px; color: #1a1a2e; font-size: 32px; }
-                                    .premium-required p { color: #666; margin: 0 0 30px; line-height: 1.6; }
-                                    .premium-icon { width: 80px; height: 80px; background: linear-gradient(135deg, #ffc107 0%, #ff9800 100%); border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 30px; }
-                                    .premium-icon i { font-size: 40px; color: #000; }
-                                    .btn-upgrade { background: linear-gradient(135deg, #ffc107 0%, #ff9800 100%); color: #000; border: none; padding: 16px 40px; border-radius: 10px; font-weight: 700; font-size: 16px; cursor: pointer; text-decoration: none; display: inline-block; margin: 10px; }
-                                    .btn-back { background: #e0e0e0; color: #333; border: none; padding: 16px 40px; border-radius: 10px; font-weight: 600; font-size: 16px; cursor: pointer; text-decoration: none; display: inline-block; margin: 10px; }
-                                </style>
-                                <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-                            </head>
-                            <body>
-                                <div class="premium-required">
-                                    <div class="premium-icon"><i class="fas fa-crown"></i></div>
-                                    <h1>Premium Feature</h1>
-                                    <p>This feature is only available to premium subscribers. Upgrade now to unlock advanced analytics, tickets, anti-nuke, anti-phishing, and more!</p>
-                                    <a href="/payment.html" class="btn-upgrade"><i class="fas fa-crown"></i> Upgrade to Premium</a>
-                                    <a href="/dashboard" class="btn-back"><i class="fas fa-arrow-left"></i> Back to Dashboard</a>
-                                </div>
-                            </body>
-                            </html>
-                        `);
-                    }
-                    return res.status(403).json({ error: 'Premium subscription required', premium: true });
-                }
-
-                console.log('[Premium Gate] Access granted for user:', userId);
-                next();
-            } catch (e) { 
-                console.error('[Premium Gate] Error:', e);
-                return res.status(500).json({ error: 'Authentication error' }); 
-            }
-        };
-        
-        // Legacy requirePro middleware - alias to requirePremium
+        // Compatibility names delegate to the selected server's canonical
+        // entitlement guard. A user-level subscription must never authorize a
+        // paid action on a server the request has not already authorized.
+        this.requirePremium = this._requireTier('pro');
         this.requirePro = this.requirePremium;
 
         // Server-side premium gate for all premium page paths (prevents direct URL bypass)
         // FAIR MODEL: Only lock truly advanced features, keep core functionality free
-        const premiumPaths = new Set([
-            '/dashboard/console',           // Premium: Advanced bot console
-            '/access-generator',            // Premium: Access code generation
-            '/access-share'                 // Premium: Access sharing
-            // FREE: tickets, analytics, help, all setup pages (anti-raid, anti-spam, moderation, antinuke, anti-phishing, verification, autorole)
-        ]);
+        // Paid dashboard pages are allowed to render their locked state. The
+        // selected guild is only known after authentication, and every paid API
+        // below enforces that guild's entitlement independently.
+        const premiumPaths = new Set();
 
         // Pre-gate rate limiter: catch runaway browser polling BEFORE hitting auth/DB
         this._consolePollBucket = new Map();
@@ -648,18 +581,11 @@ DarkLock`
             });
         });
 
-        // FAIR MODEL: Only lock advanced API endpoints
-        const premiumApiPrefixes = [
-            '/api/console',                 // Premium: Bot console API
-            '/api/ai'                       // Premium: AI features
-            // FREE: analytics, security, actions, lockdown, logs, tickets, verification, snapshots, rollback, alerts
-        ];
-
-        const premiumApiExact = new Set([
-            '/api/update-advanced-settings',    // Premium: Advanced settings only
-            '/api/advanced-settings'            // Premium: Advanced settings only
-            // FREE: overview-stats, levels/reset
-        ]);
+        // Paid API actions are gated at their concrete guild routes. Keeping
+        // this legacy prefix hook empty prevents a user-level subscription bit
+        // from overriding the selected server's authoritative entitlement.
+        const premiumApiPrefixes = [];
+        const premiumApiExact = new Set();
 
         this.app.use((req, res, next) => {
             if (!req.path.startsWith('/api/')) return next();
@@ -889,79 +815,28 @@ DarkLock`
     }
 
     async getUserPlan(userId) {
-        if (!userId) return { plan: 'free', isPremium: false, isEnterprise: false };
-
-        // Local admin login is always full-access (Enterprise) in the bot dashboard.
-        if (userId === 'admin') {
-            return { plan: 'enterprise', isPremium: true, isEnterprise: true };
+        if (!userId) {
+            return { plan: 'free', isPremium: false, isEnterprise: false, state: 'current' };
         }
-
-        // Cache results for 15s to prevent DB saturation from rapid polls while
-        // still reflecting admin grants / purchases quickly.
-        if (!this._userPlanCache) this._userPlanCache = new Map();
-        const cached = this._userPlanCache.get(userId);
-        if (cached && Date.now() < cached.expires) return cached.result;
-
-        const RANK = { free: 0, pro: 1, enterprise: 2 };
-        const NAME = ['free', 'pro', 'enterprise'];
-        let best = 0;
-
-        // 1) Admin manual grant (Discord-user-scoped comp).
-        try {
-            const manual = await this.bot.database.getManualUserPlan(userId);
-            if (manual && RANK[manual] != null) best = Math.max(best, RANK[manual]);
-        } catch (e) { /* table may not exist yet */ }
-
-        // 2) Active Stripe subscription for this Discord user (pro/enterprise).
-        try {
-            const subscription = await new Promise((resolve) => {
-                this.bot.database.db.get(
-                    `SELECT ss.plan_type
-                     FROM stripe_subscriptions ss
-                     LEFT JOIN users u ON (u.id = ss.user_id OR u.email = ss.customer_email)
-                     WHERE ss.status IN ('active', 'trialing')
-                       AND (ss.current_period_end IS NULL OR ss.current_period_end > CAST(strftime('%s','now') AS INTEGER))
-                       AND (
-                            ss.user_id = ?
-                            OR u.id = ?
-                            OR u.discord_id = ?
-                            OR ss.customer_email = (
-                                SELECT email FROM users WHERE id = ? OR discord_id = ? LIMIT 1
-                            )
-                       )
-                     ORDER BY COALESCE(ss.updated_at, ss.created_at) DESC, ss.created_at DESC
-                     LIMIT 1`,
-                    [userId, userId, userId, userId, userId],
-                    (err, row) => resolve(err ? null : row)
-                );
-            });
-            if (subscription) {
-                const t = String(subscription.plan_type || 'pro').toLowerCase();
-                best = Math.max(best, RANK[t] != null ? RANK[t] : RANK.pro);
-            }
-        } catch (e) { /* ignore */ }
-
-        // 3) Legacy is_pro flag on the bot users table.
-        try {
-            const user = await new Promise((resolve) => {
-                this.bot.database.db.get(
-                    `SELECT is_pro FROM users WHERE discord_id = ? OR id = ?`,
-                    [userId, userId],
-                    (err, row) => resolve(err ? null : row)
-                );
-            });
-            if (user && user.is_pro) best = Math.max(best, RANK.pro);
-        } catch (e) { /* ignore */ }
-
-        const plan = NAME[best] || 'free';
-        const result = { plan, isPremium: best > 0, isEnterprise: best >= RANK.enterprise };
-        this._userPlanCache.set(userId, { result, expires: Date.now() + 15000 });
-        return result;
+        const service = require('../services/entitlements').getEntitlementService(this.bot);
+        const entitlement = await service.getUserEntitlement(userId);
+        return {
+            plan: entitlement.tier,
+            isPremium: entitlement.state === 'current' && entitlement.allowed,
+            isEnterprise: entitlement.state === 'current' && entitlement.tier === 'enterprise',
+            state: entitlement.state,
+            source: entitlement.source,
+            reason: entitlement.reason,
+            expiresAt: entitlement.expiresAt
+        };
     }
 
     /** Invalidate a cached plan so admin grants / purchases apply immediately. */
     clearUserPlanCache(userId) {
         if (this._userPlanCache && userId) this._userPlanCache.delete(String(userId));
+        if (userId) {
+            require('../services/entitlements').getEntitlementService(this.bot).clearCache(String(userId));
+        }
     }
 
     // Simple cookie parser (avoid extra dependency)
@@ -977,9 +852,9 @@ DarkLock`
     }
 
     setupRoutes() {
-        // Make the external website the first page people see
+        // The product platform is the canonical public entry point.
         this.app.get('/', (req, res) => {
-            res.redirect('/site/');
+            res.redirect('/platform');
         });
 
         // Preserve previous landing page at /landing
@@ -988,13 +863,10 @@ DarkLock`
         });
 
         // Web verification page (public - no auth required)
-        this.app.get(['/verify/:token', '/verify/:guildId/:userId'], (req, res) => {
+        this.app.get('/verify/:token', (req, res) => {
             const trace = {
                 host: req.get('host'),
-                originalUrl: req.originalUrl,
-                tokenTail: req.params.token ? String(req.params.token).slice(-8) : null,
-                guildId: req.params.guildId || null,
-                userId: req.params.userId || null,
+                hasToken: Boolean(req.params.token),
                 userAgent: req.get('user-agent') || null
             };
             this.bot.logger?.info('[WebVerifyTrace] GET /verify reached dashboard server', trace);
@@ -1075,12 +947,12 @@ DarkLock`
         });
 
         // Bot Console view (PREMIUM)
-        this.app.get('/dashboard/console', this.authenticateToken.bind(this), this.requirePremium, (req, res) => {
+        this.app.get('/dashboard/console', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/console.html'));
         });
 
         // Bot Console API: fetch per-guild logs (SECURITY: auth + guild access required)
-        this.app.get('/api/logs/:guildId', this.authenticateToken.bind(this), this._requireGuildAccess(), async (req, res) => {
+        this.app.get('/api/logs/:guildId', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), async (req, res) => {
             try {
                 const guildId = req.guildId;
                 let buf = [];
@@ -1108,7 +980,7 @@ DarkLock`
         });
 
         // Bot Console API: clear per-guild logs (SECURITY: auth + guild access required)
-        this.app.post('/api/logs/:guildId/clear', this.authenticateToken.bind(this), this._requireGuildAccess(), async (req, res) => {
+        this.app.post('/api/logs/:guildId/clear', this.authenticateToken.bind(this), this.validateCSRF.bind(this), this._requireGuildAccess(), this._requireTier('pro'), async (req, res) => {
             try {
                 const guildId = req.guildId;
                 if (this.bot?.consoleBuffer) this.bot.consoleBuffer.set(guildId, []);
@@ -1132,6 +1004,10 @@ DarkLock`
         });
 
         // Setup pages
+        this.app.get('/setup', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/dashboard');
+        });
+
         this.app.get('/setup/security', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/setup-security.html'));
         });
@@ -1160,14 +1036,19 @@ DarkLock`
             res.sendFile(path.join(__dirname, 'views/setup-features.html'));
         });
 
-        // AI settings page
+        // AI settings are managed from the dashboard. The old standalone view was
+        // never shipped, so keep the legacy URL useful without serving a 404.
         this.app.get('/setup/ai', this.authenticateToken.bind(this), (req, res) => {
-            res.sendFile(path.join(__dirname, 'views/setup-ai.html'));
+            res.redirect('/dashboard');
         });
 
-        // Anti-nuke setup page - FREE
+        // Anti-nuke setup page - Pro (API enforcement is server-side)
         this.app.get('/setup/antinuke', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/setup-antinuke-modern.html'));
+        });
+
+        this.app.get('/setup/anti-nuke', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/antinuke');
         });
 
         // Access code page for non-admin users
@@ -1183,6 +1064,10 @@ DarkLock`
         // Welcome & Goodbye setup page
         this.app.get('/setup/welcome', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/setup-welcome-goodbye-redesign.html'));
+        });
+
+        this.app.get('/setup/goodbye', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/welcome');
         });
         
         // Anti-Raid setup page
@@ -1250,114 +1135,10 @@ DarkLock`
 
         // Bug report submission endpoints (public — no auth required)
         // Shared handler writing into admin-v4's bug_reports_v2 table
-        const _submitBugReportV2 = async (req, res) => {
-            try {
-                const adminQueries = require('../../darklock/admin-v4/db/queries');
-                const { type, source, reporter, email, title, description, severity,
-                        app_version, environment, logs, timestamp, userAgent } = req.body;
-
-                if (!title || !description) {
-                    return res.status(400).json({ success: false, error: 'Title and description are required' });
-                }
-
-                const report = await adminQueries.createBugReport({
-                    source: source || 'site',
-                    reporter: reporter || email || 'Anonymous',
-                    email: email || null,
-                    title,
-                    description,
-                    severity: severity || 'medium',
-                    app_version: app_version || null,
-                    environment: environment || null,
-                    // attach legacy fields (type, userAgent, timestamp) into logs for reference
-                    logs: logs || `Type: ${type || 'bug'} | UA: ${userAgent || req.headers['user-agent'] || ''} | At: ${timestamp || new Date().toISOString()}`,
-                    user_agent: userAgent || req.headers['user-agent'] || null,
-                    ip_address: req.ip || req.connection?.remoteAddress || null,
-                });
-
-                res.json({ success: true, report });
-            } catch (error) {
-                console.error('[Dashboard] Bug report submission error:', error);
-                res.status(500).json({ success: false, error: 'Failed to submit bug report' });
-            }
-        };
-
-        // Legacy path (kept for any existing integrations)
-        this.app.post('/api/bug-report', express.json(), _submitBugReportV2);
-        // New canonical public path (same as platform server, no auth required)
-        this.app.post('/api/v4/admin/bug-reports/submit', express.json(), _submitBugReportV2);
-
-        // Admin: Get bug reports
-        this.app.get('/api/admin/bug-reports', this.authenticateToken.bind(this), async (req, res) => {
-            try {
-                // Check if user is admin (from JWT token)
-                if (!req.user || (req.user.role !== 'admin' && req.user.role !== 'owner')) {
-                    return res.status(403).json({ error: 'Admin access required' });
-                }
-
-                // Use Darklock database module
-                const darklockDb = require('../../darklock/utils/database');
-                
-                // Check if database is ready
-                if (!darklockDb.ready) {
-                    return res.status(503).json({ error: 'Database not ready' });
-                }
-
-                // Ensure table exists
-                await darklockDb.run(`CREATE TABLE IF NOT EXISTS bug_reports (
-                    id INTEGER PRIMARY KEY,
-                    type TEXT NOT NULL,
-                    severity TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    environment TEXT,
-                    email TEXT,
-                    timestamp TEXT NOT NULL,
-                    userAgent TEXT,
-                    status TEXT DEFAULT 'open'
-                )`);
-
-                // Get all bug reports
-                const reports = await darklockDb.all(`SELECT * FROM bug_reports ORDER BY timestamp DESC`);
-
-                res.json({ reports: reports || [] });
-            } catch (error) {
-                console.error('Error fetching bug reports:', error);
-                res.status(500).json({ error: 'Failed to fetch bug reports', details: error.message });
-            }
-        });
-
-        // Admin: Update bug report status
-        this.app.put('/api/admin/bug-reports/:id', this.authenticateToken.bind(this), express.json(), async (req, res) => {
-            try {
-                // Check if user is admin (from JWT token)
-                if (!req.user || (req.user.role !== 'admin' && req.user.role !== 'owner')) {
-                    return res.status(403).json({ error: 'Admin access required' });
-                }
-
-                const { status } = req.body;
-                const reportId = req.params.id;
-
-                // Use Darklock database module
-                const darklockDb = require('../../darklock/utils/database');
-                
-                // Check if database is ready
-                if (!darklockDb.ready) {
-                    return res.status(503).json({ error: 'Database not ready' });
-                }
-
-                // Update status
-                await darklockDb.run('UPDATE bug_reports SET status = ? WHERE id = ?', [status, reportId]);
-
-                res.json({ success: true });
-            } catch (error) {
-                console.error('Error updating bug report:', error);
-                res.status(500).json({ error: 'Failed to update bug report' });
-            }
-        });
+        registerPublicBugReportRoutes(this.app);
 
         // Anti-Phishing setup page (PREMIUM)
-        this.app.get('/setup/anti-phishing', this.authenticateToken.bind(this), this.requirePremium, (req, res) => {
+        this.app.get('/setup/anti-phishing', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/setup-anti-phishing-modern.html'));
         });
 
@@ -1367,23 +1148,51 @@ DarkLock`
         });
 
         // Auto Role & Reaction Roles page (PREMIUM)
-        this.app.get('/setup/autorole', this.authenticateToken.bind(this), this.requirePremium, (req, res) => {
+        this.app.get('/setup/autorole', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/setup-autorole.html'));
         });
 
+        this.app.get('/setup/reactionroles', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/autorole');
+        });
+
+        this.app.get('/setup/permissions', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/command-permissions');
+        });
+
+        this.app.get('/setup/wordfilter', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/moderation');
+        });
+
+        this.app.get('/setup/automod', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/moderation');
+        });
+
+        this.app.get('/setup/webhook-protection', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/security');
+        });
+
         // Access Generator page (PREMIUM) — merged into /access-share#codes
-        this.app.get('/access-generator', this.authenticateToken.bind(this), this.requirePremium, (req, res) => {
+        this.app.get('/access-generator', this.authenticateToken.bind(this), (req, res) => {
             res.redirect('/access-share#codes');
         });
 
         // Access Share page (PREMIUM) — unified access management (users, roles, codes)
-        this.app.get('/access-share', this.authenticateToken.bind(this), this.requirePremium, (req, res) => {
+        this.app.get('/access-share', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/access-share.html'));
         });
 
         // Notifications & Logs page - FREE (with premium sections)
         this.app.get('/setup/notifications', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/setup-notifications.html'));
+        });
+
+        this.app.get('/setup/logging', this.authenticateToken.bind(this), (req, res) => {
+            res.redirect('/setup/notifications');
+        });
+
+        this.app.get('/logs', this.authenticateToken.bind(this), (req, res) => {
+            res.sendFile(path.join(__dirname, 'views/logs.html'));
         });
 
         // Help page with command reference - FREE
@@ -1395,7 +1204,7 @@ DarkLock`
         });
 
         // Command permissions page
-        this.app.get('/command-permissions', (req, res) => {
+        this.app.get('/command-permissions', this.authenticateToken.bind(this), (req, res) => {
             res.sendFile(path.join(__dirname, 'views/command-permissions.html'));
         });
 
@@ -1407,47 +1216,37 @@ DarkLock`
         // Public stats endpoint (no auth required) — used by /site/ landing page
         this.app.get('/api/public/stats', async (req, res) => {
             try {
-                let threatsBlocked = 0;
-                let totalMembers = 0;
-                let guildsProtected = 0;
-                const responseTimeMs = this.bot?.client?.ws?.ping ?? Math.round(40 + Math.random() * 20);
-
-                if (this.bot?.database) {
-                    try {
-                        const threatRow = await this.bot.database.get(
-                            `SELECT COUNT(*) as c FROM action_logs WHERE action_type IN ('BAN','KICK','TIMEOUT','WARN','DELETE_MESSAGE','MUTE')`
-                        );
-                        threatsBlocked = threatRow?.c || 0;
-                    } catch { /* ignore */ }
-
-                    try {
-                        const memberRow = await this.bot.database.get(
-                            `SELECT SUM(member_count) as total FROM guilds WHERE active = 1`
-                        );
-                        totalMembers = memberRow?.total || 0;
-                    } catch { /* ignore */ }
-                }
-
-                if (this.bot?.client?.guilds?.cache) {
-                    guildsProtected = this.bot.client.guilds.cache.size;
-                    // Sum actual member counts if DB gave 0
-                    if (!totalMembers) {
-                        totalMembers = this.bot.client.guilds.cache.reduce((sum, g) => sum + (g.memberCount || 0), 0);
-                    }
-                }
-
-                res.json({
-                    success: true,
-                    threatsBlocked,
-                    totalMembers,
-                    guildsProtected,
-                    responseTimeMs,
-                    uptime: Math.floor(process.uptime()),
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                res.json({ success: false, threatsBlocked: 0, totalMembers: 0, guildsProtected: 0, responseTimeMs: 0 });
+                const telemetry = await buildPublicTelemetry(this.bot);
+                res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+                return res.json(telemetry);
+            } catch (error) {
+                this.bot?.logger?.warn?.('[Public telemetry] Snapshot failed:', error.message);
+                res.setHeader('Cache-Control', 'no-store');
+                return res.status(503).json(unavailablePublicTelemetry());
             }
+        });
+
+        // Public, read-only catalog. Stripe identifiers and provider errors are
+        // intentionally excluded so the website can render authoritative prices.
+        this.app.get('/api/public/billing/plans', async (req, res) => {
+            const now = Date.now();
+            const cached = this._publicBillingCatalogCache;
+            if (cached && now < cached.expiresAt) {
+                res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+                return res.json(cached.value);
+            }
+
+            const catalog = await buildPublicBillingCatalog({
+                stripe: this.stripe,
+                billingConfig: this.billingConfig,
+                requireLiveMode: this.isStripeLiveModeRequired()
+            });
+            this._publicBillingCatalogCache = {
+                value: catalog,
+                expiresAt: now + (catalog.billingAvailable ? 5 * 60 * 1000 : 30 * 1000)
+            };
+            res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+            return res.json(catalog);
         });
 
 
@@ -1519,7 +1318,12 @@ DarkLock`
         this.app.use('/api/', apiLimiter);
 
         // Billing routes
-        this.app.post('/billing/portal', this.authenticateToken.bind(this), this.handleBillingPortal.bind(this));
+        this.app.post(
+            '/billing/portal',
+            this.authenticateToken.bind(this),
+            this.validateCSRF.bind(this),
+            this.handleBillingPortal.bind(this)
+        );
         this.app.get('/billing/status/:guildId', this.authenticateToken.bind(this), this.getBillingStatus.bind(this));
         this.app.get('/billing/success', this.renderBillingSuccess.bind(this));
         this.app.get('/billing/cancel', this.renderBillingCancel.bind(this));
@@ -1704,6 +1508,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 req.path === '/v4/admin/theme/css' ||
                 req.path === '/bug-report' ||             // legacy public submit
                 req.path === '/v4/admin/bug-reports/submit' || // new public submit
+                req.path === '/v4/admin/app/update-telemetry' ||
+                req.path === '/v4/admin/app/publish-signed' || // CI bearer auth is enforced by admin-v4
+                req.path === '/ai/chat' || // Internal API key + guild entitlement
                 req.path.startsWith('/notes/')) { // Notes API has its own JWT auth
                 return next();
             }
@@ -1718,6 +1525,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Skip CSRF for login endpoints (no token yet) and webhooks
             if (req.path === '/login' || req.path === '/v4/admin/login' ||
                 req.path.startsWith('/v3/') || req.path.startsWith('/webhooks/') ||
+                req.path === '/v4/admin/app/update-telemetry' ||
+                req.path === '/v4/admin/app/publish-signed' ||
+                req.path === '/ai/chat' ||
                 req.path.startsWith('/notes/')) return next(); // Notes API has its own auth (JWT session cookie)
             // Skip for admin role (username/password login, not OAuth)
             if (req.user && req.user.role === 'admin' && req.user.userId === 'admin') return next();
@@ -1737,7 +1547,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // authenticateToken middleware already applied via /api/* route above
             console.log('\n========================================');
             console.log('[/api/me] Ã¢Å“â€¦ REQUEST RECEIVED');
-            console.log('[/api/me] ALL Cookies:', req.cookies);
             console.log('[/api/me] dashboardToken cookie:', req.cookies?.dashboardToken ? 'PRESENT' : 'MISSING');
             console.log('[/api/me] User from middleware:', req.user);
             console.log('[/api/me] User ID:', req.user?.userId);
@@ -1830,77 +1639,87 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             try {
                 const userId = req.user?.userId;
                 if (!userId) {
-                    return res.json({ isPremium: false, isEnterprise: false, tier: 'free', plan: 'free', features: [] });
+                    return res.status(401).json({ error: 'Not authenticated' });
                 }
-                const entitlement = await this.getUserPlan(userId);
-                console.log('[Premium Status] User:', userId, 'plan:', entitlement.plan);
 
-                // Feature sets aligned with https://admin.darklock.net/payment
-                const FREE_FEATURES = [
-                    'anti-nuke-basic', 'anti-raid-basic', 'anti-spam-basic',
-                    'anti-phishing-basic', 'tickets-basic', 'analytics-basic',
-                    'xp-basic', 'moderation-core', 'welcome-core', 'dashboard-basic'
-                ];
-                const PRO_FEATURES = [
-                    'anti-raid-advanced', 'anti-spam-advanced', 'anti-nuke-advanced',
-                    'anti-phishing', 'automod-advanced', 'webhook-protection',
-                    'tickets-advanced', 'analytics-advanced', 'setup-commands',
-                    'admin-commands', 'config-commands', 'backup', 'role-management',
-                    'autorole', 'console', 'access-generator', 'access-share'
-                ];
-                const ENTERPRISE_FEATURES = [
-                    ...PRO_FEATURES,
-                    'analytics-dashboard-advanced', 'voice-monitoring', 'channel-access-control',
-                    'trust-score', 'scheduled-announcements', 'xp-advanced',
-                    'beta-access', 'priority-support', 'multi-server'
-                ];
+                const rawAccessGuild = req.user?.accessGuild;
+                const guildId = req.query.guildId || req.headers['x-guild-id'] ||
+                    (typeof rawAccessGuild === 'object' ? rawAccessGuild?.id : rawAccessGuild) || null;
+                let entitlement;
 
-                let features = FREE_FEATURES;
-                if (entitlement.isEnterprise) features = ENTERPRISE_FEATURES;
-                else if (entitlement.isPremium) features = PRO_FEATURES;
+                if (guildId) {
+                    const access = await this.checkGuildAccess(userId, String(guildId), false);
+                    if (!access?.authorized) {
+                        return res.status(403).json({ error: 'You do not have access to this server.' });
+                    }
+                    entitlement = await resolveGuildEntitlement(this.bot, String(guildId));
+                } else {
+                    const service = require('../services/entitlements').getEntitlementService(this.bot);
+                    entitlement = await service.getUserEntitlement(userId);
+                }
+
+                if (entitlement.state === 'unavailable') {
+                    return res.status(503).json({
+                        error: 'Plan verification is temporarily unavailable',
+                        code: 'ENTITLEMENT_UNAVAILABLE'
+                    });
+                }
+
+                const tier = entitlement.tier;
+                const isEnterprise = tier === 'enterprise';
+                const isPremium = isEnterprise || tier === 'pro';
 
                 res.json({
-                    isPremium: entitlement.isPremium,
-                    isEnterprise: entitlement.isEnterprise,
-                    tier: entitlement.plan,
-                    plan: entitlement.plan,
-                    status: entitlement.isPremium ? 'active' : 'inactive',
-                    expiresAt: null,
-                    features
+                    isPremium,
+                    isEnterprise,
+                    tier,
+                    plan: tier,
+                    guildId: guildId ? String(guildId) : null,
+                    scope: guildId ? 'guild' : 'user',
+                    status: isPremium ? 'active' : entitlement.source === 'expired' ? 'expired' : 'inactive',
+                    state: entitlement.state,
+                    source: entitlement.source,
+                    reason: entitlement.reason,
+                    expiresAt: entitlement.expiresAt,
+                    features: featuresForTier(tier)
                 });
             } catch (error) {
-                console.error('[Premium Status] Error:', error);
-                res.json({ isPremium: false, isEnterprise: false, tier: 'free', plan: 'free', features: [] });
+                this.bot.logger?.error('[Premium Status] Entitlement lookup failed:', error);
+                res.status(503).json({
+                    error: 'Plan verification is temporarily unavailable',
+                    code: 'ENTITLEMENT_UNAVAILABLE'
+                });
             }
         });
         
         // Analytics endpoints (authenticated + guild check)
         this.app.get('/api/status', this.getPublicStatus.bind(this));
-        this.app.get('/api/analytics/overview', this.getAnalyticsOverview.bind(this));
-        this.app.get('/api/overview-stats', this.getOverviewStats.bind(this));
-        this.app.get('/api/analytics/report', this.getAnalyticsReport.bind(this));
-        this.app.get('/api/analytics/full', this.getFullAnalytics.bind(this));
-        this.app.get('/api/analytics/live', this.getLiveAnalytics.bind(this));
+        this.app.get('/api/analytics/overview', this._requireGuildAccess({ readOnly: true }), this.getAnalyticsOverview.bind(this));
+        this.app.get('/api/overview-stats', this._requireGuildAccess({ readOnly: true }), this.getOverviewStats.bind(this));
+        this.app.get('/api/analytics/report', this._requireGuildAccess({ readOnly: true }), this.getAnalyticsReport.bind(this));
+        this.app.get('/api/analytics/full', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getFullAnalytics.bind(this));
+        this.app.get('/api/analytics/live', this._requireGuildAccess({ readOnly: true }), this.getLiveAnalytics.bind(this));
         
         // Security/logging endpoints (authenticated + admin check)
-        this.app.get('/api/console/messages', this.getConsoleMessages.bind(this));
-        this.app.get('/api/security/logs', this.getSecurityLogs.bind(this));
-        this.app.get('/api/security/actions', this.getModerationActions.bind(this));
-        this.app.get('/api/security/recent', this.getRecentSecurityEvents.bind(this));
-        this.app.get('/api/security/stats', this.getSecurityStats.bind(this));
-        this.app.get('/api/security-stats', this.getSecurityStats.bind(this)); // Alias
-        this.app.get('/api/actions', this.getModerationActions.bind(this)); // Alias
-        this.app.get('/api/security/events', this.getSecurityEvents.bind(this));
-        this.app.get('/api/events/recent', this.authenticateToken.bind(this), this.getRecentEvents.bind(this));
+        this.app.get('/api/console/messages', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getConsoleMessages.bind(this));
+        this.app.get('/api/console/logs', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getConsoleMessages.bind(this));
+        this.app.get('/api/security/logs', this._requireGuildAccess({ readOnly: true }), this.getSecurityLogs.bind(this));
+        this.app.get('/api/security/actions', this._requireGuildAccess({ readOnly: true }), this.getModerationActions.bind(this));
+        this.app.get('/api/security/recent', this._requireGuildAccess({ readOnly: true }), this.getRecentSecurityEvents.bind(this));
+        this.app.get('/api/security/stats', this._requireGuildAccess({ readOnly: true }), this.getSecurityStats.bind(this));
+        this.app.get('/api/security-stats', this._requireGuildAccess({ readOnly: true }), this.getSecurityStats.bind(this)); // Alias
+        this.app.get('/api/actions', this._requireGuildAccess({ readOnly: true }), this.getModerationActions.bind(this)); // Alias
+        this.app.get('/api/security/events', this._requireGuildAccess({ readOnly: true }), this.getSecurityEvents.bind(this));
+        this.app.get('/api/events/recent', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this.getRecentEvents.bind(this));
         
         // Lockdown endpoints (authenticated + admin check)
-        this.app.get('/api/lockdown/status', this.getLockdownStatus.bind(this));
-        this.app.get('/api/lockdown/history', this.getLockdownHistory.bind(this));
+        this.app.get('/api/lockdown/status', this._requireGuildAccess({ readOnly: true }), this.getLockdownStatus.bind(this));
+        this.app.get('/api/lockdown/history', this._requireGuildAccess({ readOnly: true }), this.getLockdownHistory.bind(this));
         // Levels/XP endpoints
-        this.app.get('/api/levels/leaderboard', this.getLevelsLeaderboard.bind(this));
-        this.app.post('/api/levels/reset', this.resetGuildLevels.bind(this));
+        this.app.get('/api/levels/leaderboard', this._requireGuildAccess({ readOnly: true }), this.getLevelsLeaderboard.bind(this));
+        this.app.post('/api/levels/reset', this._requireGuildAccess({ adminOnly: true }), this.resetGuildLevels.bind(this));
         // Advanced settings update endpoint
-        this.app.post('/api/update-advanced-settings', this.updateAdvancedSettings.bind(this));
+        this.app.post('/api/update-advanced-settings', this._requireGuildAccess(), this._requireTier('pro'), this.updateAdvancedSettings.bind(this));
         
         // ============================
         // Free vs Pro rate limits
@@ -1920,9 +1739,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 alerts_min_interval_ms: 0
             }
         };
-        const enforceLimits = async (guildId, feature, userId) => {
-            const user = await this.bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-            const tier = (user && user.is_pro) ? 'pro' : 'free';
+        const enforceLimits = async (guildId, feature) => {
+            const entitlement = await resolveGuildEntitlement(this.bot, guildId);
+            const tier = entitlement.state === 'current' && ['pro', 'enterprise'].includes(entitlement.tier)
+                ? 'pro'
+                : 'free';
             const now = Date.now();
             const key = `${guildId}:${feature}`;
             const c = limitState.counters.get(key) || { lastAt: 0, dayCount: 0, dayStart: now };
@@ -2014,37 +1835,28 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         // Pro-gated endpoints (registered at startup, not inside PayPal handler)
         // ============================
         // Snapshots & rollback
-        this.app.post('/api/snapshots/create', this.requirePremium, async (req, res) => {
-            const { guildId, userId } = req.body || {};
-            const lim = await enforceLimits(guildId, 'snapshots', userId);
-            if (!lim.ok) return res.status(429).json({ error: lim.error });
-            // TODO: implement snapshot creation
-            return res.json({ success: true });
+        this.app.post('/api/snapshots/create', this._requireGuildAccess(), this._requireTier('pro'), async (req, res) => {
+            return res.status(501).json({ error: 'Snapshots are not available in this build.', code: 'NOT_IMPLEMENTED' });
         });
-        this.app.post('/api/rollback/execute', this.requirePremium, async (req, res) => {
-            const { guildId } = req.body || {};
-            // TODO: implement rollback
-            return res.json({ success: true });
+        this.app.post('/api/rollback/execute', this._requireGuildAccess(), this._requireTier('pro'), async (req, res) => {
+            return res.status(501).json({ error: 'Rollback is not available in this build.', code: 'NOT_IMPLEMENTED' });
         });
-
-        // Verification staff actions
-        this.app.post('/api/verification/approve', this.requirePremium, async (req, res) => { return res.json({ success: true }); });
-        this.app.post('/api/verification/deny', this.requirePremium, async (req, res) => { return res.json({ success: true }); });
 
         // Analytics
-        this.app.get('/api/analytics/drilldown', this.requirePremium, async (req, res) => { return res.json({ success: true, data: [] }); });
-        this.app.get('/api/analytics/export', this.requirePremium, async (req, res) => { return res.json({ success: true, url: null }); });
+        this.app.get('/api/analytics/drilldown', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), async (req, res) => res.status(501).json({ error: 'Analytics drilldown is not available in this build.', code: 'NOT_IMPLEMENTED' }));
+        this.app.get('/api/analytics/export', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), async (req, res) => res.status(501).json({ error: 'Analytics export is not available in this build.', code: 'NOT_IMPLEMENTED' }));
 
         // Tickets
-        this.app.get('/api/tickets/transcripts', this.requirePremium, async (req, res) => { return res.json({ success: true, transcripts: [] }); });
-        this.app.post('/api/tickets/ratings', this.requirePremium, async (req, res) => { return res.json({ success: true }); });
+        this.app.get('/api/tickets/transcripts', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), async (req, res) => res.status(501).json({ error: 'Transcript browsing is not available in this build.', code: 'NOT_IMPLEMENTED' }));
+        this.app.post('/api/tickets/ratings', this._requireGuildAccess(), this._requireTier('pro'), async (req, res) => res.status(501).json({ error: 'Ticket ratings are not available in this build.', code: 'NOT_IMPLEMENTED' }));
 
         // Alerts
-        this.app.post('/api/alerts/notify', this.requirePremium, async (req, res) => {
+        this.app.post('/api/alerts/notify', this._requireGuildAccess(), this._requireTier('pro'), async (req, res) => {
             try {
                 const alerts = require('../utils/alerts');
-                const { guildId, type, details, userId } = req.body || {};
-                const lim = await enforceLimits(guildId, 'alerts', userId);
+                const { type, details } = req.body || {};
+                const guildId = req.guildId;
+                const lim = await enforceLimits(guildId, 'alerts');
                 if (!lim.ok) return res.status(429).json({ error: lim.error });
                 await alerts.notifyIncident(this.bot, guildId, type, details || {});
                 return res.json({ success: true });
@@ -2053,14 +1865,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
         // AI (example route)
         this.app.post('/api/ai/scan', async (req, res) => {
-            const { guildId, userId } = req.body || {};
-            const user = await this.bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-            if (!(user && user.is_pro)) {
-                const lim = await enforceLimits(guildId, 'ai_scan', userId);
-                if (!lim.ok) return res.status(429).json({ error: lim.error });
-            }
-            // TODO: perform AI scan
-            return res.json({ success: true, result: { score: 0.2 } });
+            return res.status(501).json({ error: 'AI scans are not available in this build.', code: 'NOT_IMPLEMENTED' });
         });
 
         this.app.post('/api/paypal/capture/:orderID', async (req, res) => {
@@ -2125,106 +1930,88 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         });
 
         // Activation route
-        this.app.post('/api/activate-code', this.authenticateToken.bind(this), async (req, res) => {
+        this.app.post('/api/activate-code', this.authenticateToken.bind(this), this.validateCSRF.bind(this), async (req, res) => {
             try {
-                const { code, email, guildId } = req.body || {};
+                const { code, guildId } = req.body || {};
                 const userId = req.user?.userId;
-                if (!code || !userId) return res.status(400).json({ error: 'Missing code or user identity' });
-                if (guildId) {
-                    const access = await this.checkGuildAccess(userId, guildId, true);
-                    if (!access?.authorized) {
-                        return res.status(403).json({ error: 'Unauthorized for guild' });
-                    }
+                if (!code || !guildId || !userId) {
+                    return res.status(400).json({ error: 'Code, server, and user identity are required' });
                 }
 
-                // Check activation_codes table first (legacy)
-                let row = await this.bot.database.get(`SELECT * FROM activation_codes WHERE code = ?`, [code]);
-                let isLegacyCode = !!row;
-                
-                if (row) {
-                    // Legacy activation code
-                    if (row.used) return res.status(400).json({ error: 'Code already used' });
-                    await this.bot.database.run(`UPDATE activation_codes SET used = 1, used_at = CURRENT_TIMESTAMP WHERE id = ?`, [row.id]);
-                } else {
-                    // Check pro_codes table (new system)
-                    row = await this.bot.database.get(`SELECT * FROM pro_codes WHERE code = ?`, [code]);
-                    
-                    if (!row) return res.status(404).json({ error: 'Code not found' });
-                    if (row.status && row.status !== 'active') return res.status(400).json({ error: 'Code is not active' });
-                    if (new Date(row.expires_at) < new Date()) return res.status(400).json({ error: 'Code has expired' });
-                    if (row.current_uses >= row.max_uses) return res.status(400).json({ error: 'Code has reached maximum uses' });
-                    
-                    // Check if user already redeemed
-                    const existing = await this.bot.database.get(
-                        `SELECT * FROM pro_redemptions WHERE code = ? AND user_id = ?`,
-                        [code, userId]
-                    );
-                    if (existing) return res.status(400).json({ error: 'You have already redeemed this code' });
-                    
-                    // If guildId provided, update guild config
-                    if (guildId) {
-                        await this.bot.database.getGuildConfig(guildId);
-                        await this.bot.database.run(
-                            `UPDATE guild_configs SET pro_enabled = 1, pro_expires_at = datetime('now', '+' || CAST(? AS INTEGER) || ' days')
-                             WHERE guild_id = ?`,
-                            [parseInt(row.duration_days, 10) || 30, guildId]
-                        );
-                    }
-                    
-                    // Record redemption
-                    if (guildId) {
-                        await this.bot.database.run(
-                            `INSERT INTO pro_redemptions (code, user_id, guild_id, redeemed_at)
-                             VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
-                            [code, userId, guildId]
-                        );
-                    } else {
-                        await this.bot.database.run(
-                            `INSERT INTO pro_redemptions (code, user_id, redeemed_at)
-                             VALUES (?, ?, CURRENT_TIMESTAMP)`,
-                            [code, userId]
-                        );
-                    }
-                    
-                    // Increment usage count
-                    await this.bot.database.run(
-                        `UPDATE pro_codes SET current_uses = current_uses + 1, last_used_at = CURRENT_TIMESTAMP
-                         WHERE code = ?`,
-                        [code]
-                    );
+                const access = await this.checkGuildAccess(userId, guildId, true);
+                if (!access?.authorized) {
+                    return res.status(403).json({ error: 'You are not authorized to manage this server' });
                 }
 
-                // Upsert user record - handle both legacy and new codes
-                const userEmail = email || (isLegacyCode ? row.email : null) || '';
-                await this.bot.database.run(`INSERT OR IGNORE INTO users (id, email, is_pro) VALUES (?, ?, 0)`, [userId, userEmail]);
-                await this.bot.database.run(`UPDATE users SET is_pro = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [userId]);
+                const grant = await this.bot.database.redeemPlanCode(code, userId, guildId);
+                const entitlementService = require('../services/entitlements').getEntitlementService(this.bot);
+                entitlementService.clearCache(String(guildId));
+                this.clearUserPlanCache(userId);
 
-                return res.json({ success: true });
-            } catch (e) {
-                this.bot.logger.error('Error activating code:', e);
-                return res.status(500).json({ error: 'Failed to activate code', details: e.message });
+                return res.json({
+                    success: true,
+                    guildId: grant.guildId,
+                    plan: grant.plan,
+                    expiresAt: grant.expiresAt
+                        ? new Date(Number(grant.expiresAt) * 1000).toISOString()
+                        : null
+                });
+            } catch (error) {
+                const safeErrors = new Set([
+                    'Invalid activation code',
+                    'Invalid user identity',
+                    'Invalid guild identity',
+                    'Code already used',
+                    'Code not found',
+                    'Code is not active',
+                    'Code has expired',
+                    'Code has reached maximum uses',
+                    'You have already redeemed this code'
+                ]);
+                const message = String(error?.message || '');
+                if (safeErrors.has(message)) {
+                    return res.status(message === 'Code not found' ? 404 : 400).json({ error: message });
+                }
+                this.bot.logger?.error?.('Error activating plan code:', error);
+                return res.status(500).json({ error: 'Failed to activate code' });
             }
         });
         
-        // Unified subscription status (user-level) - FIXED: Use JWT identity
-        this.app.get('/api/subscription', async (req, res) => {
+        // Unified subscription status for the selected, authorized server.
+        this.app.get('/api/subscription', this._requireGuildAccess({ readOnly: true }), async (req, res) => {
             try {
-                const userId = req.user?.userId; // Use JWT identity, not user-supplied
-                if (!userId) return res.status(401).json({ error: 'Unauthorized - valid JWT required' });
-                const row = await this.bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-                const isPro = !!(row && (row.is_pro === 1 || row.is_pro === true));
-                return res.json({ success: true, subscription: isPro ? { plan: 'pro', status: 'active', active: true } : { plan: 'free', status: 'inactive', active: false } });
-            } catch (e) { return res.status(500).json({ error: 'Failed to load subscription' }); }
+                const entitlement = await resolveGuildEntitlement(this.bot, req.guildId);
+                if (entitlement.state === 'unavailable') {
+                    return res.status(503).json({
+                        error: 'Plan verification is temporarily unavailable',
+                        code: 'ENTITLEMENT_UNAVAILABLE'
+                    });
+                }
+                const active = ['pro', 'enterprise'].includes(entitlement.tier);
+                return res.json({
+                    success: true,
+                    subscription: {
+                        plan: entitlement.tier,
+                        status: active ? 'active' : entitlement.source === 'expired' ? 'expired' : 'inactive',
+                        active,
+                        source: entitlement.source,
+                        expiresAt: entitlement.expiresAt
+                    }
+                });
+            } catch (error) {
+                this.bot.logger?.error?.('[Subscription] Guild entitlement lookup failed:', error);
+                return res.status(503).json({
+                    error: 'Plan verification is temporarily unavailable',
+                    code: 'ENTITLEMENT_UNAVAILABLE'
+                });
+            }
         });
 
-        // Customization: save per-guild settings (expanded) - FIXED: Use JWT identity
-        this.app.post('/api/customization/save', async (req, res) => {
+        // Customization: save per-guild settings (expanded).
+        this.app.post('/api/customization/save', this._requireGuildAccess(), this._requireTier('pro'), async (req, res) => {
             try {
                 const { guildId, payload } = req.body || {};
-                const userId = req.user?.userId; // Use JWT identity, not user-supplied
-                if (!guildId || !userId || !payload) return res.status(400).json({ error: 'Missing guildId/payload or unauthorized' });
-                const row = await this.bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-                if (!row || !row.is_pro) return res.status(403).json({ error: 'Pro Required' });
+                if (!guildId || !payload) return res.status(400).json({ error: 'Missing guildId or payload' });
                 await this.ensureSchema();
                 await this.bot.database.run(`INSERT OR IGNORE INTO guild_customization (guild_id) VALUES (?)`, [guildId]);
                 
@@ -2259,21 +2046,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
         });
 
-        // Customization: load per-guild settings - FIXED: Use JWT identity
-        this.app.get('/api/customization/load', async (req, res) => {
+        // Customization: load per-guild settings.
+        this.app.get('/api/customization/load', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), async (req, res) => {
             try {
                 const guildId = req.query.guildId;
-                const userId = req.user?.userId; // Use JWT identity, not user-supplied
-                if (!guildId || !userId) return res.status(400).json({ error: 'Missing guildId or unauthorized' });
-                const row = await this.bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-                if (!row || !row.is_pro) return res.status(403).json({ error: 'Pro Required' });
+                if (!guildId) return res.status(400).json({ error: 'Missing guildId' });
                 const cs = await this.bot.database.get(`SELECT * FROM guild_customization WHERE guild_id = ?`, [guildId]);
                 return res.json({ success: true, customization: cs || {} });
             } catch (e) { return res.status(500).json({ error: 'Failed to load customization' }); }
         });
-        this.app.get('/api/tickets/stats', this.getTicketStats.bind(this));
-        this.app.get('/api/server/info', this.getServerInfo.bind(this));
-        this.app.get('/api/server-info', this.getServerInfo.bind(this)); // Alias for dashboard
+        this.app.get('/api/tickets/stats', this._requireGuildAccess({ readOnly: true }), this.getTicketStats.bind(this));
+        this.app.get('/api/server/info', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this.getServerInfo.bind(this));
+        this.app.get('/api/server-info', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this.getServerInfo.bind(this)); // Alias for dashboard
 
         // Debug endpoints for troubleshooting (admin-only, behind /api/ auth middleware)
         const requireAdmin = (req, res, next) => {
@@ -2334,50 +2118,52 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         this.app.use('/api', this.authenticateToken.bind(this));
         
         // Setup API endpoints (now protected by authentication)
-        this.app.get('/api/channels', this.getChannels.bind(this));
-        this.app.get('/api/roles', this.getRoles.bind(this));
-        this.app.get('/api/settings/security', this.getSecuritySettings.bind(this));
-        this.app.post('/api/settings/security', this.saveSecuritySettings.bind(this));
+        this.app.get('/api/channels', this._requireGuildAccess({ readOnly: true }), this.getChannels.bind(this));
+        this.app.get('/api/roles', this._requireGuildAccess({ readOnly: true }), this.getRoles.bind(this));
+        this.app.get('/api/settings/security', this._requireGuildAccess({ readOnly: true }), this.getSecuritySettings.bind(this));
+        this.app.post('/api/settings/security', this._requireGuildAccess(), this.saveSecuritySettings.bind(this));
         // Anti-phishing specific endpoints (used by setup-anti-phishing-modern.html)
-        this.app.get('/api/settings/antiphishing', this.getAntiPhishingSettings.bind(this));
-        this.app.post('/api/settings/antiphishing', this.saveAntiPhishingSettings.bind(this));
+        this.app.get('/api/settings/antiphishing', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getAntiPhishingSettings.bind(this));
+        this.app.post('/api/settings/antiphishing', this._requireGuildAccess(), this._requireTier('pro'), this.saveAntiPhishingSettings.bind(this));
         // Anti-nuke specific endpoints (used by setup-antinuke-modern.html)
-        this.app.get('/api/settings/antinuke', this.getAntiNukeSettings.bind(this));
-        this.app.post('/api/settings/antinuke', this.saveAntiNukeSettings.bind(this));
+        this.app.get('/api/settings/antinuke', this._requireGuildAccess({ readOnly: true }), this.getAntiNukeSettings.bind(this));
+        this.app.post('/api/settings/antinuke', this._requireGuildAccess(), this._requireTier('pro'), this.saveAntiNukeSettings.bind(this));
         // Notifications & Logs endpoints
-        this.app.get('/api/settings/notifications', this.getNotificationSettings.bind(this));
-        this.app.post('/api/settings/notifications', this.saveNotificationSettings.bind(this));
-        this.app.post('/api/settings/notifications/verify-email', this.authenticateToken.bind(this), this.verifyNotificationEmail.bind(this));
-        this.app.get('/api/settings/tickets', this.getTicketSettings.bind(this));
-        this.app.post('/api/settings/tickets', this.saveTicketSettings.bind(this));
-        this.app.get('/api/settings/moderation', this.getModerationSettings.bind(this));
-        this.app.post('/api/settings/moderation', this.saveModerationSettings.bind(this));
-        this.app.get('/api/settings/features', this.getFeatureSettings.bind(this));
-        this.app.post('/api/settings/features', this.saveFeatureSettings.bind(this));
+        this.app.get('/api/settings/notifications', this.authenticateToken.bind(this), this._requireGuildAccess({ adminOnly: true }), this.getNotificationSettings.bind(this));
+        this.app.post('/api/settings/notifications', this.authenticateToken.bind(this), this._requireGuildAccess({ adminOnly: true }), this.saveNotificationSettings.bind(this));
+        this.app.post('/api/settings/notifications/reset', this.authenticateToken.bind(this), this._requireGuildAccess({ adminOnly: true }), this.resetNotificationSettings.bind(this));
+        this.app.post('/api/settings/notifications/:category/test', this.authenticateToken.bind(this), this._requireGuildAccess({ adminOnly: true }), this.testNotificationLog.bind(this));
+        this.app.post('/api/settings/notifications/verify-email', this.authenticateToken.bind(this), this._requireGuildAccess({ adminOnly: true }), this.verifyNotificationEmail.bind(this));
+        this.app.get('/api/settings/tickets', this._requireGuildAccess({ readOnly: true }), this.getTicketSettings.bind(this));
+        this.app.post('/api/settings/tickets', this._requireGuildAccess(), this.saveTicketSettings.bind(this));
+        this.app.get('/api/settings/moderation', this._requireGuildAccess({ readOnly: true }), this.getModerationSettings.bind(this));
+        this.app.post('/api/settings/moderation', this._requireGuildAccess(), this.saveModerationSettings.bind(this));
+        this.app.get('/api/settings/features', this._requireGuildAccess({ readOnly: true }), this.getFeatureSettings.bind(this));
+        this.app.post('/api/settings/features', this._requireGuildAccess(), this.saveFeatureSettings.bind(this));
         // AI settings endpoints
-        this.app.get('/api/settings/ai', this.getAISettings.bind(this));
-        this.app.post('/api/settings/ai', this.saveAISettings.bind(this));
+        this.app.get('/api/settings/ai', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getAISettings.bind(this));
+        this.app.post('/api/settings/ai', this._requireGuildAccess(), this._requireTier('pro'), this.saveAISettings.bind(this));
         
         // Theme customization endpoints
-        this.app.get('/api/settings/theme', this.getThemeSettings.bind(this));
-        this.app.post('/api/settings/theme', this.saveThemeSettings.bind(this));
-        this.app.post('/api/upload/image', express.json({ limit: '12mb' }), this.uploadThemeImage.bind(this));
+        this.app.get('/api/settings/theme', this._requireGuildAccess({ readOnly: true }), this.getThemeSettings.bind(this));
+        this.app.post('/api/settings/theme', this._requireGuildAccess(), this.saveThemeSettings.bind(this));
+        this.app.post('/api/upload/image', express.json({ limit: '12mb' }), this._requireGuildAccess(), this.uploadThemeImage.bind(this));
         
         // XP settings endpoints
-        this.app.get('/api/settings/xp', this.getXPSettings.bind(this));
-        this.app.post('/api/settings/xp', this.saveXPSettings.bind(this));
+        this.app.get('/api/settings/xp', this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getXPSettings.bind(this));
+        this.app.post('/api/settings/xp', this._requireGuildAccess(), this._requireTier('pro'), this.saveXPSettings.bind(this));
         
         // Guild settings endpoints (for toggle persistence)
-        this.app.get('/api/guilds/:guildId/settings', this.getGuildSettings.bind(this));
-        this.app.patch('/api/guilds/:guildId/settings', this.updateGuildSettings.bind(this));
+        this.app.get('/api/guilds/:guildId/settings', this._requireGuildAccess({ readOnly: true }), this.getGuildSettings.bind(this));
+        this.app.patch('/api/guilds/:guildId/settings', this._requireGuildAccess(), this.updateGuildSettings.bind(this));
 
         // Command permissions endpoints
-        this.app.get('/api/guilds/:guildId/commands', this.getGuildCommands.bind(this));
-        this.app.get('/api/guilds/:guildId/permissions', this.getGuildCommandPermissions.bind(this));
-        this.app.post('/api/guilds/:guildId/permissions', this.saveGuildCommandPermissions.bind(this));
+        this.app.get('/api/guilds/:guildId/commands', this._requireGuildAccess({ readOnly: true }), this.getGuildCommands.bind(this));
+        this.app.get('/api/guilds/:guildId/permissions', this._requireGuildAccess({ readOnly: true }), this.getGuildCommandPermissions.bind(this));
+        this.app.post('/api/guilds/:guildId/permissions', this._requireGuildAccess(), this.saveGuildCommandPermissions.bind(this));
         
         // Ticket system endpoints (per-guild tickets)
-        this.app.get('/api/guilds/:guildId/tickets', this.getGuildTickets.bind(this));
+        this.app.get('/api/guilds/:guildId/tickets', this._requireGuildAccess({ readOnly: true }), this.getGuildTickets.bind(this));
         
         // AI chat proxy endpoint (requires internal API key, not user auth)
         this.app.post('/api/ai/chat', this.proxyAIChat.bind(this));
@@ -2387,7 +2173,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         this.app.post('/api/events', this.handleEventPost.bind(this));
         
         // Guild settings endpoint for bot command sync (single registration)
-        this.app.post('/api/guilds/:guildId/settings', this.updateGuildSettings.bind(this));
+        this.app.post('/api/guilds/:guildId/settings', this._requireGuildAccess(), this.updateGuildSettings.bind(this));
 
         // Server Backup API routes (list, create, delete, verify — used by /setup/antinuke)
         try {
@@ -2397,24 +2183,46 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             this.bot?.logger?.warn && this.bot.logger.warn('[Dashboard] Backup routes failed to load:', err?.message || err);
         }
 
+        // Billing routes: entitlement polling, Enterprise coverage, Pro server
+        // changes, feature rollout visibility (all server-side enforced).
+        try {
+            const createBillingRoutes = require('./routes/billing');
+            this.app.use('/', createBillingRoutes(this));
+        } catch (err) {
+            this.bot?.logger?.warn && this.bot.logger.warn('[Dashboard] Billing routes failed to load:', err?.message || err);
+        }
+
+        // Admin billing management: manual grants, entitlement lookup, audit
+        // log, feature rollout CRUD (privileged admins only, fully audited).
+        try {
+            const createBillingAdminRoutes = require('./routes/billing-admin');
+            this.app.use('/', createBillingAdminRoutes(this));
+        } catch (err) {
+            this.bot?.logger?.warn && this.bot.logger.warn('[Dashboard] Billing admin routes failed to load:', err?.message || err);
+        }
+
         // Guild-specific routes (matching frontend pattern)
-        this.app.get('/api/guild/:guildId/channels', this.getGuildChannels.bind(this));
-        this.app.get('/api/guild/:guildId/roles', this.getGuildRoles.bind(this));
-        this.app.get('/api/guild/:guildId/settings', this.getGuildSpecificSettings.bind(this));
+        this.app.get('/api/guild/:guildId/channels', this._requireGuildAccess({ readOnly: true }), this.getGuildChannels.bind(this));
+        this.app.get('/api/guild/:guildId/roles', this._requireGuildAccess({ readOnly: true }), this.getGuildRoles.bind(this));
+        this.app.get('/api/guild/:guildId/settings', this._requireGuildAccess({ readOnly: true }), this.getGuildSpecificSettings.bind(this));
+        require('./routes/language')(this);
+        require('./routes/statistics-settings')(this);
+        require('./routes/user-settings')(this);
         // POST/PATCH aliases for /api/guild/:guildId/settings (singular)
         // Setup pages POST to this path — forward to updateGuildSettings (same handler as /api/guilds/)
-        this.app.post('/api/guild/:guildId/settings', this.updateGuildSettings.bind(this));
-        this.app.patch('/api/guild/:guildId/settings', this.updateGuildSettings.bind(this));
+        this.app.post('/api/guild/:guildId/settings', this._requireGuildAccess(), this.updateGuildSettings.bind(this));
+        this.app.patch('/api/guild/:guildId/settings', this._requireGuildAccess(), this.updateGuildSettings.bind(this));
+        this.app.use('/api/guild/:guildId/verification', require('./verification-api')(this));
         
-        this.app.get('/api/dashboard-data', this.getDashboardData.bind(this));
+        this.app.get('/api/dashboard-data', this._requireGuildAccess({ readOnly: true }), this.getDashboardData.bind(this));
         
         // Admin stats endpoint
         this.app.get('/api/admin/stats', this.authenticateToken.bind(this), this.getAdminStats.bind(this));
         
         // Quick fix endpoint to populate missing configs
-        this.app.post('/api/initialize-guild', async (req, res) => {
+        this.app.post('/api/initialize-guild', this._requireGuildAccess({ ownerOnly: true }), async (req, res) => {
             try {
-                const guildId = req.query.guildId || req.body.guildId;
+                const guildId = req.guildId;
                 if (!guildId) {
                     return res.status(400).json({ error: 'Guild ID required' });
                 }
@@ -2442,11 +2250,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
         });
         
-        this.app.get('/api/security-status', this.getSecurityStatus.bind(this));
+        this.app.get('/api/security-status', this._requireGuildAccess({ readOnly: true }), this.getSecurityStatus.bind(this));
         
         // Quick Actions
         this.app.post('/api/lockdown', this._requireGuildAccess({ adminOnly: true }), this.handleLockdown.bind(this));
-        this.app.post('/api/invites', this.handleInvites.bind(this));
+        this.app.post('/api/invites', this._requireGuildAccess({ adminOnly: true }), this.handleInvites.bind(this));
         this.app.post('/api/emergency', this._requireGuildAccess({ adminOnly: true }), this.handleEmergency.bind(this));
         this.app.delete('/api/raid-flags', this._requireGuildAccess(), this.clearRaidFlags.bind(this));
         this.app.post('/api/threats/:id/resolve', this._requireGuildAccess(), this.resolveThreat.bind(this));
@@ -2454,103 +2262,103 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         // Settings
         this.app.post('/api/security-settings', this._requireGuildAccess(), this.updateSecuritySettings.bind(this));
         this.app.post('/api/settings/update', this._requireGuildAccess(), this.updateOnboardingSettings.bind(this));
-        this.app.post('/api/advanced-settings', this._requireGuildAccess(), this.updateAdvancedSettings.bind(this));
+        this.app.post('/api/advanced-settings', this._requireGuildAccess(), this._requireTier('pro'), this.updateAdvancedSettings.bind(this));
         this.app.post('/api/bot-settings', this._requireGuildAccess(), this.updateBotSettings.bind(this));
         // Verification actions (dashboard)
-        this.app.post('/api/verify/action', this.authenticateToken.bind(this), this.verifyAction.bind(this));
-        this.app.get('/api/verify/queue', this.authenticateToken.bind(this), this.getVerifyQueue.bind(this));
-        this.app.post('/api/verify/queue/batch', this.authenticateToken.bind(this), this.batchVerifyQueue.bind(this));
-        this.app.post('/api/verify/captcha/start', this.authenticateToken.bind(this), this.startCaptcha.bind(this));
-        this.app.post('/api/verify/captcha/submit', this.authenticateToken.bind(this), this.submitCaptcha.bind(this));
-        this.app.post('/api/verify/note', this.authenticateToken.bind(this), this.addVerificationNote.bind(this));
+        this.app.post('/api/verify/action', this._requireGuildAccess(), this.verifyAction.bind(this));
+        this.app.get('/api/verify/queue', this._requireGuildAccess({ readOnly: true }), this.getVerifyQueue.bind(this));
+        this.app.post('/api/verify/queue/batch', this._requireGuildAccess(), this.batchVerifyQueue.bind(this));
+        this.app.post('/api/verify/captcha/start', this._requireGuildAccess(), this.startCaptcha.bind(this));
+        this.app.post('/api/verify/captcha/submit', this._requireGuildAccess(), this.submitCaptcha.bind(this));
+        this.app.post('/api/verify/note', this._requireGuildAccess(), this.addVerificationNote.bind(this));
         this.app.post('/api/api-keys', this._requireGuildAccess({ ownerOnly: true }), this.updateApiKeys.bind(this));
         this.app.post('/api/settings/reset', this._requireGuildAccess({ ownerOnly: true }), this.resetSettings.bind(this));
-        this.app.get('/api/analytics', this.getAnalytics.bind(this));
-        this.app.get('/api/logs', this.getLogs.bind(this));
-        this.app.get('/api/audit-logs', this.authenticateToken.bind(this), this.getAuditLogs.bind(this));
+        this.app.get('/api/analytics', this._requireGuildAccess({ readOnly: true }), this.getAnalytics.bind(this));
+        this.app.get('/api/logs', this._requireGuildAccess({ readOnly: true }), this.getLogs.bind(this));
+        this.app.get('/api/audit-logs', this._requireGuildAccess({ readOnly: true }), this.getAuditLogs.bind(this));
         
         // XP Events endpoints
-        this.app.get('/api/xp-events', this.authenticateToken.bind(this), this.getXPEvents.bind(this));
-        this.app.post('/api/xp-events', this.authenticateToken.bind(this), this.createXPEvent.bind(this));
-        this.app.delete('/api/xp-events/:id', this.authenticateToken.bind(this), this.deleteXPEvent.bind(this));
+        this.app.get('/api/xp-events', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getXPEvents.bind(this));
+        this.app.post('/api/xp-events', this.authenticateToken.bind(this), this._requireGuildAccess(), this._requireTier('pro'), this.createXPEvent.bind(this));
+        this.app.delete('/api/xp-events/:id', this.authenticateToken.bind(this), this._requireGuildAccess(), this._requireTier('pro'), this.deleteXPEvent.bind(this));
         
         // Seasonal Leaderboard endpoints
-        this.app.get('/api/seasons', this.authenticateToken.bind(this), this.getSeasons.bind(this));
-        this.app.post('/api/seasons', this.authenticateToken.bind(this), this.createSeason.bind(this));
-        this.app.post('/api/seasons/:id/reset', this.authenticateToken.bind(this), this.resetSeason.bind(this));
-        this.app.get('/api/seasons/:id/leaderboard', this.authenticateToken.bind(this), this.getSeasonLeaderboard.bind(this));
-        this.app.post('/api/seasons/:id/claim-reward', this.authenticateToken.bind(this), this.claimSeasonReward.bind(this));
+        this.app.get('/api/seasons', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getSeasons.bind(this));
+        this.app.post('/api/seasons', this.authenticateToken.bind(this), this._requireGuildAccess(), this._requireTier('pro'), this.createSeason.bind(this));
+        this.app.post('/api/seasons/:id/reset', this.authenticateToken.bind(this), this._requireGuildAccess(), this._requireTier('pro'), this.resetSeason.bind(this));
+        this.app.get('/api/seasons/:id/leaderboard', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getSeasonLeaderboard.bind(this));
+        this.app.post('/api/seasons/:id/claim-reward', this.authenticateToken.bind(this), this._requireGuildAccess(), this._requireTier('pro'), this.claimSeasonReward.bind(this));
         
         // Setup
         this.app.post('/api/setup', this._requireGuildAccess(), this.handleSetup.bind(this));
         
         // Logs and Analytics
-        this.app.get('/api/logs', this.getLogs.bind(this));
-        this.app.get('/api/logs/export', this.exportLogs.bind(this));
-        this.app.delete('/api/logs', this.clearLogs.bind(this));
+        this.app.get('/api/logs', this._requireGuildAccess({ readOnly: true }), this.getLogs.bind(this));
+        this.app.get('/api/logs/export', this._requireGuildAccess({ readOnly: true }), this.exportLogs.bind(this));
+        this.app.delete('/api/logs', this._requireGuildAccess({ adminOnly: true }), this.clearLogs.bind(this));
         
         // Action Logs and Undo Endpoints
-        this.app.get('/api/actions', this.getActions.bind(this));
-        this.app.post('/api/actions/:id/undo', this.undoAction.bind(this));
-        this.app.get('/api/actions/stats', this.getActionStats.bind(this));
-        this.app.get('/api/incidents', this.getIncidents.bind(this));
+        this.app.get('/api/actions', this._requireGuildAccess({ readOnly: true }), this.getActions.bind(this));
+        this.app.post('/api/actions/:id/undo', this._requireGuildAccess({ adminOnly: true }), this.undoAction.bind(this));
+        this.app.get('/api/actions/stats', this._requireGuildAccess({ readOnly: true }), this.getActionStats.bind(this));
+        this.app.get('/api/incidents', this._requireGuildAccess({ readOnly: true }), this.getIncidents.bind(this));
 
         // Ticket system routes (specific routes BEFORE parameterized routes)
-        this.app.get('/api/tickets/list', this.authenticateToken.bind(this), this.getTicketsList.bind(this));
-        this.app.get('/api/tickets', this.authenticateToken.bind(this), this.getTickets.bind(this)); // Main tickets endpoint
-        this.app.get('/api/tickets/:id/messages', this.authenticateToken.bind(this), this.getTicketMessages.bind(this));
-        this.app.post('/api/tickets/:id/reply', this.authenticateToken.bind(this), this.replyToTicket.bind(this));
-        this.app.post('/api/tickets/:id/close', this.authenticateToken.bind(this), this.closeTicketAPI.bind(this));
-        this.app.post('/api/tickets/:id/reopen', this.authenticateToken.bind(this), this.reopenTicketAPI.bind(this));
-        this.app.post('/api/tickets/:id/assign', this.authenticateToken.bind(this), this.assignTicket.bind(this));
-        this.app.post('/api/tickets/:id/status', this.authenticateToken.bind(this), this.updateTicketStatus.bind(this));
-        this.app.post('/api/tickets/:id/priority', this.authenticateToken.bind(this), this.updateTicketPriority.bind(this));
-        this.app.post('/api/tickets/:id/category', this.authenticateToken.bind(this), this.updateTicketCategory.bind(this));
-        this.app.post('/api/tickets/:id/claim', this.authenticateToken.bind(this), this.claimTicket.bind(this));
-        this.app.post('/api/tickets/:id/notes', this.authenticateToken.bind(this), this.addTicketNote.bind(this));
-        this.app.get('/api/tickets/:id/notes', this.authenticateToken.bind(this), this.getTicketNotes.bind(this));
-        this.app.get('/api/tickets/:id/history', this.authenticateToken.bind(this), this.getTicketHistory.bind(this));
-        this.app.get('/api/server/staff', this.authenticateToken.bind(this), this.getServerStaff.bind(this));
-        this.app.get('/api/tickets/:id', this.authenticateToken.bind(this), this.getTicketDetails.bind(this)); // Parameterized route LAST
+        this.app.get('/api/tickets/list', this._requireGuildAccess({ readOnly: true }), this.getTicketsList.bind(this));
+        this.app.get('/api/tickets', this._requireGuildAccess({ readOnly: true }), this.getTickets.bind(this)); // Main tickets endpoint
+        this.app.get('/api/tickets/:id/messages', this._requireGuildAccess({ readOnly: true }), this.getTicketMessages.bind(this));
+        this.app.post('/api/tickets/:id/reply', this._requireGuildAccess(), this.replyToTicket.bind(this));
+        this.app.post('/api/tickets/:id/close', this._requireGuildAccess(), this.closeTicketAPI.bind(this));
+        this.app.post('/api/tickets/:id/reopen', this._requireGuildAccess(), this.reopenTicketAPI.bind(this));
+        this.app.post('/api/tickets/:id/assign', this._requireGuildAccess(), this.assignTicket.bind(this));
+        this.app.post('/api/tickets/:id/status', this._requireGuildAccess(), this.updateTicketStatus.bind(this));
+        this.app.post('/api/tickets/:id/priority', this._requireGuildAccess(), this.updateTicketPriority.bind(this));
+        this.app.post('/api/tickets/:id/category', this._requireGuildAccess(), this.updateTicketCategory.bind(this));
+        this.app.post('/api/tickets/:id/claim', this._requireGuildAccess(), this.claimTicket.bind(this));
+        this.app.post('/api/tickets/:id/notes', this._requireGuildAccess(), this.addTicketNote.bind(this));
+        this.app.get('/api/tickets/:id/notes', this._requireGuildAccess({ readOnly: true }), this.getTicketNotes.bind(this));
+        this.app.get('/api/tickets/:id/history', this._requireGuildAccess({ readOnly: true }), this.getTicketHistory.bind(this));
+        this.app.get('/api/server/staff', this._requireGuildAccess({ readOnly: true }), this.getServerStaff.bind(this));
+        this.app.get('/api/tickets/:id', this._requireGuildAccess({ readOnly: true }), this.getTicketDetails.bind(this)); // Parameterized route LAST
 
         // Help Ticket endpoints
-        this.app.get('/api/help-tickets', this.getHelpTickets.bind(this));
-        this.app.get('/api/help-tickets/stats', this.getHelpTicketStats.bind(this));
-        this.app.get('/api/help-tickets/:ticketId', this.getHelpTicketDetails.bind(this));
-        this.app.post('/api/help-tickets/:ticketId/status', this.updateHelpTicketStatus.bind(this));
-        this.app.post('/api/help-tickets/:ticketId/assign', this.assignHelpTicket.bind(this));
-        this.app.post('/api/help-tickets/:ticketId/reply', this.replyToHelpTicket.bind(this));
-        this.app.post('/api/help-tickets/:ticketId/priority', this.updateHelpTicketPriority.bind(this));
-        this.app.post('/api/help-tickets/:ticketId/note', this.addHelpTicketNote.bind(this));
-        this.app.delete('/api/help-tickets/:ticketId', this.deleteHelpTicket.bind(this));
+        this.app.get('/api/help-tickets', this._requireGuildAccess({ adminOnly: true, readOnly: true }), this.getHelpTickets.bind(this));
+        this.app.get('/api/help-tickets/stats', this._requireGuildAccess({ adminOnly: true, readOnly: true }), this.getHelpTicketStats.bind(this));
+        this.app.get('/api/help-tickets/:ticketId', this._requireGuildAccess({ adminOnly: true, readOnly: true }), this.getHelpTicketDetails.bind(this));
+        this.app.post('/api/help-tickets/:ticketId/status', this._requireGuildAccess({ adminOnly: true }), this.updateHelpTicketStatus.bind(this));
+        this.app.post('/api/help-tickets/:ticketId/assign', this._requireGuildAccess({ adminOnly: true }), this.assignHelpTicket.bind(this));
+        this.app.post('/api/help-tickets/:ticketId/reply', this._requireGuildAccess({ adminOnly: true }), this.replyToHelpTicket.bind(this));
+        this.app.post('/api/help-tickets/:ticketId/priority', this._requireGuildAccess({ adminOnly: true }), this.updateHelpTicketPriority.bind(this));
+        this.app.post('/api/help-tickets/:ticketId/note', this._requireGuildAccess({ adminOnly: true }), this.addHelpTicketNote.bind(this));
+        this.app.delete('/api/help-tickets/:ticketId', this._requireGuildAccess({ ownerOnly: true }), this.deleteHelpTicket.bind(this));
 
         // Code Generator endpoints (Pro Plan Unlock)
-        this.app.post('/api/generate-code', this.generateProCode.bind(this));
-        this.app.get('/api/codes/list', this.listGeneratedCodes.bind(this));
-        this.app.post('/api/codes/:code/redeem', this.redeemProCode.bind(this));
-        this.app.post('/api/codes/:code/revoke', this.revokeProCode.bind(this));
-        this.app.delete('/api/codes/:code/delete', this.deleteProCode.bind(this));
+        this.app.post('/api/generate-code', this.authenticateToken.bind(this), this.validateCSRF.bind(this), this.generateProCode.bind(this));
+        this.app.get('/api/codes/list', this.authenticateToken.bind(this), this.listGeneratedCodes.bind(this));
+        this.app.post('/api/codes/:code/redeem', this.authenticateToken.bind(this), this.validateCSRF.bind(this), this.redeemProCode.bind(this));
+        this.app.post('/api/codes/:code/revoke', this.authenticateToken.bind(this), this.validateCSRF.bind(this), this.revokeProCode.bind(this));
+        this.app.delete('/api/codes/:code/delete', this.authenticateToken.bind(this), this.validateCSRF.bind(this), this.deleteProCode.bind(this));
 
         // Verification endpoints (dashboard control)
-        this.app.get('/api/guilds/:guildId/verification', this.getGuildVerificationQueue.bind(this));
-        this.app.post('/api/guilds/:guildId/verification/:id/approve', this.approveVerification.bind(this));
-        this.app.post('/api/guilds/:guildId/verification/:id/deny', this.denyVerification.bind(this));
+        this.app.get('/api/guilds/:guildId/verification', this._requireGuildAccess({ readOnly: true }), this.getGuildVerificationQueue.bind(this));
+        this.app.post('/api/guilds/:guildId/verification/:id/approve', this._requireGuildAccess(), this.approveVerification.bind(this));
+        this.app.post('/api/guilds/:guildId/verification/:id/deny', this._requireGuildAccess(), this.denyVerification.bind(this));
 
         // Logging & Audit endpoints
-        this.app.get('/api/logs', this.authenticateToken.bind(this), this.getBotLogs.bind(this));
-        this.app.get('/api/logs/audit', this.authenticateToken.bind(this), this.getDashboardAudit.bind(this));
+        this.app.get('/api/logs', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this.getBotLogs.bind(this));
+        this.app.get('/api/logs/audit', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this.getDashboardAudit.bind(this));
 
         // Ticket claim endpoint (dashboard shorthand)
-        this.app.post('/api/guilds/:guildId/tickets/:ticketId/claim', this.claimTicketFromDashboard.bind(this));
+        this.app.post('/api/guilds/:guildId/tickets/:ticketId/claim', this._requireGuildAccess(), this.claimTicketFromDashboard.bind(this));
 
         // Quarantine and flagged content routes
-        this.app.get('/api/quarantine/list', this.getQuarantinedMessages.bind(this));
-        this.app.post('/api/quarantine/:id/approve', this.approveQuarantinedMessage.bind(this));
-        this.app.post('/api/quarantine/:id/delete', this.deleteQuarantinedMessage.bind(this));
-        this.app.get('/api/security/scan/history', this.getScanHistory.bind(this));
-        this.app.post('/api/security/scan/start', this.startSecurityScan.bind(this));
-        this.app.get('/api/settings/auto-delete', this.getAutoDeleteSettings.bind(this));
-        this.app.post('/api/settings/auto-delete', this.saveAutoDeleteSettings.bind(this));
+        this.app.get('/api/quarantine/list', this._requireGuildAccess({ readOnly: true }), this.getQuarantinedMessages.bind(this));
+        this.app.post('/api/quarantine/:id/approve', this._requireGuildAccess(), this.approveQuarantinedMessage.bind(this));
+        this.app.post('/api/quarantine/:id/delete', this._requireGuildAccess(), this.deleteQuarantinedMessage.bind(this));
+        this.app.get('/api/security/scan/history', this._requireGuildAccess({ readOnly: true }), this.getScanHistory.bind(this));
+        this.app.post('/api/security/scan/start', this._requireGuildAccess(), this.startSecurityScan.bind(this));
+        this.app.get('/api/settings/auto-delete', this._requireGuildAccess({ readOnly: true }), this.getAutoDeleteSettings.bind(this));
+        this.app.post('/api/settings/auto-delete', this._requireGuildAccess(), this.saveAutoDeleteSettings.bind(this));
 
         // Multi-server management routes
         this.app.get('/api/servers/list', this.getUserServers.bind(this));
@@ -2558,91 +2366,106 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         
         // Word filter preset routes
         this.app.get('/api/word-filter/presets', this.authenticateToken.bind(this), this.getWordFilterPresets.bind(this));
-        this.app.post('/api/guild/:guildId/word-filter/preset', this.authenticateToken.bind(this), this.applyWordFilterPreset.bind(this));
+        this.app.post('/api/guild/:guildId/word-filter/preset', this._requireGuildAccess(), this.applyWordFilterPreset.bind(this));
 
         // Access code routes for dashboard access control
-        this.app.post('/api/access-codes/generate', this.generateAccessCode.bind(this));
+        this.app.post('/api/access-codes/generate', this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.generateAccessCode.bind(this));
         this.app.post('/api/access-codes/redeem', this.redeemAccessCode.bind(this));
-        this.app.get('/api/guild/:guildId/access-codes', this.getGuildAccessCodes.bind(this));
+        this.app.get('/api/guild/:guildId/access-codes', this._requireGuildAccess(), this._requireTier('pro'), this.getGuildAccessCodes.bind(this));
         this.app.post('/api/access-codes/:code/revoke', this.revokeAccessCode.bind(this));
-        this.app.get('/api/servers/current', this.getCurrentServer.bind(this));
+        this.app.get('/api/servers/current', this._requireGuildAccess({ readOnly: true }), this.getCurrentServer.bind(this));
 
         // Shared access management routes
-        this.app.get('/api/dashboard/:guildId/shared-access', this.authenticateToken.bind(this), this.getSharedAccessList.bind(this));
-        this.app.post('/api/dashboard/:guildId/shared-access/grant-user', this.authenticateToken.bind(this), this.grantUserAccess.bind(this));
-        this.app.post('/api/dashboard/:guildId/shared-access/grant-role', this.authenticateToken.bind(this), this.grantRoleAccess.bind(this));
-        this.app.post('/api/dashboard/:guildId/shared-access/generate-code', this.authenticateToken.bind(this), this.generateAccessCode.bind(this));
-        this.app.post('/api/dashboard/:guildId/shared-access/revoke-user', this.authenticateToken.bind(this), this.revokeUserAccess.bind(this));
-        this.app.post('/api/dashboard/:guildId/shared-access/revoke-role', this.authenticateToken.bind(this), this.revokeRoleAccess.bind(this));
-        this.app.post('/api/dashboard/:guildId/shared-access/delete-code', this.authenticateToken.bind(this), this.deleteAccessCode.bind(this));
+        this.app.get('/api/dashboard/:guildId/shared-access', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), this._requireTier('pro'), this.getSharedAccessList.bind(this));
+        this.app.post('/api/dashboard/:guildId/shared-access/grant-user', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.grantUserAccess.bind(this));
+        this.app.post('/api/dashboard/:guildId/shared-access/grant-role', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.grantRoleAccess.bind(this));
+        this.app.post('/api/dashboard/:guildId/shared-access/generate-code', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.generateAccessCode.bind(this));
+        this.app.post('/api/dashboard/:guildId/shared-access/revoke-user', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.revokeUserAccess.bind(this));
+        this.app.post('/api/dashboard/:guildId/shared-access/revoke-role', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.revokeRoleAccess.bind(this));
+        this.app.post('/api/dashboard/:guildId/shared-access/delete-code', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), this.deleteAccessCode.bind(this));
         this.app.post('/api/dashboard/:guildId/shared-access/redeem-code', this.authenticateToken.bind(this), this.redeemAccessCode.bind(this));
         this.app.post('/api/access/recheck', this.authenticateToken.bind(this), this.recheckUserAccess.bind(this));
 
         // Canonical /api/guild/:guildId/access/* routes used by access-share.html
         // These alias the /api/dashboard/:guildId/shared-access/* handlers above
-        this.app.post('/api/guild/:guildId/access/users', this.authenticateToken.bind(this), async (req, res) => {
+        this.app.post('/api/guild/:guildId/access/users', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), async (req, res) => {
             // Frontend sends { userId, permission } — map to what grantUserAccess expects
             req.body.userId = req.body.userId || req.body.userId;
             return this.grantUserAccess(req, res);
         });
-        this.app.post('/api/guild/:guildId/access/roles', this.authenticateToken.bind(this), async (req, res) => {
+        this.app.post('/api/guild/:guildId/access/roles', this.authenticateToken.bind(this), this._requireGuildAccess({ ownerOnly: true }), this._requireTier('pro'), async (req, res) => {
             // Frontend sends { roleId, permission } — grantRoleAccess already reads roleId
             return this.grantRoleAccess(req, res);
         });
 
         // Guild member search — used by access-share.html member picker
-        this.app.get('/api/guild/:guildId/members/search', this.authenticateToken.bind(this), async (req, res) => {
+        this.app.get('/api/guild/:guildId/members/search', this.authenticateToken.bind(this), this._requireGuildAccess({ readOnly: true }), async (req, res) => {
             try {
-                const { guildId } = req.params;
+                const guildId = req.guildId;
                 const q = (req.query.q || '').toLowerCase().trim();
-                const limit = Math.min(parseInt(req.query.limit) || 20, 50);
-                const userId = req.user?.discordId || req.user?.userId;
-
-                const access = await this.checkGuildAccess(userId, guildId, true);
-                if (!access.authorized) return res.status(403).json({ error: access.error });
+                const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 5), 50);
+                const offset = Math.min(Math.max(parseInt(req.query.cursor, 10) || 0, 0), 950);
+                const includeBots = String(req.query.includeBots || '').toLowerCase() === 'true';
 
                 const guild = this.bot.client.guilds.cache.get(guildId);
                 if (!guild) return res.status(404).json({ error: 'Guild not found' });
 
-                // Fetch members whose username/displayName matches query
-                let members = [];
-                if (q) {
-                    // Try fetching by username query first (Discord API supports this)
+                const serializeMember = member => ({
+                    id: member.user.id,
+                    username: member.user.username,
+                    displayName: member.displayName || member.user.globalName || member.user.username,
+                    avatar: member.user.avatar,
+                    avatarUrl: member.displayAvatarURL?.({ size: 64 }) || null,
+                    bot: !!member.user.bot,
+                    roles: member.roles?.cache
+                        ?.filter(role => role.id !== guild.id)
+                        ?.sort((a, b) => b.position - a.position)
+                        ?.first(5)
+                        ?.map(role => ({ id: role.id, name: role.name, color: role.hexColor })) || []
+                });
+
+                let source = 'cache';
+                let candidates = [];
+                const exactId = /^\d{17,20}$/.test(q) ? q : null;
+
+                if (exactId) {
+                    const exact = await guild.members.fetch(exactId).catch(() => null);
+                    candidates = exact ? [exact] : [];
+                    source = 'exact';
+                } else if (q) {
+                    const fetchLimit = Math.min(offset + limit + 1, 100);
                     try {
-                        const fetched = await guild.members.search({ query: q, limit });
-                        members = fetched.map(m => ({
-                            id: m.user.id,
-                            username: m.user.username,
-                            displayName: m.displayName || m.user.globalName || m.user.username,
-                            avatar: m.user.avatar,
-                        }));
-                    } catch (e) {
-                        // Fallback: filter from cache
-                        members = guild.members.cache
-                            .filter(m => !m.user.bot &&
-                                (m.user.username.toLowerCase().includes(q) ||
-                                 (m.displayName || '').toLowerCase().includes(q)))
-                            .first(limit)
-                            .map(m => ({
-                                id: m.user.id,
-                                username: m.user.username,
-                                displayName: m.displayName || m.user.globalName || m.user.username,
-                                avatar: m.user.avatar,
-                            }));
+                        const fetched = await guild.members.search({ query: q, limit: fetchLimit });
+                        candidates = [...fetched.values()];
+                        source = 'discord_search';
+                    } catch (error) {
+                        candidates = [...guild.members.cache.values()].filter(member => {
+                            const username = member.user.username.toLowerCase();
+                            const displayName = (member.displayName || member.user.globalName || '').toLowerCase();
+                            return username.includes(q) || displayName.includes(q);
+                        });
                     }
                 } else {
-                    members = guild.members.cache
-                        .filter(m => !m.user.bot)
-                        .first(limit)
-                        .map(m => ({
-                            id: m.user.id,
-                            username: m.user.username,
-                            displayName: m.displayName || m.user.globalName || m.user.username,
-                            avatar: m.user.avatar,
-                        }));
+                    candidates = [...guild.members.cache.values()]
+                        .sort((a, b) => (a.displayName || a.user.username).localeCompare(b.displayName || b.user.username));
                 }
 
-                res.json({ members });
+                if (!includeBots) candidates = candidates.filter(member => !member.user.bot);
+
+                const page = candidates.slice(offset, offset + limit);
+                const hasMore = candidates.length > offset + limit;
+                const cacheComplete = guild.members.cache.size >= guild.memberCount;
+
+                return res.json({
+                    members: page.map(serializeMember),
+                    pagination: {
+                        limit,
+                        cursor: offset,
+                        nextCursor: hasMore ? String(offset + limit) : null,
+                        source,
+                        cacheComplete
+                    }
+                });
             } catch (error) {
                 this.bot.logger?.error('Error searching guild members:', error);
                 res.status(500).json({ error: 'Failed to search members' });
@@ -2710,9 +2533,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         this.app.post('/api/moderation/:guildId/kick', this.authenticateToken.bind(this), this.kickUser.bind(this));
         this.app.post('/api/moderation/:guildId/ban', this.authenticateToken.bind(this), this.banUser.bind(this));
 
-        // Bug report route
-        this.app.post('/api/bug-report', this.submitBugReport.bind(this));
-        
         // Registration route
         this.app.post('/api/auth/register', this.registerUser.bind(this));
         
@@ -2760,14 +2580,21 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         }
 
         // Check 2: Does user have explicit DB access grant?
-        const hasExplicitAccess = await this.bot.database.get(
-            `SELECT 1 FROM dashboard_access WHERE guild_id = ? AND user_id = ?`,
-            [guildId, userId]
-        );
-        
-        if (hasExplicitAccess) {
-            // If they have explicit access, no need to check manage permissions
-            return { authorized: true, member: null, error: null, accessType: 'explicit_grant' };
+        let explicitAccess = null;
+        try {
+            explicitAccess = await this.bot.database.get(
+                `SELECT permission_level FROM dashboard_access WHERE guild_id = ? AND user_id = ?`,
+                [guildId, userId]
+            );
+        } catch (error) {
+            this.bot.logger?.warn?.('[Dashboard Access] Explicit grant lookup failed:', error.message || error);
+        }
+
+        if (explicitAccess) {
+            const level = normalizeDashboardAccessLevel(explicitAccess.permission_level);
+            if (!requireManage || dashboardAccessCanManage(level)) {
+                return { authorized: true, member: null, error: null, accessType: 'explicit_grant', level };
+            }
         }
 
         // Fetch member to check Discord permissions and roles
@@ -2776,32 +2603,34 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             return { authorized: false, member: null, error: 'You are not a member of this server', accessType: null };
         }
 
-        // Check 3: Does user have Discord admin/manage permissions?
-        if (requireManage) {
-            const hasPerms = member.permissions.has('Administrator') || 
-                           member.permissions.has('ManageGuild');
-            
-            if (hasPerms) {
-                return { authorized: true, member, error: null, accessType: 'discord_permissions' };
-            }
-        } else {
-            // If manage permissions not required, just being a member is enough
-            return { authorized: true, member, error: null, accessType: 'member' };
+        // Check 3: Discord admins and server managers have full dashboard access.
+        const hasPerms = member.permissions.has('Administrator') ||
+                       member.permissions.has('ManageGuild');
+
+        if (hasPerms) {
+            return { authorized: true, member, error: null, accessType: 'discord_permissions', level: 'admin' };
         }
 
-        // Check 4: Does user have a role that grants access?
+        // Check 4: Does user have a role that grants the requested access level?
         const roleAccess = await this.bot.database.all(
-            `SELECT role_id FROM dashboard_role_access WHERE guild_id = ?`,
+            `SELECT role_id, permission_level FROM dashboard_role_access WHERE guild_id = ?`,
             [guildId]
-        );
-        
+        ).catch(error => {
+            this.bot.logger?.warn?.('[Dashboard Access] Role grant lookup failed:', error.message || error);
+            return [];
+        });
+
         if (roleAccess.length > 0) {
-            const grantedRoleIds = roleAccess.map(row => row.role_id);
-            const userRoleIds = member.roles.cache.map(r => r.id);
-            const hasGrantedRole = grantedRoleIds.some(roleId => userRoleIds.includes(roleId));
-            
-            if (hasGrantedRole) {
-                return { authorized: true, member, error: null, accessType: 'role_grant' };
+            const userRoleIds = new Set(member.roles.cache.map(role => role.id));
+            const matchingGrants = roleAccess.filter(row => userRoleIds.has(row.role_id));
+            const rank = { viewer: 0, moderator: 1, admin: 2 };
+            const level = matchingGrants.reduce((best, row) => {
+                const candidate = normalizeDashboardAccessLevel(row.permission_level);
+                return rank[candidate] > rank[best] ? candidate : best;
+            }, 'viewer');
+
+            if (matchingGrants.length > 0 && (!requireManage || dashboardAccessCanManage(level))) {
+                return { authorized: true, member, error: null, accessType: 'role_grant', level };
             }
         }
 
@@ -2855,26 +2684,43 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         return defaultValue;
     }
 
-    async findTicketGuildId(ticketId) {
+    async findTicketGuildIds(ticketId) {
         const cleanId = String(ticketId || '').replace('ticket-', '').trim();
-        if (!cleanId) return null;
+        if (!cleanId) return [];
 
         const lookups = [
-            { table: 'dm_tickets', where: 'id = ?', params: [cleanId] },
-            { table: 'tickets', where: 'id = ? OR ticket_id = ?', params: [cleanId, cleanId] },
-            { table: 'active_tickets', where: 'id = ? OR ticket_id = ?', params: [cleanId, cleanId] },
+            { table: 'dm_tickets', column: 'id' },
+            { table: 'tickets', column: 'id' },
+            { table: 'tickets', column: 'ticket_id' },
+            { table: 'active_tickets', column: 'id' },
+            { table: 'active_tickets', column: 'ticket_id' },
         ];
 
-        for (const lookup of lookups) {
-            const row = await this.bot.database.get(
-                `SELECT guild_id FROM ${lookup.table} WHERE ${lookup.where} LIMIT 1`,
-                lookup.params
-            ).catch(() => null);
+        const guildIds = new Set();
 
-            if (row?.guild_id) return String(row.guild_id);
+        for (const lookup of lookups) {
+            const rows = await this.bot.database.all(
+                `SELECT guild_id FROM ${lookup.table} WHERE ${lookup.column} = ?`,
+                [cleanId]
+            ).catch(() => []);
+
+            for (const row of rows || []) {
+                if (row?.guild_id) guildIds.add(String(row.guild_id));
+            }
         }
 
-        return null;
+        return [...guildIds];
+    }
+
+    async findTicketGuildId(ticketId) {
+        const guildIds = await this.findTicketGuildIds(ticketId);
+        return guildIds.length === 1 ? guildIds[0] : null;
+    }
+
+    async ticketBelongsToGuild(ticketId, guildId) {
+        if (!guildId) return false;
+        const guildIds = await this.findTicketGuildIds(ticketId);
+        return guildIds.includes(String(guildId));
     }
 
     async resolveDashboardAccessForGuild(req, guildIdInput = null) {
@@ -2957,25 +2803,42 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         const hasTicketSupportRole = supportRoleIds.some(roleId => userRoleIds.includes(roleId));
 
         const explicitAccess = await this.bot.database.get(
-            'SELECT 1 AS ok FROM dashboard_access WHERE guild_id = ? AND user_id = ? LIMIT 1',
+            'SELECT permission_level FROM dashboard_access WHERE guild_id = ? AND user_id = ? LIMIT 1',
             [guild.id, userId]
         ).catch(() => null);
 
         const roleAccessRows = await this.bot.database.all(
-            'SELECT role_id FROM dashboard_role_access WHERE guild_id = ?',
+            'SELECT role_id, permission_level FROM dashboard_role_access WHERE guild_id = ?',
             [guild.id]
         ).catch(() => []);
 
-        const hasDashboardRoleGrant = Array.isArray(roleAccessRows) && roleAccessRows.some(row => userRoleIds.includes(row.role_id));
+        const matchingRoleGrants = Array.isArray(roleAccessRows)
+            ? roleAccessRows.filter(row => userRoleIds.includes(row.role_id))
+            : [];
+        const accessRank = { viewer: 0, moderator: 1, admin: 2 };
+        const delegatedLevel = [
+            explicitAccess ? normalizeDashboardAccessLevel(explicitAccess.permission_level) : null,
+            ...matchingRoleGrants.map(row => normalizeDashboardAccessLevel(row.permission_level)),
+        ].filter(Boolean).reduce(
+            (best, level) => accessRank[level] > accessRank[best] ? level : best,
+            'viewer'
+        );
+        const hasDashboardRoleGrant = matchingRoleGrants.length > 0;
         const hasExplicitAccess = !!explicitAccess;
         const hasAnyTicketRole = hasTicketStaffRole || hasTicketManageRole || hasTicketSupportRole || hasModRole || hasAdminRole;
 
         const hasGeneralAccess = privilegedUser || isOwner || hasDiscordManage || hasExplicitAccess || hasDashboardRoleGrant || hasAnyTicketRole;
 
         let normalizedRole = 'viewer';
-        if (privilegedUser || isOwner || hasDiscordManage || hasAdminRole) {
+        if (privilegedUser || isOwner || hasDiscordManage || hasAdminRole || delegatedLevel === 'admin') {
             normalizedRole = 'administration';
-        } else if (hasModRole || hasTicketManageRole || hasTicketStaffRole || hasTicketSupportRole || hasDashboardRoleGrant) {
+        } else if (
+            hasModRole ||
+            hasTicketManageRole ||
+            hasTicketStaffRole ||
+            hasTicketSupportRole ||
+            delegatedLevel === 'moderator'
+        ) {
             normalizedRole = 'moderation';
         }
 
@@ -3019,9 +2882,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             features.tickets || privilegedUser || isOwner || hasDiscordManage || hasAnyTicketRole
         );
 
-        const canManageTickets = privilegedUser || isOwner || hasDiscordManage || hasAdminRole || hasModRole || hasTicketManageRole;
-        // TEMPORARY override: allow replies for all users who can view tickets.
-        const canReplyToTickets = canViewTickets;
+        const canManageTickets = privilegedUser ||
+            isOwner ||
+            hasDiscordManage ||
+            hasAdminRole ||
+            hasModRole ||
+            hasTicketManageRole ||
+            delegatedLevel === 'admin' ||
+            delegatedLevel === 'moderator';
+        const canReplyToTickets = canManageTickets ||
+            hasTicketStaffRole ||
+            hasTicketSupportRole ||
+            (normalizedRole === 'moderation' && features.tickets);
 
         accessProfile.normalizedRole = normalizedRole;
         accessProfile.hasAccess = hasGeneralAccess;
@@ -3042,24 +2914,28 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             ? String(options.ticketId).replace('ticket-', '').trim()
             : null;
 
-        let guildId = options.guildId || req.query?.guildId || req.headers?.['x-guild-id'] || req.body?.guildId || null;
-        if (!guildId && cleanTicketId) {
-            guildId = await this.findTicketGuildId(cleanTicketId);
+        const guildId = req.guildId || null;
+        if (!guildId) {
+            res.status(400).json({ error: 'Select the ticket server before continuing' });
+            return null;
         }
 
-        if (!guildId && cleanTicketId) {
-            res.status(400).json({ error: 'Unable to resolve ticket server' });
+        if (options.guildId && String(options.guildId) !== String(guildId)) {
+            res.status(400).json({
+                error: 'Conflicting guild IDs were provided',
+                code: 'GUILD_ID_CONFLICT'
+            });
+            return null;
+        }
+
+        if (cleanTicketId && guildId && !(await this.ticketBelongsToGuild(cleanTicketId, guildId))) {
+            res.status(404).json({ error: 'Ticket not found in the selected server' });
             return null;
         }
 
         const access = await this.resolveDashboardAccessForGuild(req, guildId);
         const canManageTickets = !!access?.ticket?.canManage;
-        // TEMPORARY override: treat ticket view access as reply access.
-        const canReplyTickets = !!access?.ticket?.canReply || canManageTickets || !!access?.ticket?.canView;
-
-        if (access?.ticket) {
-            access.ticket.canReply = canReplyTickets;
-        }
+        const canReplyTickets = !!access?.ticket?.canReply || canManageTickets;
 
         if (!access.ticket.canView) {
             res.status(403).json({ error: 'You do not have access to the ticket system for this server' });
@@ -3081,8 +2957,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async verifyAction(req, res) {
         try {
-            const { guildId, userId, action } = req.body || {};
-            if (!guildId || !userId || !action) return res.status(400).json({ error: 'guildId, userId and action required' });
+            const guildId = req.guildId;
+            const { userId, action } = req.body || {};
+            if (!userId || !action) return res.status(400).json({ error: 'userId and action required' });
             const valid = ['verify','skip','kick','approve','reject','dequeue'];
             if (!valid.includes(action)) return res.status(400).json({ error: 'Invalid action' });
 
@@ -3111,8 +2988,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getVerifyQueue(req, res) {
         try {
-            const guildId = req.query.guildId || req.body?.guildId;
-            if (!guildId) return res.status(400).json({ error: 'guildId required' });
+            const guildId = req.guildId;
             const limit = Math.min(parseInt(req.query.limit || '100', 10) || 100, 200);
             const offset = Math.max(parseInt(req.query.offset || '0', 10) || 0, 0);
             const rows = await this.bot.database.all(
@@ -3167,8 +3043,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async addVerificationNote(req, res) {
         try {
-            const { guildId, userId, noteText, mode } = req.body || {};
-            if (!guildId || !userId || !noteText) return res.status(400).json({ error: 'guildId, userId and noteText required' });
+            const guildId = req.guildId;
+            const { userId, noteText, mode } = req.body || {};
+            if (!userId || !noteText) return res.status(400).json({ error: 'userId and noteText required' });
             const actorId = req.user?.discordId || req.user?.userId || 'dashboard';
             const source = 'dashboard_button';
             const Actions = require('../security/verificationActions');
@@ -3189,8 +3066,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async batchVerifyQueue(req, res) {
         try {
-            const { guildId, action, userIds } = req.body || {};
-            if (!guildId || !action) return res.status(400).json({ error: 'guildId and action required' });
+            const guildId = req.guildId;
+            const { action, userIds } = req.body || {};
+            if (!action) return res.status(400).json({ error: 'action required' });
             const valid = ['verify','skip','kick','approve','reject','dequeue'];
             if (!valid.includes(action)) return res.status(400).json({ error: 'Invalid action' });
 
@@ -3232,8 +3110,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async startCaptcha(req, res) {
         try {
-            const { guildId, userId } = req.body || {};
-            if (!guildId || !userId) return res.status(400).json({ error: 'guildId and userId required' });
+            const guildId = req.guildId;
+            const { userId } = req.body || {};
+            if (!userId) return res.status(400).json({ error: 'userId required' });
             const Actions = require('../security/verificationActions');
             if (!this.bot.verificationActions) this.bot.verificationActions = new Actions(this.bot);
             const actorId = req.user?.discordId || req.user?.userId || 'dashboard';
@@ -3247,8 +3126,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async submitCaptcha(req, res) {
         try {
-            const { guildId, userId, code } = req.body || {};
-            if (!guildId || !userId || !code) return res.status(400).json({ error: 'guildId, userId and code required' });
+            const guildId = req.guildId;
+            const { userId, code } = req.body || {};
+            if (!userId || !code) return res.status(400).json({ error: 'userId and code required' });
             const Actions = require('../security/verificationActions');
             if (!this.bot.verificationActions) this.bot.verificationActions = new Actions(this.bot);
             const actorId = req.user?.discordId || req.user?.userId || userId;
@@ -3263,8 +3143,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Return list of available commands (name, description, group/category)
     async getGuildCommands(req, res) {
         try {
-            const guildId = req.params.guildId;
-            if (!guildId) return res.status(400).json({ error: 'guildId required' });
+            const guildId = req.guildId;
 
             const commands = [];
             if (this.bot && this.bot.commands) {
@@ -3305,8 +3184,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Verification: list pending verification queue for a guild
     async getGuildVerificationQueue(req, res) {
         try {
-            const guildId = req.params.guildId;
-            if (!guildId) return res.status(400).json({ error: 'guildId required' });
+            const guildId = req.guildId;
 
             const rows = await this.bot.database.all(
                 `SELECT id, user_id, verification_type, verification_data, status, attempts, expires_at, created_at FROM verification_queue WHERE guild_id = ? ORDER BY created_at DESC`,
@@ -3323,33 +3201,61 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Approve a verification entry (grant role and mark completed)
     async approveVerification(req, res) {
         try {
-            const guildId = req.params.guildId;
-            const id = req.params.id;
-            const moderator = req.user?.id || null;
+            const guildId = req.guildId;
+            const id = String(req.params.id || '').trim();
+            const moderator = this.getRequestUserId(req);
 
-            if (!guildId || !id) return res.status(400).json({ error: 'guildId and id required' });
+            if (!/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'Valid verification ID required' });
 
-            const row = await this.bot.database.get('SELECT * FROM verification_queue WHERE id = ?', [id]);
+            const row = await this.bot.database.get(
+                `SELECT * FROM verification_queue
+                 WHERE id = ? AND guild_id = ? AND status IN ('pending', 'awaiting_approval')`,
+                [id, guildId]
+            );
             if (!row) return res.status(404).json({ error: 'Verification entry not found' });
 
-            // Mark completed in DB
-            await this.bot.database.run(`UPDATE verification_queue SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+            const guild = this.bot.client.guilds.cache.get(guildId);
+            if (!guild) return res.status(503).json({ error: 'Discord server is unavailable' });
 
-            // Grant role if configured
-            try {
-                const guild = this.bot.client.guilds.cache.get(guildId);
-                if (guild) {
-                    const config = await this.bot.database.getGuildConfig(guildId);
-                    const roleId = config?.verification_role || config?.verified_role_id || config?.verification_role_id;
-                    if (roleId) {
-                        const member = await guild.members.fetch(row.user_id).catch(() => null);
-                        if (member) {
-                            await member.roles.add(roleId).catch(() => {});
-                        }
+            const config = await this.bot.database.getGuildConfig(guildId);
+            const verifiedRoleId = config?.verification_role || config?.verified_role_id || config?.verification_role_id;
+            const unverifiedRoleId = config?.unverified_role_id || config?.verification_unverified_role_id || null;
+            const member = await guild.members.fetch(row.user_id).catch(() => null);
+            if (!member) return res.status(409).json({ error: 'The member is no longer in this server' });
+
+            const addedRole = verifiedRoleId && !member.roles.cache.has(verifiedRoleId) ? verifiedRoleId : null;
+            const removedRole = unverifiedRoleId && member.roles.cache.has(unverifiedRoleId) ? unverifiedRoleId : null;
+
+            if (addedRole || removedRole) {
+                const botMember = guild.members.me;
+                if (!botMember?.permissions?.has('ManageRoles')) {
+                    return res.status(409).json({ error: 'DarkLock needs Manage Roles before this member can be verified' });
+                }
+                for (const roleId of [addedRole, removedRole].filter(Boolean)) {
+                    const role = guild.roles.cache.get(roleId);
+                    if (!role || role.editable === false) {
+                        return res.status(409).json({ error: 'A configured verification role is missing or above DarkLock' });
                     }
                 }
-            } catch (roleErr) {
-                this.bot.logger?.warn('Failed to grant verified role:', roleErr.message || roleErr);
+            }
+
+            if (addedRole) await member.roles.add(addedRole, 'Approved by dashboard verification');
+            if (removedRole) await member.roles.remove(removedRole, 'Approved by dashboard verification');
+
+            try {
+                const result = await this.bot.database.run(
+                    `UPDATE verification_queue
+                     SET status = 'completed', completed_at = CURRENT_TIMESTAMP
+                     WHERE id = ? AND guild_id = ? AND status IN ('pending', 'awaiting_approval')`,
+                    [id, guildId]
+                );
+                if (result && Number.isFinite(result.changes) && result.changes !== 1) {
+                    throw new Error('Verification state changed before approval completed');
+                }
+            } catch (databaseError) {
+                if (removedRole) await member.roles.add(removedRole, 'Rollback failed verification approval').catch(() => {});
+                if (addedRole) await member.roles.remove(addedRole, 'Rollback failed verification approval').catch(() => {});
+                throw databaseError;
             }
 
             // Broadcast event to dashboards
@@ -3369,33 +3275,46 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Deny a verification entry (mark denied and optionally kick)
     async denyVerification(req, res) {
         try {
-            const guildId = req.params.guildId;
-            const id = req.params.id;
-            const { action } = req.body || {}; // action: 'kick' | 'ban' | 'none'
-            const moderator = req.user?.id || null;
+            const guildId = req.guildId;
+            const id = String(req.params.id || '').trim();
+            const action = String(req.body?.action || 'none').trim().toLowerCase();
+            const moderator = this.getRequestUserId(req);
 
-            if (!guildId || !id) return res.status(400).json({ error: 'guildId and id required' });
+            if (!/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'Valid verification ID required' });
+            if (!['none', 'kick', 'ban'].includes(action)) {
+                return res.status(400).json({ error: 'Deny action must be none, kick, or ban' });
+            }
 
-            const row = await this.bot.database.get('SELECT * FROM verification_queue WHERE id = ?', [id]);
+            const row = await this.bot.database.get(
+                `SELECT * FROM verification_queue
+                 WHERE id = ? AND guild_id = ? AND status IN ('pending', 'awaiting_approval')`,
+                [id, guildId]
+            );
             if (!row) return res.status(404).json({ error: 'Verification entry not found' });
 
-            // Mark denied
-            await this.bot.database.run(`UPDATE verification_queue SET status = 'denied', completed_at = CURRENT_TIMESTAMP WHERE id = ?`, [id]);
+            if (action === 'kick' || action === 'ban') {
+                const guild = this.bot.client.guilds.cache.get(guildId);
+                if (!guild) return res.status(503).json({ error: 'Discord server is unavailable' });
+                const member = await guild.members.fetch(row.user_id).catch(() => null);
+                if (!member) return res.status(409).json({ error: 'The member is no longer in this server' });
 
-            // Optionally kick or ban
-            try {
-                if (action === 'kick' || action === 'ban') {
-                    const guild = this.bot.client.guilds.cache.get(guildId);
-                    if (guild) {
-                        if (action === 'kick') {
-                            await guild.members.kick(row.user_id, `Denied verification by dashboard`).catch(() => {});
-                        } else if (action === 'ban') {
-                            await guild.members.ban(row.user_id, { reason: `Denied verification by dashboard` }).catch(() => {});
-                        }
-                    }
+                if (action === 'kick') {
+                    if (!member.kickable) return res.status(409).json({ error: 'DarkLock cannot kick this member because of role hierarchy or permissions' });
+                    await member.kick('Denied verification by dashboard');
+                } else {
+                    if (!member.bannable) return res.status(409).json({ error: 'DarkLock cannot ban this member because of role hierarchy or permissions' });
+                    await member.ban({ reason: 'Denied verification by dashboard' });
                 }
-            } catch (kickErr) {
-                this.bot.logger?.warn('Failed to perform deny action:', kickErr.message || kickErr);
+            }
+
+            const result = await this.bot.database.run(
+                `UPDATE verification_queue
+                 SET status = 'denied', completed_at = CURRENT_TIMESTAMP
+                 WHERE id = ? AND guild_id = ? AND status IN ('pending', 'awaiting_approval')`,
+                [id, guildId]
+            );
+            if (result && Number.isFinite(result.changes) && result.changes !== 1) {
+                throw new Error('Verification state changed before denial completed');
             }
 
             // Broadcast event
@@ -3521,34 +3440,66 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     }
 
     /**
+     * Enforce the selected guild's entitlement after guild authorization.
+     * Page-level user subscriptions are not sufficient because paid access is
+     * attached to a server. This middleware always uses req.guildId populated
+     * by _requireGuildAccess and fails closed when entitlement lookup fails.
+     */
+    _requireTier(minTier = 'pro') {
+        const rank = { free: 0, pro: 1, enterprise: 2 };
+        const requiredTier = Object.hasOwn(rank, String(minTier).toLowerCase())
+            ? String(minTier).toLowerCase()
+            : 'pro';
+
+        return async (req, res, next) => {
+            const guildId = req.guildId;
+            if (!guildId) {
+                return res.status(400).json({ error: 'Guild ID is required' });
+            }
+
+            try {
+                const entitlement = await resolveGuildEntitlement(this.bot, guildId);
+                if (entitlement.state === 'unavailable') {
+                    return res.status(503).json({
+                        error: 'Could not verify this server\'s plan. Try again shortly.',
+                        code: 'ENTITLEMENT_UNAVAILABLE',
+                        requiredTier
+                    });
+                }
+
+                const currentTier = Object.hasOwn(rank, entitlement.tier)
+                    ? entitlement.tier
+                    : 'free';
+                if ((rank[currentTier] ?? 0) < rank[requiredTier]) {
+                    return res.status(403).json({
+                        error: `This server requires ${requiredTier === 'pro' ? 'Pro' : 'Enterprise'} for this feature.`,
+                        currentTier,
+                        requiredTier,
+                        code: 'TIER_LIMIT_EXCEEDED'
+                    });
+                }
+
+                req.guildTier = currentTier;
+                req.guildEntitlement = entitlement;
+                return next();
+            } catch (error) {
+                this.bot?.logger?.error?.('Guild tier guard failed:', error.message || error);
+                return res.status(503).json({
+                    error: 'Could not verify this server\'s plan. Try again shortly.',
+                    code: 'ENTITLEMENT_UNAVAILABLE'
+                });
+            }
+        };
+    }
+
+    /**
      * SECURITY: Enterprise-only guard. Must be chained AFTER _requireGuildAccess
      * so req.guildId is populated. Verifies the guild has an active Enterprise
      * plan on the backend, returning 403 for anyone who tries to hit the API
      * directly without Enterprise. Never trusts the client.
      */
     _requireEnterprise() {
-        return async (req, res, next) => {
-            try {
-                const guildId = req.guildId || req.query.guildId || req.body?.guildId || req.headers['x-guild-id'];
-                if (!guildId) {
-                    return res.status(400).json({ error: 'Guild ID required' });
-                }
-                if (!this.bot || typeof this.bot.hasEnterpriseFeatures !== 'function') {
-                    return res.status(503).json({ error: 'Enterprise checks unavailable' });
-                }
-                const isEnterprise = await this.bot.hasEnterpriseFeatures(guildId);
-                if (!isEnterprise) {
-                    return res.status(403).json({
-                        error: 'Multi-Server Moderation requires an Enterprise plan.',
-                        enterprise: true
-                    });
-                }
-                next();
-            } catch (err) {
-                this.bot.logger?.error?.('Enterprise guard error:', err.message || err);
-                return res.status(500).json({ error: 'Failed to verify Enterprise access' });
-            }
-        };
+        return this._requireTier('enterprise');
     }
 
     /**
@@ -3907,6 +3858,21 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 res.status(400).json({ error: err.message || 'Failed to remove watchlist entry' });
             }
         });
+    }
+
+    // Stateless double-submit check: the X-CSRF-Token header must match the csrf_token cookie
+    // issued by GET /api/csrf-token (no server-side session store is used).
+    validateCSRF(req, res, next) {
+        const headerToken = req.headers['x-csrf-token'];
+        const cookieToken = req.cookies?.csrf_token;
+
+        if (typeof headerToken !== 'string' || typeof cookieToken !== 'string' ||
+            headerToken.length === 0 || headerToken.length !== cookieToken.length ||
+            !crypto.timingSafeEqual(Buffer.from(headerToken), Buffer.from(cookieToken))) {
+            return res.status(403).json({ error: 'CSRF token invalid or missing' });
+        }
+
+        next();
     }
 
     async authenticateToken(req, res, next) {
@@ -4867,19 +4833,34 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(500).json({ error: 'Billing is not configured' });
             }
 
-            const guildId = req.body.guildId || req.query.guildId;
-            if (!guildId) return res.status(400).json({ error: 'guildId is required' });
-            this.validateGuildId(guildId);
+            const userId = req.user?.userId;
+            if (!userId) return res.status(401).json({ error: 'Not authenticated' });
 
-            const subscription = await this.bot.getGuildPlan(guildId);
-            if (!subscription?.stripe_customer_id) {
-                return res.status(404).json({ error: 'No billing profile found for this guild' });
+            const guildId = req.body.guildId || req.query.guildId;
+            if (guildId) this.validateGuildId(guildId);
+
+            // A Stripe portal is customer-wide. Guild management alone must not
+            // expose the purchaser's other subscriptions, so only a subscription
+            // explicitly owned by the authenticated Discord user may open it.
+            const now = Math.floor(Date.now() / 1000);
+            const row = await this.bot.database.get(
+                `SELECT customer_id FROM stripe_subscriptions
+                 WHERE user_id = ? AND customer_id IS NOT NULL
+                   AND (? IS NULL OR guild_id = ?)
+                   AND (current_period_end IS NULL OR current_period_end > ? OR status = 'past_due')
+                 ORDER BY updated_at DESC, created_at DESC LIMIT 1`,
+                [userId, guildId || null, guildId || null, now]
+            );
+            const customerId = row?.customer_id || null;
+
+            if (!customerId) {
+                return res.status(404).json({ error: 'No billing profile found' });
             }
 
             const baseUrl = this.billingConfig.domain || `${req.protocol}://${req.get('host')}`;
             const session = await this.stripe.billingPortal.sessions.create({
-                customer: subscription.stripe_customer_id,
-                return_url: `${baseUrl}/dashboard`
+                customer: customerId,
+                return_url: process.env.BILLING_PORTAL_RETURN_URL || `${baseUrl}/dashboard`
             });
 
             return res.json({ url: session.url });
@@ -4897,6 +4878,14 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const guildId = req.params.guildId;
             this.validateGuildId(guildId);
 
+            // SECURITY: billing identifiers are only visible to guild managers.
+            const userId = req.user?.userId;
+            let canSeeBillingIds = this.isPrivilegedDashboardUser(req.user);
+            if (!canSeeBillingIds && userId) {
+                const access = await this.checkGuildAccess(userId, guildId, true).catch(() => null);
+                canSeeBillingIds = Boolean(access?.authorized);
+            }
+
             const subscription = await this.bot.getGuildPlan(guildId);
             return res.json({
                 guild_id: guildId,
@@ -4905,8 +4894,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 status: subscription.status,
                 active: subscription.is_active,
                 current_period_end: subscription.current_period_end,
-                stripe_customer_id: subscription.stripe_customer_id,
-                stripe_subscription_id: subscription.stripe_subscription_id
+                stripe_customer_id: canSeeBillingIds ? subscription.stripe_customer_id : undefined,
+                stripe_subscription_id: canSeeBillingIds ? subscription.stripe_subscription_id : undefined
             });
         } catch (error) {
             this.bot.logger?.error('Billing status error:', error);
@@ -4971,8 +4960,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     getPlanFromPrice(priceId) {
         if (!priceId) return null;
-        if (priceId === this.billingConfig.proPriceId) return 'pro';
-        if (priceId === this.billingConfig.enterprisePriceId) return 'enterprise';
+        const c = this.billingConfig || {};
+        if (priceId === c.proPriceId || priceId === c.proYearlyPriceId) return 'pro';
+        if (priceId === c.enterprisePriceId || priceId === c.enterpriseYearlyPriceId) return 'enterprise';
         return null;
     }
 
@@ -4986,12 +4976,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         return secretKey.startsWith('sk_test_') || publishableKey.startsWith('pk_test_');
     }
 
-    async validateStripePriceMode(priceId) {
+    async validateStripePriceMode(priceId, expectedInterval = null) {
         if (!this.stripe || !priceId) {
             return { ok: false, error: 'Stripe price validation unavailable' };
         }
 
-        const cacheKey = `${priceId}:${this.isStripeLiveModeRequired() ? 'live' : 'any'}`;
+        const cacheKey = `${priceId}:${this.isStripeLiveModeRequired() ? 'live' : 'any'}:${expectedInterval || 'any'}`;
         const cached = this._stripePriceModeCache?.get(cacheKey);
         if (cached && Date.now() < cached.expiresAt) {
             return cached.result;
@@ -5002,6 +4992,31 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const isLive = Boolean(price?.livemode);
             if (this.isStripeLiveModeRequired() && !isLive) {
                 const result = { ok: false, error: 'Configured Stripe price is in test mode while live mode is required' };
+                this._stripePriceModeCache.set(cacheKey, { result, expiresAt: Date.now() + 60000 });
+                return result;
+            }
+
+            if (price?.active === false || price?.type !== 'recurring' || !price?.recurring) {
+                const result = { ok: false, error: 'Configured Stripe price is not an active recurring price' };
+                this._stripePriceModeCache.set(cacheKey, { result, expiresAt: Date.now() + 60000 });
+                return result;
+            }
+
+            const expectedStripeInterval = expectedInterval === 'yearly' ? 'year'
+                : expectedInterval === 'monthly' ? 'month'
+                    : null;
+            if (expectedStripeInterval && price.recurring.interval !== expectedStripeInterval) {
+                const result = { ok: false, error: 'Configured Stripe price does not match the requested billing interval' };
+                this._stripePriceModeCache.set(cacheKey, { result, expiresAt: Date.now() + 60000 });
+                return result;
+            }
+            if (price.recurring.usage_type === 'metered') {
+                const result = { ok: false, error: 'Configured Stripe price must use fixed recurring billing' };
+                this._stripePriceModeCache.set(cacheKey, { result, expiresAt: Date.now() + 60000 });
+                return result;
+            }
+            if ((price.recurring.interval_count ?? 1) !== 1) {
+                const result = { ok: false, error: 'Configured Stripe price must use a single billing interval' };
                 this._stripePriceModeCache.set(cacheKey, { result, expiresAt: Date.now() + 60000 });
                 return result;
             }
@@ -5017,9 +5032,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     normalizeStripeStatus(status) {
         const normalized = (status || '').toLowerCase();
-        if (['active', 'trialing'].includes(normalized)) return 'active';
-        if (['past_due', 'unpaid', 'incomplete', 'incomplete_expired'].includes(normalized)) return 'past_due';
-        if (normalized === 'canceled') return 'canceled';
+        if ([
+            'active', 'trialing', 'past_due', 'unpaid', 'incomplete',
+            'incomplete_expired', 'paused', 'canceled'
+        ].includes(normalized)) return normalized;
         return 'inactive';
     }
 
@@ -5041,7 +5057,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             return res.status(400).send(`Webhook Error: ${err.message}`);
         }
 
+        let firstDelivery;
         try {
+            firstDelivery = await this.bot.database.claimStripeEvent(event.id, event.type, event.created);
+        } catch (error) {
+            this.bot.logger?.error('[Stripe Webhook] Event inbox unavailable:', error.message || error);
+            return res.status(503).send('Webhook processing is temporarily unavailable');
+        }
+        if (!firstDelivery) {
+            this.bot.logger?.debug?.(`[Stripe Webhook] Duplicate event ${event.id} (${event.type}) ignored`);
+            return res.json({ received: true, duplicate: true });
+        }
+
+        try {
+            const eventContext = { eventId: event.id, eventCreated: event.created || 0 };
             switch (event.type) {
                 case 'checkout.session.completed': {
                     const session = event.data.object;
@@ -5054,212 +5083,140 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                         await this.processSubscriptionEvent({
                             ...liveSubscription,
                             metadata: mergedMetadata
-                        });
+                        }, null, eventContext);
                     }
                     break;
                 }
                 case 'customer.subscription.created':
                 case 'customer.subscription.updated':
-                    await this.processSubscriptionEvent(event.data.object);
+                    await this.processSubscriptionEvent(event.data.object, null, eventContext);
                     break;
                 case 'customer.subscription.deleted':
-                    await this.processSubscriptionEvent(event.data.object, 'canceled');
+                    await this.processSubscriptionEvent(event.data.object, 'canceled', eventContext);
                     break;
                 case 'invoice.payment_succeeded': {
                     const invoice = event.data.object;
                     if (invoice?.subscription) {
                         const subscription = await this.stripe.subscriptions.retrieve(invoice.subscription);
-                        await this.processSubscriptionEvent(subscription);
+                        await this.processSubscriptionEvent(subscription, null, eventContext);
                     }
                     break;
                 }
                 case 'invoice.payment_failed':
-                    await this.handleInvoicePaymentFailed(event.data.object);
+                    await this.handleInvoicePaymentFailed(event.data.object, eventContext);
                     break;
                 default:
                     this.bot.logger?.debug?.(`Unhandled Stripe event type ${event.type}`);
             }
+            await this.bot.database.completeStripeEvent(event.id);
             return res.json({ received: true });
         } catch (error) {
             this.bot.logger?.error('Stripe webhook handler error:', error);
+            try {
+                await this.bot.database.failStripeEvent(
+                    event.id,
+                    error?.code || error?.type || 'processing_failed'
+                );
+            } catch (stateError) {
+                this.bot.logger?.error('[Stripe Webhook] Failed to release event for retry:', stateError.message || stateError);
+            }
             return res.status(500).send('Webhook handler failed');
         }
     }
 
-    async processSubscriptionEvent(subscription, overrideStatus = null) {
-        if (!subscription) return;
-
-        console.log('[Stripe Webhook] Processing subscription:', subscription.id);
-        console.log('[Stripe Webhook] Subscription metadata:', JSON.stringify(subscription.metadata));
+    async processSubscriptionEvent(subscription, overrideStatus = null, eventContext = {}) {
+        if (!subscription?.id) throw new Error('Stripe subscription payload is missing an id');
 
         const metadata = subscription.metadata || {};
         const guildId = metadata.guild_id || metadata.guildId || metadata.guild;
         const userId = metadata.user_id || metadata.userId || metadata.user;
         const priceId = subscription.items?.data?.[0]?.price?.id;
         const planFromPrice = this.getPlanFromPrice(priceId);
-        const existing = guildId ? await this.bot.database.getGuildSubscription(guildId).catch(() => null) : null;
-        const plan = planFromPrice || (metadata.plan ? String(metadata.plan).toLowerCase() : null) || existing?.plan || 'free';
+        const plan = planFromPrice || (metadata.plan ? String(metadata.plan).toLowerCase() : null);
+        if (!['pro', 'enterprise'].includes(plan)) {
+            const error = new Error('Stripe subscription does not map to a supported plan');
+            error.code = 'unsupported_plan';
+            throw error;
+        }
         const status = overrideStatus || this.normalizeStripeStatus(subscription.status);
         const periodEnd = subscription.current_period_end || null;
-        const customerId = subscription.customer || subscription.customer_id || null;
-        const customerEmail = subscription.customer_email || null;
-
-        console.log('[Stripe Webhook] Parsed data:', { guildId, userId, plan, status });
-
-        // Keep stripe_subscriptions synchronized so dashboard premium checks stay accurate.
-        if (this.bot?.database?.db && subscription.id && customerId) {
-            this.bot.database.db.run(
-                `INSERT INTO stripe_subscriptions
-                 (subscription_id, customer_id, customer_email, guild_id, user_id, status, plan_type, current_period_start, current_period_end, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                 ON CONFLICT(subscription_id) DO UPDATE SET
-                    customer_id = excluded.customer_id,
-                    customer_email = COALESCE(excluded.customer_email, stripe_subscriptions.customer_email),
-                    guild_id = COALESCE(excluded.guild_id, stripe_subscriptions.guild_id),
-                    user_id = COALESCE(excluded.user_id, stripe_subscriptions.user_id),
-                    status = excluded.status,
-                    plan_type = COALESCE(excluded.plan_type, stripe_subscriptions.plan_type),
-                    current_period_start = excluded.current_period_start,
-                    current_period_end = excluded.current_period_end,
-                    updated_at = datetime('now')`,
-                [
-                    subscription.id,
-                    customerId,
-                    customerEmail,
-                    guildId || null,
-                    userId || null,
-                    status,
-                    plan,
-                    subscription.current_period_start || null,
-                    periodEnd
-                ],
-                (err) => {
-                    if (err) {
-                        this.bot.logger?.error('Failed to sync stripe_subscriptions row:', err.message || err);
-                    }
-                }
-            );
+        const customerId = typeof subscription.customer === 'object'
+            ? subscription.customer?.id
+            : (subscription.customer || subscription.customer_id || null);
+        const customerEmail = subscription.customer_email || subscription.customer?.email || null;
+        if (!customerId) throw new Error('Stripe subscription payload is missing a customer id');
+        if (!userId) {
+            const error = new Error('Stripe subscription metadata is missing a user id');
+            error.code = 'subscription_metadata_invalid';
+            throw error;
+        }
+        if (plan === 'pro' && !guildId) {
+            const error = new Error('Pro subscription metadata is missing a guild id');
+            error.code = 'subscription_metadata_invalid';
+            throw error;
         }
 
-        if (!guildId) {
-            // Enterprise user-wide subscription: apply to all guilds the user is a member of
-            if (plan === 'enterprise' && userId && this.bot?.client?.guilds?.cache) {
-                let applied = 0;
-                for (const [, guild] of this.bot.client.guilds.cache) {
-                    const isMember = guild.members.cache.has(userId) ||
-                        await guild.members.fetch(userId).then(() => true).catch(() => false);
-                    if (isMember) {
-                        await this.bot.applySubscriptionUpdate({
-                            guildId: guild.id,
-                            userId,
-                            plan,
-                            status,
-                            currentPeriodEnd: periodEnd,
-                            stripeCustomerId: customerId,
-                            stripeSubscriptionId: subscription.id || null
-                        }).catch(e => console.error(`[Stripe Webhook] Failed to apply enterprise to guild ${guild.id}:`, e.message));
-                        applied++;
-                    }
-                }
-                console.log(`[Stripe Webhook] Enterprise applied to ${applied} guilds for user ${userId}`);
-            } else {
-                console.warn('[Stripe Webhook] No guildId in subscription metadata - user will need to link manually');
-            }
-            return;
-        }
-
-        await this.bot.applySubscriptionUpdate({
-            guildId,
+        const persisted = await this.bot.database.upsertStripeSubscription({
+            subscriptionId: subscription.id,
+            customerId,
+            customerEmail,
+            guildId: guildId || null,
             userId,
-            plan,
             status,
+            plan,
+            currentPeriodStart: subscription.current_period_start || null,
             currentPeriodEnd: periodEnd,
-            stripeCustomerId: customerId,
-            stripeSubscriptionId: subscription.id || null
+            cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
+            eventId: eventContext.eventId || null,
+            eventCreated: eventContext.eventCreated || 0
         });
-    }
 
-    async handleInvoicePaymentFailed(invoice) {
-        try {
-            let subscription = null;
-            const subscriptionId = invoice.subscription;
-            if (subscriptionId && this.stripe) {
-                try {
-                    subscription = await this.stripe.subscriptions.retrieve(subscriptionId);
-                } catch (err) {
-                    this.bot.logger?.warn('Could not retrieve subscription for failed invoice:', err.message || err);
-                }
-            }
+        // A newer provider event has already won. Do not regress its projection.
+        if (!persisted.applied) return persisted.record;
 
-            const metadata = (subscription?.metadata) || invoice.metadata || {};
-            const guildId = metadata.guild_id || metadata.guildId || metadata.guild;
-            const userId = metadata.user_id || metadata.userId || metadata.user;
-            const existing = guildId ? await this.bot.database.getGuildSubscription(guildId).catch(() => null) : null;
-            const priceId = subscription?.items?.data?.[0]?.price?.id || invoice.lines?.data?.[0]?.price?.id;
-            const plan = this.getPlanFromPrice(priceId) || (metadata.plan ? String(metadata.plan).toLowerCase() : null) || existing?.plan || 'free';
-            const periodEnd = subscription?.current_period_end;
-            const customerId = invoice.customer || subscription?.customer || null;
+        const previousGuildId = persisted.previousRecord?.guild_id || null;
+        if (previousGuildId && (previousGuildId !== guildId || plan !== 'pro')) {
+            await this.bot.database.clearGuildSubscriptionProjection(previousGuildId, subscription.id);
+        }
 
+        if (plan === 'pro') {
             await this.bot.applySubscriptionUpdate({
                 guildId,
                 userId,
                 plan,
-                status: 'past_due',
+                status,
                 currentPeriodEnd: periodEnd,
                 stripeCustomerId: customerId,
-                stripeSubscriptionId: subscriptionId || subscription?.id || null
+                stripeSubscriptionId: subscription.id,
+                sourceType: 'stripe'
             });
-
-            if (subscriptionId && this.bot?.database?.db) {
-                this.bot.database.db.run(
-                    `UPDATE stripe_subscriptions
-                     SET status = 'past_due', updated_at = datetime('now')
-                     WHERE subscription_id = ?`,
-                    [subscriptionId],
-                    (err) => {
-                        if (err) {
-                            this.bot.logger?.warn('Failed to mark subscription past_due in stripe_subscriptions:', err.message || err);
-                        }
-                    }
-                );
-            }
-        } catch (error) {
-            this.bot.logger?.error('Failed to handle payment failure event:', error);
         }
+
+        const entitlements = require('../services/entitlements').getEntitlementService(this.bot);
+        entitlements.clearCache();
+        this.clearUserPlanCache(userId);
+        return persisted.record;
+    }
+
+    async handleInvoicePaymentFailed(invoice, eventContext = {}) {
+        const subscriptionId = typeof invoice?.subscription === 'object'
+            ? invoice.subscription?.id
+            : invoice?.subscription;
+        if (!subscriptionId || !this.stripe) {
+            const error = new Error('Failed invoice is missing a retrievable subscription');
+            error.code = 'invoice_subscription_missing';
+            throw error;
+        }
+        const subscription = await this.stripe.subscriptions.retrieve(subscriptionId);
+        return this.processSubscriptionEvent(subscription, 'past_due', eventContext);
     }
 
     async getDashboardData(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            const userId = req.user?.discordId || req.user?.userId;
+            const guildId = req.guildId;
+            const userId = this.getRequestUserId(req);
             
             this.bot.logger.info(`[SETTINGS] Loading dashboard data for guild: ${guildId}, user: ${userId}`);
-            
-            // CRITICAL: Verify user has access to this guild
-            if (userId && userId !== 'admin') {
-                const guild = this.bot.client.guilds.cache.get(guildId);
-                if (!guild) {
-                    this.bot.logger.warn(`[SECURITY] User ${userId} attempted to access non-existent guild ${guildId}`);
-                    return res.status(404).json({ error: 'Guild not found' });
-                }
-                
-                // Verify user is a member of this guild
-                const member = await guild.members.fetch(userId).catch(() => null);
-                if (!member) {
-                    this.bot.logger.error(`[SECURITY] User ${userId} attempted unauthorized access to guild ${guildId}`);
-                    return res.status(403).json({ error: 'Unauthorized: You are not a member of this server' });
-                }
-                
-                // Verify user has manage permissions
-                const hasManagePerms = member.permissions.has('Administrator') || 
-                                      member.permissions.has('ManageGuild');
-                if (!hasManagePerms && guild.ownerId !== userId) {
-                    this.bot.logger.error(`[SECURITY] User ${userId} lacks permissions for guild ${guildId}`);
-                    return res.status(403).json({ error: 'Unauthorized: You do not have manage permissions in this server' });
-                }
-                
-                this.bot.logger.info(`[SECURITY] Authorized: User ${userId} has access to guild ${guildId}`);
-            }
             
             // Load guild configuration - with advanced settings
             let config = {
@@ -5386,35 +5343,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 );
                 
                 if (botSettings) {
-                    this.bot.logger.info(`[SETTINGS] Found bot settings for ${guildId}`);
-                    // Map database fields to config fields with fallbacks
-                    config.log_channel_id = botSettings.log_channel_id;
-                    config.alert_channel = botSettings.log_channel_id || botSettings.alert_channel;
-                    config.mod_role_id = botSettings.mod_role_id;
-                    config.admin_role_id = botSettings.admin_role_id;
-                    config.welcome_channel = botSettings.welcome_channel_id || botSettings.welcome_channel;
-                    config.welcome_channel_id = botSettings.welcome_channel_id;
-                    config.welcome_message = botSettings.welcome_message || config.welcome_message;
-                    config.ticket_category = botSettings.ticket_category;
-                    config.mute_role_id = botSettings.mute_role_id;
-                    config.autorole_id = botSettings.autorole_id;
-                    
-                    // Parse additional settings from JSON
-                    if (botSettings.settings_json) {
-                        try {
-                            const additionalSettings = JSON.parse(botSettings.settings_json);
-                            Object.assign(config, additionalSettings);
-                        } catch (e) {
-                            this.bot.logger.warn('Could not parse settings JSON:', e.message);
-                        }
+                    this.bot.logger.info(`[SETTINGS] Found legacy bot settings for ${guildId}`);
+                    // Migration 027 copies these values into guild_configs. This fallback
+                    // is only for a newly created canonical row during a rolling upgrade.
+                    if (!securityConfig) {
+                        config.log_channel_id = botSettings.log_channel_id || null;
+                        config.mod_role_id = botSettings.mod_role_id || null;
+                        config.admin_role_id = botSettings.admin_role_id || null;
+                        config.welcome_channel = botSettings.welcome_channel_id || null;
+                        config.welcome_channel_id = botSettings.welcome_channel_id || null;
+                        config.welcome_message = botSettings.welcome_message || config.welcome_message;
+                        config.ticket_category_id = botSettings.ticket_category || null;
                     }
-                    
-                    this.bot.logger.debug(`[SETTINGS] Bot settings mapped:`, {
-                        log_channel_id: config.log_channel_id,
-                        welcome_channel: config.welcome_channel,
-                        mod_role_id: config.mod_role_id,
-                        admin_role_id: config.admin_role_id
-                    });
                 } else {
                     this.bot.logger.info(`[SETTINGS] Creating default bot settings for ${guildId}`);
                     await this.bot.database.run(`
@@ -5505,7 +5445,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getSecurityStatus(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const config = await this.bot.database.getGuildConfig(guildId);
             
             res.json({
@@ -5536,7 +5476,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async handleLockdown(req, res) {
         try {
             const { action, reason, duration } = req.body;
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const guild = this.bot.client.guilds.cache.get(guildId);
 
             if (!guild) {
@@ -5562,21 +5502,31 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async handleInvites(req, res) {
         try {
-            const { action } = req.body;
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            
-            // This would integrate with Discord's invite management
-            // For now, just return success
-            res.json({ success: true, action });
+            const action = String(req.body?.action || '').trim().toLowerCase();
+            if (!['pause', 'resume'].includes(action)) {
+                return res.status(400).json({ error: 'Action must be pause or resume' });
+            }
+
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
+            if (!guild) {
+                return res.status(404).json({ error: 'Guild not found' });
+            }
+            if (typeof guild.disableInvites !== 'function') {
+                return res.status(503).json({ error: 'Invite controls are unavailable in this Discord client version' });
+            }
+
+            const paused = action === 'pause';
+            await guild.disableInvites(paused);
+            res.json({ success: true, action, invitesPaused: paused });
         } catch (error) {
             this.bot.logger.error('Invites error:', error);
-            res.status(500).json({ error: 'Failed to toggle invites' });
+            res.status(502).json({ error: 'Discord rejected the invite setting change' });
         }
     }
 
     async clearRaidFlags(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             
             // Clear raid flags from database
             await this.bot.database.run(
@@ -5608,7 +5558,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async handleSetup(req, res) {
         try {
             const { serverType, memberSettings } = req.body;
-            const guildId = this.getDefaultGuildId();
+            const guildId = req.guildId;
             
             // Apply setup based on server type
             const presetConfig = this.getPresetConfig(serverType);
@@ -5625,8 +5575,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getLogs(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            const limit = parseInt(req.query.limit) || 100;
+            const guildId = req.guildId;
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
             const type = req.query.type;
             
             let query = 'SELECT * FROM message_logs WHERE guild_id = ?';
@@ -5650,8 +5600,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getIncidents(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            const limit = parseInt(req.query.limit) || 50;
+            const guildId = req.guildId;
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 500);
             
             const incidents = await this.bot.database.all(`
                 SELECT * FROM security_incidents 
@@ -5669,8 +5619,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getAnalytics(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            const days = parseInt(req.query.days) || 7;
+            const guildId = req.guildId;
+            const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 365);
             
             const analytics = await this.bot.database.all(`
                 SELECT * FROM analytics 
@@ -5811,7 +5761,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     }
 
     getDefaultGuildId() {
-        return this.bot.client.guilds.cache.first()?.id;
+        return null;
     }
 
     getServerName(guildId) {
@@ -6306,7 +6256,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             .setDescription('New members must now verify before accessing channels.')
             .addFields({
                 name: 'Next Steps',
-                value: '1) Configure Unverified and Verified roles\n2) Set Verification and Welcome channels\n3) Customize verification DM\n4) Staff can Skip/Kick users in Logs\nUse `/verified_setup` to finish configuration.'
+                value: '1) Configure verified and unverified roles\n2) Select the verification channel and method\n3) Save the dashboard settings\n4) Use `/verification panel` to post the live panel.'
             })
             .setColor(0x5865f2)
             .setTimestamp();
@@ -6314,275 +6264,252 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async updateBotSettings(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             if (!guildId) {
                 return res.status(400).json({ error: 'Missing guildId' });
             }
-            
+
             const settings = req.body;
-            if (!settings || typeof settings !== 'object') {
+            if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
                 return res.status(400).json({ error: 'No settings provided' });
             }
-            
-            this.bot.logger.info(`[SETTINGS] Saving bot settings for guild ${guildId}:`, settings);
-            
-            // Valid bot setting fields and their database column mapping
+
             const fieldMapping = {
                 'log_channel_id': 'log_channel_id',
-                'alert_channel': 'log_channel_id',
-                'mod_role_id': 'mod_role_id', 
+                'alert_channel': 'alert_channel',
+                'mod_role_id': 'mod_role_id',
                 'admin_role_id': 'admin_role_id',
-                'welcome_channel': 'welcome_channel_id',
-                'welcome_channel_id': 'welcome_channel_id',
+                'welcome_channel': 'welcome_channel',
+                'welcome_channel_id': 'welcome_channel',
                 'welcome_message': 'welcome_message',
                 'verification_channel_id': 'verification_channel_id',
                 'verification_role_id': 'verified_role_id',
-                'ticket_category': 'ticket_category',
-                'mute_role_id': 'mute_role_id',
-                'autorole_id': 'autorole_id',
-                // Advanced Verification Settings
-                'verification_dm_message': 'verification_dm_message',
-                'verification_expiration': 'verification_expiration',
-                'verification_max_attempts': 'verification_max_attempts',
-                'verification_cooldown': 'verification_cooldown',
-                'verification_fail_action': 'verification_fail_action',
-                'verification_require_captcha': 'verification_require_captcha',
-                'verification_log_attempts': 'verification_log_attempts'
+                'ticket_category': 'ticket_category_id',
+                'mute_role_id': 'mute_role_id'
             };
-            
+
+            const unknownKeys = Object.keys(settings).filter(key => key !== 'guildId' && !fieldMapping[key]);
+            if (unknownKeys.length > 0) {
+                return res.status(400).json({
+                    error: `Unsupported bot setting: ${unknownKeys[0]}. Use its dedicated dashboard page.`,
+                    unsupported: unknownKeys
+                });
+            }
+
             const updates = {};
-            Object.keys(settings).forEach(key => {
-                if (fieldMapping[key] && settings[key] !== undefined) {
-                    updates[fieldMapping[key]] = settings[key];
+            for (const [inputKey, outputKey] of Object.entries(fieldMapping)) {
+                if (!Object.hasOwn(settings, inputKey)) continue;
+                let value = settings[inputKey];
+                if (typeof value === 'string') value = value.trim();
+                if (value === '') value = null;
+                if (outputKey === 'welcome_message') {
+                    value = String(value || '').trim();
+                    if (!value) return res.status(400).json({ error: 'Welcome message cannot be empty' });
+                    if (value.length > 2000) return res.status(400).json({ error: 'Welcome message cannot exceed 2,000 characters' });
                 }
-            });
-            
+                updates[outputKey] = value;
+            }
+
             if (Object.keys(updates).length === 0) {
                 return res.status(400).json({ error: 'No valid bot settings provided' });
             }
-            
-            // Get current settings
-            const currentSettings = await this.bot.database.get(
-                'SELECT * FROM guild_settings WHERE guild_id = ?',
-                [guildId]
-            );
-            
-            // Ensure guild settings row exists
-            await this.bot.database.run(
-                'INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)', 
-                [guildId]
-            );
-            
-            // Update each field individually and send confirmations
-            const userId = req.user?.id || 'Dashboard User';
-            
-            for (const [field, value] of Object.entries(updates)) {
-                const oldValue = currentSettings ? currentSettings[field] : null;
-                
-                await this.bot.database.run(
-                    `UPDATE guild_settings SET ${field} = ?, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`,
-                    [value, guildId]
-                );
 
-                // Insert audit log for this change
-                try {
-                    await this.bot.database.insertAuditLog({
-                        guild_id: guildId,
-                        event_type: 'bot_setting_update',
-                        event_category: 'config_change',
-                        executor_id: userId,
-                        executor_tag: req.user?.username || 'Dashboard User',
-                        target_type: 'setting',
-                        target_name: field,
-                        changes: { [field]: { from: oldValue, to: value } },
-                        before_state: { [field]: oldValue },
-                        after_state: { [field]: value }
-                    });
-                } catch (auditErr) {
-                    this.bot.logger?.warn && this.bot.logger.warn('Failed to insert audit log:', auditErr.message);
-                }
-                
-                // Send confirmation for channel/role changes
-                if (this.bot.confirmationManager && oldValue !== value) {
-                    const settingNames = {
-                        'log_channel_id': 'Log Channel',
-                        'mod_role_id': 'Moderator Role',
-                        'admin_role_id': 'Administrator Role',
-                        'welcome_channel_id': 'Welcome Channel',
-                        'welcome_message': 'Welcome Message',
-                        'ticket_category': 'Ticket Category',
-                        'mute_role_id': 'Mute Role',
-                        'autorole_id': 'Auto-Role'
-                    };
-                    
-                    // Format values for display
-                    let displayValue = value;
-                    let displayOldValue = oldValue;
-                    
-                    if (field.includes('channel') && value) {
-                        displayValue = `<#${value}>`;
-                        displayOldValue = oldValue ? `<#${oldValue}>` : 'None';
-                    } else if (field.includes('role') && value) {
-                        displayValue = `<@&${value}>`;
-                        displayOldValue = oldValue ? `<@&${oldValue}>` : 'None';
-                    }
-                    
-                    await this.bot.confirmationManager.sendConfirmation(
-                        guildId,
-                        'configuration',
-                        settingNames[field] || field,
-                        displayValue,
-                        displayOldValue,
-                        userId
-                    );
-                }
-                
-                // Log to dashboard logger
-                if (this.bot.dashboardLogger) {
-                    const guild = this.bot.client.guilds.cache.get(guildId);
-                    await this.bot.dashboardLogger.logSettingChange(
-                        'configuration',
-                        field,
-                        value,
-                        oldValue,
-                        userId,
-                        'Dashboard User',
-                        guildId,
-                        guild?.name || 'Unknown Server'
-                    );
-                    // Emit universal setting change notification
-                    try {
-                        if (typeof this.bot.emitSettingChange === 'function') {
-                            await this.bot.emitSettingChange(guildId, userId, field, value, oldValue, 'configuration');
-                        }
-                    } catch (e) {
-                        this.bot.logger?.warn && this.bot.logger.warn('emitSettingChange failed in updateBotSettings:', e?.message || e);
-                    }
-                }
+            const guild = this.bot.client?.guilds?.cache?.get(guildId);
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
+
+            const referenceCheck = await this._validateGuildConfigReferences(guild, updates);
+            if (referenceCheck.errors.length > 0) {
+                return res.status(400).json({ error: referenceCheck.errors[0], errors: referenceCheck.errors });
             }
-            
-            this.bot.logger.info(`[SETTINGS] Bot settings saved for guild ${guildId}`);
-            
-            // Invalidate config cache
-            if (this.bot.database.invalidateConfigCache) {
-                this.bot.database.invalidateConfigCache(guildId);
+
+            const userId = this.getRequestUserId(req) || 'dashboard';
+            const result = this.bot.configService
+                ? await this.bot.configService.update(guildId, updates, userId)
+                : { success: true, config: null, ...(await this.bot.database.updateGuildConfig(guildId, updates)) };
+            if (!result.success) {
+                return res.status(400).json({
+                    error: result.errors?.[0] || 'Failed to validate bot settings',
+                    errors: result.errors || [],
+                    blocked: result.blocked || []
+                });
             }
-            
-            res.json({ success: true, message: 'Bot configuration updated. Confirmation sent to Discord.' });
-            
+
+            // Compatibility mirror for older confirmation code. Runtime reads guild_configs.
+            const legacyMapping = {
+                log_channel_id: 'log_channel_id',
+                mod_role_id: 'mod_role_id',
+                admin_role_id: 'admin_role_id',
+                welcome_channel: 'welcome_channel_id',
+                welcome_message: 'welcome_message',
+                ticket_category_id: 'ticket_category',
+                mute_role_id: 'mute_role_id',
+                verification_channel_id: 'verification_channel_id',
+                verified_role_id: 'verified_role_id'
+            };
+            await this.bot.database.run('INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)', [guildId]).catch(() => {});
+            for (const [canonicalKey, legacyKey] of Object.entries(legacyMapping)) {
+                if (!Object.hasOwn(updates, canonicalKey)) continue;
+                await this.bot.database.run(
+                    `UPDATE guild_settings SET ${legacyKey} = ?, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`,
+                    [updates[canonicalKey], guildId]
+                ).catch(error => this.bot.logger?.warn?.(`Legacy settings mirror failed for ${legacyKey}: ${error.message}`));
+            }
+
+            res.json({
+                success: true,
+                message: 'Bot configuration saved and applied.',
+                config: result.config || updates,
+                warnings: referenceCheck.warnings
+            });
         } catch (error) {
             this.bot.logger.error('[SETTINGS] updateBotSettings error:', error);
-            res.status(500).json({ error: `Failed to update bot settings: ${error.message}` });
+            res.status(500).json({ error: 'Failed to update bot settings' });
         }
     }
 
     async updateAdvancedSettings(req, res) {
         try {
-            const { guildId, feature, settings: nestedSettings } = req.body;
-            const targetGuildId = guildId || req.query.guildId || this.getDefaultGuildId();
-            
-            if (!targetGuildId) {
-                return res.status(400).json({ error: 'Missing guildId' });
-            }
-            
-            // Extract settings from nested structure if present, otherwise use req.body directly
-            const settings = nestedSettings || req.body;
+            const targetGuildId = req.guildId;
+            const feature = String(req.body?.feature || 'advanced');
+            const settings = req.body?.settings || req.body;
             if (!settings || typeof settings !== 'object') {
                 return res.status(400).json({ error: 'No advanced settings provided' });
             }
-            
-            this.bot.logger.info(`[SETTINGS] Saving advanced settings for guild ${targetGuildId} (feature: ${feature || 'unknown'}):`, settings);
-            
-            // Valid advanced setting fields
-            const validFields = [
-                'raid_threshold', 'raid_timeout_minutes', 'raid_action', 'raid_dm_notify',
-                'spam_threshold', 'spam_timeout_seconds', 'spam_delete_messages', 'spam_mute_duration',
-                'antilinks_whitelist', 'antilinks_action', 'antilinks_warn_user', 'antilinks_log_attempts',
-                'verification_profile', 'verification_timeout', 'auto_kick_on_timeout', 'verification_min_account_age_days',
-                'enable_ai_scan', 'enable_dashboard_buttons', 'enable_staff_dm', 'verification_language',
-                'welcome_embed_enabled', 'welcome_ping_user', 'welcome_delete_after', 'welcome_auto_role',
-                'ticket_max_open', 'ticket_auto_close_hours', 'ticket_transcript_enabled', 'ticket_rating_enabled',
-                'automod_toxicity_threshold', 'automod_caps_percentage', 'automod_emoji_limit', 'automod_mention_limit',
-                'antinuke_role_limit', 'antinuke_channel_limit', 'antinuke_ban_limit', 'antinuke_auto_ban', 'antinuke_reverse_actions'
-            ];
-            
+
+            const number = (key, min, max) => {
+                const value = Number(settings[key]);
+                if (!Number.isFinite(value) || value < min || value > max) {
+                    throw new Error(`${key} must be between ${min} and ${max}`);
+                }
+                return value;
+            };
             const updates = {};
-            Object.keys(settings).forEach(key => {
-                if (validFields.includes(key)) {
-                    updates[key] = settings[key];
-                }
-            });
-            
-            if (Object.keys(updates).length === 0) {
-                // Accept request even if no known fields matched to avoid blocking UI
-                this.bot.logger.warn('[SETTINGS] No valid advanced settings matched known fields; echoing settings and returning success');
-                return res.json({ success: true, updated: {}, received: settings });
-            }
-            
-            // Ensure guild config row exists WITHOUT overwriting existing values
-            const existing = await this.bot.database.get(
-                'SELECT * FROM guild_configs WHERE guild_id = ?',
-                [targetGuildId]
-            );
-            
-            if (!existing) {
-                // Create minimal row - don't set any defaults that would override existing settings
-                await this.bot.database.run(
-                    'INSERT INTO guild_configs (guild_id) VALUES (?)', 
-                    [targetGuildId]
-                );
-            }
-            
-            // Update ONLY the fields that were explicitly provided
-            const userId = req.user?.id || 'Dashboard';
-            for (const [field, value] of Object.entries(updates)) {
-                const oldValue = existing ? existing[field] : null;
-                
-                await this.bot.database.run(
-                    `UPDATE guild_configs SET ${field} = ?, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`,
-                    [value, targetGuildId]
-                );
+            const accepted = new Set();
+            const set = (inputKey, outputKey, value) => {
+                if (!Object.hasOwn(settings, inputKey)) return;
+                accepted.add(inputKey);
+                updates[outputKey] = value;
+            };
 
-                // Insert audit log for this change
-                try {
-                    await this.bot.database.insertAuditLog({
-                        guild_id: targetGuildId,
-                        event_type: 'advanced_setting_update',
-                        event_category: 'config_change',
-                        executor_id: userId,
-                        executor_tag: req.user?.username || 'Dashboard User',
-                        target_type: 'setting',
-                        target_name: field,
-                        changes: { [field]: { from: oldValue, to: value } },
-                        before_state: { [field]: oldValue },
-                        after_state: { [field]: value }
+            if (Object.hasOwn(settings, 'raid_threshold')) {
+                const value = number('raid_threshold', 2, 100);
+                accepted.add('raid_threshold');
+                updates.raid_join_threshold = value;
+                updates.raid_threshold = value;
+            }
+            if (Object.hasOwn(settings, 'raid_timeout_minutes')) {
+                accepted.add('raid_timeout_minutes');
+                updates.raid_time_window = number('raid_timeout_minutes', 1, 60) * 60;
+            }
+            if (Object.hasOwn(settings, 'raid_action')) {
+                accepted.add('raid_action');
+                const action = String(settings.raid_action);
+                if (!['alert_only', 'verify', 'quarantine', 'kick', 'ban', 'lockdown'].includes(action)) {
+                    return res.status(400).json({ error: 'Choose a valid anti-raid action.' });
+                }
+                updates.raid_action = action;
+            }
+            if (Object.hasOwn(settings, 'spam_threshold')) {
+                const value = number('spam_threshold', 2, 100);
+                accepted.add('spam_threshold');
+                updates.antispam_flood_messages = value;
+                updates.spam_threshold = value;
+            }
+            set('spam_timeout_seconds', 'antispam_flood_seconds', Object.hasOwn(settings, 'spam_timeout_seconds') ? number('spam_timeout_seconds', 1, 300) : undefined);
+            set('spam_mute_duration', 'spam_mute_duration', Object.hasOwn(settings, 'spam_mute_duration') ? number('spam_mute_duration', 30, 86400) : undefined);
+            if (Object.hasOwn(settings, 'phishing_action')) {
+                accepted.add('phishing_action');
+                const action = String(settings.phishing_action);
+                if (!['delete', 'timeout', 'kick', 'ban'].includes(action)) {
+                    return res.status(400).json({ error: 'Choose a valid anti-phishing action.' });
+                }
+                updates.phishing_action = action;
+            }
+            if (Object.hasOwn(settings, 'phishing_sensitivity')) {
+                accepted.add('phishing_sensitivity');
+                const sensitivity = String(settings.phishing_sensitivity);
+                if (!['low', 'medium', 'high'].includes(sensitivity)) {
+                    return res.status(400).json({ error: 'Choose a valid phishing sensitivity.' });
+                }
+                updates.phishing_sensitivity = sensitivity;
+            }
+            set('phishing_block_shorteners', 'phishing_block_shorteners', !!settings.phishing_block_shorteners);
+            set('phishing_block_ip_links', 'phishing_block_ip_links', !!settings.phishing_block_ip_links);
+            set('verification_profile', 'verification_profile', settings.verification_profile);
+            set('verification_timeout_minutes', 'verification_timeout_minutes', Object.hasOwn(settings, 'verification_timeout_minutes') ? number('verification_timeout_minutes', 0, 10080) : undefined);
+            set('verification_min_account_age_days', 'verification_min_account_age_days', Object.hasOwn(settings, 'verification_min_account_age_days') ? number('verification_min_account_age_days', 0, 3650) : undefined);
+            set('auto_kick_unverified', 'verification_timeout_action', settings.auto_kick_unverified ? 'kick' : 'none');
+            set('welcome_embed_enabled', 'welcome_embed_enabled', !!settings.welcome_embed_enabled);
+            set('welcome_ping_user', 'welcome_ping_user', !!settings.welcome_ping_user);
+            set('welcome_delete_after', 'welcome_delete_after', Object.hasOwn(settings, 'welcome_delete_after') ? number('welcome_delete_after', 0, 1440) * 60 : undefined);
+            set('ticket_auto_close_hours', 'ticket_autoclose_hours', Object.hasOwn(settings, 'ticket_auto_close_hours') ? number('ticket_auto_close_hours', 1, 720) : undefined);
+            set('automod_caps_percentage', 'antispam_caps_ratio', Object.hasOwn(settings, 'automod_caps_percentage') ? number('automod_caps_percentage', 1, 100) : undefined);
+            set('automod_emoji_limit', 'antispam_emoji_mid', Object.hasOwn(settings, 'automod_emoji_limit') ? number('automod_emoji_limit', 1, 100) : undefined);
+            set('automod_mention_limit', 'antispam_mention_threshold', Object.hasOwn(settings, 'automod_mention_limit') ? number('automod_mention_limit', 1, 100) : undefined);
+            set('antinuke_role_limit', 'antinuke_role_limit', Object.hasOwn(settings, 'antinuke_role_limit') ? number('antinuke_role_limit', 1, 50) : undefined);
+            set('antinuke_channel_limit', 'antinuke_channel_limit', Object.hasOwn(settings, 'antinuke_channel_limit') ? number('antinuke_channel_limit', 1, 50) : undefined);
+            set('antinuke_ban_limit', 'antinuke_ban_limit', Object.hasOwn(settings, 'antinuke_ban_limit') ? number('antinuke_ban_limit', 1, 50) : undefined);
+            set('autorole_delay_seconds', 'autorole_delay_seconds', Object.hasOwn(settings, 'autorole_delay_seconds') ? number('autorole_delay_seconds', 0, 300) : undefined);
+            set('autorole_bypass_bots', 'autorole_bypass_bots', !!settings.autorole_bypass_bots);
+
+            const xpKeys = ['xp_message', 'xp_cooldown'];
+            const hasXpSettings = xpKeys.some(key => Object.hasOwn(settings, key));
+            const xpUpdates = {};
+            if (hasXpSettings) {
+                if (!this.bot.xpDatabase?.updateGuildSettings) {
+                    return res.status(503).json({ error: 'XP settings are temporarily unavailable.' });
+                }
+                if (Object.hasOwn(settings, 'xp_message')) {
+                    const amount = number('xp_message', 1, 100);
+                    accepted.add('xp_message');
+                    xpUpdates.xp_per_message_min = amount;
+                    xpUpdates.xp_per_message_max = amount;
+                }
+                if (Object.hasOwn(settings, 'xp_cooldown')) {
+                    accepted.add('xp_cooldown');
+                    xpUpdates.cooldown_seconds = number('xp_cooldown', 10, 300);
+                }
+            }
+
+            const ignoredTransportKeys = new Set(['guildId', 'feature', 'settings']);
+            const unsupported = Object.keys(settings).filter(key => !accepted.has(key) && !ignoredTransportKeys.has(key));
+            if (unsupported.length > 0) {
+                return res.status(400).json({
+                    error: `Unsupported settings: ${unsupported.join(', ')}`,
+                    unsupported
+                });
+            }
+
+            if (Object.keys(updates).length > 0) {
+                const tierCheck = await enforceTierLimits(this.bot, targetGuildId, updates);
+                if (tierCheck.blocked.length > 0) {
+                    return res.status(403).json({
+                        error: 'One or more settings require an upgraded plan for this server.',
+                        blocked: tierCheck.blocked,
+                        currentTier: tierCheck.tier,
+                        requiredTier: tierCheck.requiredTier,
+                        code: 'TIER_LIMIT_EXCEEDED'
                     });
-                } catch (auditErr) {
-                    this.bot.logger?.warn && this.bot.logger.warn('Failed to insert audit log:', auditErr.message);
                 }
+                const result = this.bot.configService
+                    ? await this.bot.configService.update(targetGuildId, tierCheck.allowed, this.getRequestUserId(req) || 'dashboard')
+                    : { success: true, config: await this.bot.database.updateGuildConfig(targetGuildId, tierCheck.allowed) };
+                if (!result.success) {
+                    return res.status(400).json({ error: result.errors?.[0] || 'Failed to save advanced settings' });
+                }
+            }
 
-                // Emit universal setting change notification for advanced settings
-                try {
-                    if (typeof this.bot.emitSettingChange === 'function') {
-                        await this.bot.emitSettingChange(targetGuildId, req.user?.id || 'Dashboard', field, value, null, 'advanced');
-                    }
-                } catch (e) {
-                    this.bot.logger?.warn && this.bot.logger.warn('emitSettingChange failed in updateAdvancedSettings:', e?.message || e);
-                }
+            if (hasXpSettings) {
+                await this.bot.xpDatabase.updateGuildSettings(targetGuildId, xpUpdates);
             }
-            
-            this.bot.logger.info(`[SETTINGS] Advanced settings saved for guild ${targetGuildId}:`, Object.keys(updates));
-            
-            // Invalidate config cache
-            if (this.bot.database.invalidateConfigCache) {
-                this.bot.database.invalidateConfigCache(targetGuildId);
-            }
-            
-            res.json({ success: true, updated: Object.keys(updates) });
+
+            this.bot.logger.info(`[SETTINGS] Advanced settings saved for guild ${targetGuildId} (${feature})`);
+            res.json({ success: true, updated: Object.keys(updates), xpUpdated: hasXpSettings });
             
         } catch (error) {
             this.bot.logger.error('[SETTINGS] updateAdvancedSettings error:', error);
-            res.status(500).json({ error: `Failed to update advanced settings: ${error.message}` });
+            const status = /must be between/.test(error.message || '') ? 400 : 500;
+            res.status(status).json({ error: status === 400 ? error.message : 'Failed to update advanced settings' });
         }
     }
     
@@ -6798,7 +6725,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async exportLogs(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             
             const logs = await this.bot.database.all(`
                 SELECT * FROM security_incidents 
@@ -6823,7 +6750,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async clearLogs(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             
             await this.bot.database.run(`
                 DELETE FROM security_incidents 
@@ -6841,43 +6768,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // NOTE: Duplicate getAnalytics with hardcoded sample data was removed.
     // The real getAnalytics method (querying the analytics table) is defined above.
 
-    async getLogs(req, res) {
-        try {
-            const filter = req.query.filter || 'all';
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            
-            // Return sample logs data
-            const logs = [
-                {
-                    id: 1,
-                    timestamp: Date.now() - 300000,
-                    event: 'Bot Started',
-                    user: 'System',
-                    action: 'Initialization',
-                    status: 'Success',
-                    details: 'GuardianBot started successfully'
-                },
-                {
-                    id: 2,
-                    timestamp: Date.now() - 600000,
-                    event: 'Dashboard Access',
-                    user: 'Admin',
-                    action: 'Login',
-                    status: 'Success',
-                    details: 'Admin user logged into dashboard'
-                }
-            ];
-            
-            res.json(logs);
-        } catch (error) {
-            this.bot.logger.error('Logs error:', error);
-            res.status(500).json({ error: 'Failed to load logs' });
-        }
-    }
-
     async getAuditLogs(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const limit = parseInt(req.query.limit) || 50;
             const offset = parseInt(req.query.offset) || 0;
             const category = req.query.category || 'all';
@@ -7215,11 +7108,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     // Helper Methods
     getDefaultGuildId() {
-        if (!this.bot || !this.bot.client || !this.bot.client.guilds) {
-            return 'default';
-        }
-        const firstGuild = this.bot.client.guilds.cache.first();
-        return firstGuild ? firstGuild.id : 'default';
+        return null;
     }
 
     getServerName(guildId) {
@@ -7355,8 +7244,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Action Logging API Endpoints
     async getActions(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            const limit = parseInt(req.query.limit) || 50;
+            const guildId = req.guildId;
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 500);
             const category = req.query.category;
 
             const actions = await this.bot.database.getRecentActions(guildId, limit, category);
@@ -7384,6 +7273,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const action = await this.bot.database.getActionById(actionId);
             
             if (!action) {
+                return res.status(404).json({ error: 'Action not found' });
+            }
+
+            if (String(action.guild_id) !== String(req.guildId)) {
                 return res.status(404).json({ error: 'Action not found' });
             }
 
@@ -7518,8 +7411,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getActionStats(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
-            const days = parseInt(req.query.days) || 7;
+            const guildId = req.guildId;
+            const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 365);
 
             const stats = await this.bot.database.getActionStats(guildId, days);
             
@@ -7821,9 +7714,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         } catch (error) {
             this.bot.logger.error('Error getting analytics data:', error);
             return {
-                threatTrends: { threats: [3,1,5,2,1,0,2], filtered: [15,8,22,12,7,3,11] },
-                activity: { messages: [45,67,123,89,156,234] },
-                stats: { threatsBlocked: 14, messagesFiltered: 66, totalIncidents: 80 }
+                threatTrends: { threats: [0, 0, 0, 0, 0, 0, 0], filtered: [0, 0, 0, 0, 0, 0, 0] },
+                activity: { messages: [0, 0, 0, 0, 0, 0] },
+                stats: { threatsBlocked: 0, messagesFiltered: 0, totalIncidents: 0 }
             };
         }
     }
@@ -7934,43 +7827,23 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                     }
                 });
 
-                // Calculate average response time (mock for now)
-                ticketData.avgResponseTime = Math.floor(Math.random() * 60) + 5 + 'm';
+                const responseStats = await this.bot.database.get(`
+                    SELECT AVG((julianday(last_message_at) - julianday(created_at)) * 24 * 60) AS minutes
+                    FROM tickets
+                    WHERE last_message_at IS NOT NULL
+                `);
+                ticketData.avgResponseTime = `${Math.max(0, Math.round(Number(responseStats?.minutes) || 0))}m`;
             } else {
-                // Use mock data if database is not available
                 ticketData = {
-                    activeTickets: 8,
-                    totalTickets: 247,
-                    closedToday: 12,
-                    avgResponseTime: '23m',
-                    recentTickets: [
-                        {
-                            id: 'ticket-1001',
-                            title: 'Account Recovery Help',
-                            user: 'User#1234',
-                            userAvatar: '/images/default-avatar.png',
-                            status: 'open',
-                            priority: 'medium',
-                            created: '2 hours ago',
-                            lastResponse: '30m ago',
-                            category: 'Account Issues'
-                        },
-                        {
-                            id: 'ticket-1002',
-                            title: 'Report Harassment',
-                            user: 'Member#5678',
-                            userAvatar: '/images/default-avatar.png',
-                            status: 'pending',
-                            priority: 'high',
-                            created: '45m ago',
-                            lastResponse: '15m ago',
-                            category: 'Security Report'
-                        }
-                    ],
+                    activeTickets: 0,
+                    totalTickets: 0,
+                    closedToday: 0,
+                    avgResponseTime: '0m',
+                    recentTickets: [],
                     ticketStats: {
-                        open: 5,
-                        pending: 2,
-                        resolved: 1
+                        open: 0,
+                        pending: 0,
+                        resolved: 0
                     }
                 };
             }
@@ -8040,7 +7913,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             res.json(formattedTickets);
         } catch (error) {
             this.bot.logger.error('Error getting tickets:', error);
-            res.json([]);
+            res.status(500).json({ error: 'Failed to load tickets' });
         }
     }
 
@@ -8128,23 +8001,27 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 requireManage: true,
             });
             if (!ticketAccess) return;
+            const guildId = ticketAccess.guildId;
             
             if (this.bot.database) {
-                // Update ticket status in both old tables
+                // Scope every write to the selected guild; numeric ids can repeat across ticket stores.
                 await this.bot.database.run(`
                     UPDATE tickets 
                     SET status = 'closed', closed_at = CURRENT_TIMESTAMP 
-                    WHERE id = ?
-                `, [ticketId]);
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [guildId, ticketId, ticketId]);
                 
                 await this.bot.database.run(`
                     UPDATE active_tickets 
                     SET status = 'closed', closed_at = CURRENT_TIMESTAMP 
-                    WHERE id = ?
-                `, [ticketId]);
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [guildId, ticketId, ticketId]);
                 
-                // Also close DM ticket if exists
-                if (this.bot.dmTicketManager) {
+                const dmTicket = await this.bot.database.get(
+                    'SELECT id FROM dm_tickets WHERE id = ? AND guild_id = ? LIMIT 1',
+                    [ticketId, guildId]
+                ).catch(() => null);
+                if (dmTicket && this.bot.dmTicketManager) {
                     await this.bot.dmTicketManager.closeTicket(ticketId, req.user?.id || 'staff', 'Closed via dashboard');
                 }
                 
@@ -8167,19 +8044,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 requireManage: true,
             });
             if (!ticketAccess) return;
+            const guildId = ticketAccess.guildId;
 
             if (this.bot.database) {
                 await this.bot.database.run(`
                     UPDATE tickets 
                     SET status = 'open', closed_at = NULL 
-                    WHERE id = ?
-                `, [ticketId]);
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [guildId, ticketId, ticketId]);
 
                 await this.bot.database.run(`
                     UPDATE active_tickets 
                     SET status = 'open', closed_at = NULL 
-                    WHERE id = ?
-                `, [ticketId]);
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [guildId, ticketId, ticketId]);
 
                 res.json({ success: true, message: 'Ticket reopened successfully' });
             } else {
@@ -8195,27 +8073,33 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async getTicketDetails(req, res) {
         try {
             const ticketId = req.params.id.replace('ticket-', '');
+            const ticketAccess = await this.requireTicketPermission(req, res, { ticketId });
+            if (!ticketAccess) return;
+
+            const guildId = ticketAccess.guildId;
             let ticket = null;
             let source = 'dm';
 
             // Try DM tickets first
-            ticket = await this.bot.database.get('SELECT * FROM dm_tickets WHERE id = ?', [ticketId]);
+            ticket = await this.bot.database.get(
+                'SELECT * FROM dm_tickets WHERE id = ? AND guild_id = ? LIMIT 1',
+                [ticketId, guildId]
+            ).catch(() => null);
 
             // Fallback: channel-based tickets table
             if (!ticket) {
                 source = 'channel';
-                ticket = await this.bot.database.get('SELECT * FROM tickets WHERE id = ?', [ticketId]);
+                ticket = await this.bot.database.get(
+                    `SELECT * FROM tickets
+                     WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                     LIMIT 1`,
+                    [guildId, ticketId, ticketId]
+                ).catch(() => null);
             }
 
             if (!ticket) {
                 return res.status(404).json({ error: 'Ticket not found' });
             }
-
-            const ticketAccess = await this.requireTicketPermission(req, res, {
-                ticketId,
-                guildId: ticket.guild_id || null,
-            });
-            if (!ticketAccess) return;
 
             // Fetch user details
             let user = null;
@@ -8254,9 +8138,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             const ticketAccess = await this.requireTicketPermission(req, res, { ticketId });
             if (!ticketAccess) return;
+            const guildId = ticketAccess.guildId;
 
             // DM tickets: fetch stored messages
-            const dmTicket = await this.bot.database.get('SELECT id FROM dm_tickets WHERE id = ?', [ticketId]);
+            const dmTicket = await this.bot.database.get(
+                'SELECT id FROM dm_tickets WHERE id = ? AND guild_id = ? LIMIT 1',
+                [ticketId, guildId]
+            ).catch(() => null);
             if (dmTicket && this.bot.dmTicketManager) {
                 const messages = await this.bot.dmTicketManager.getTicketMessages(ticketId);
                 return res.json(messages.map(msg => ({
@@ -8274,15 +8162,15 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Channel/help tickets: fetch persisted thread messages where available.
             const ticketRow = await this.bot.database.get(
-                'SELECT id, ticket_id FROM tickets WHERE id = ? OR ticket_id = ? LIMIT 1',
-                [ticketId, ticketId]
+                `SELECT id, ticket_id FROM tickets
+                 WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                 LIMIT 1`,
+                [guildId, ticketId, ticketId]
             ).catch(() => null);
 
-            const candidateIds = [...new Set([
-                ticketId,
-                ticketRow?.id ? String(ticketRow.id) : null,
-                ticketRow?.ticket_id ? String(ticketRow.ticket_id) : null,
-            ].filter(Boolean))];
+            // TicketSystem persists the globally unique numeric ticket row id.
+            // Do not query a display ticket_id here because those values can repeat across guilds.
+            const candidateIds = ticketRow?.id ? [String(ticketRow.id)] : [];
 
             if (candidateIds.length) {
                 const placeholders = candidateIds.map(() => '?').join(',');
@@ -8378,33 +8266,67 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             });
             if (!ticketAccess) return;
 
-            if (!staffId) {
-                return res.status(400).json({ error: 'Staff ID required' });
+            if (!/^\d{17,20}$/.test(String(staffId || ''))) {
+                return res.status(400).json({ error: 'Choose a valid staff member' });
+            }
+
+            const guild = this.bot.client.guilds.cache.get(ticketAccess.guildId);
+            const targetMember = guild ? await guild.members.fetch(staffId).catch(() => null) : null;
+            if (!targetMember || targetMember.user?.bot) {
+                return res.status(400).json({ error: 'That staff member is not available in the selected server' });
+            }
+
+            const targetRoleIds = targetMember.roles?.cache?.map(role => role.id) || [];
+            const ticketConfig = await this.bot.database.get(
+                `SELECT ticket_staff_role, ticket_manage_role, ticket_support_roles, admin_role_id, mod_role_id
+                 FROM guild_configs WHERE guild_id = ?`,
+                [ticketAccess.guildId]
+            ).catch(() => null);
+            const configuredStaffRoles = [
+                ticketConfig?.ticket_staff_role,
+                ticketConfig?.ticket_manage_role,
+                ticketConfig?.admin_role_id,
+                ticketConfig?.mod_role_id,
+                ...this.parseRoleIdList(ticketConfig?.ticket_support_roles),
+            ].filter(Boolean);
+            const hasStaffPermission = targetMember.permissions.has('Administrator') ||
+                targetMember.permissions.has('ManageMessages') ||
+                targetMember.permissions.has('KickMembers') ||
+                targetMember.permissions.has('BanMembers') ||
+                configuredStaffRoles.some(roleId => targetRoleIds.includes(roleId));
+            if (!hasStaffPermission) {
+                return res.status(400).json({ error: 'Choose a member with a configured ticket or moderation role' });
             }
 
             // Try both tables and only update if they exist
             try {
                 await this.bot.database.run(`
-                    UPDATE dm_tickets SET assigned_to = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-                `, [staffId, ticketId]);
+                    UPDATE dm_tickets SET assigned_to = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND guild_id = ?
+                `, [staffId, ticketId, ticketAccess.guildId]);
             } catch (e) {
                 // dm_tickets might not exist or row might not be there
             }
             
             try {
                 await this.bot.database.run(`
-                    UPDATE tickets SET assigned_to = ? WHERE id = ?
-                `, [staffId, ticketId]);
+                    UPDATE tickets SET assigned_to = ?
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [staffId, ticketAccess.guildId, ticketId, ticketId]);
             } catch (e) {
                 // tickets table might not have this row
             }
 
             // Log to history
-            await this.addTicketHistoryEntry(ticketId, req.user?.username || 'Staff', `Assigned ticket to staff member ${staffId}`);
+            await this.addTicketHistoryEntry(
+                ticketAccess.guildId,
+                ticketId,
+                req.user?.username || 'Staff',
+                `Assigned ticket to staff member ${staffId}`
+            );
 
             // Notify assigned staff via DM; fallback to log channel
             try {
-                const guild = this.getGuildFromRequest(req);
                 if (guild) {
                     const member = await guild.members.fetch(staffId).catch(() => null);
                     if (member) {
@@ -8451,6 +8373,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 requireManage: true,
             });
             if (!ticketAccess) return;
+            const guildId = ticketAccess.guildId;
 
             if (!status) {
                 return res.status(400).json({ error: 'Status required' });
@@ -8464,8 +8387,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Update tickets table
             try {
                 await this.bot.database.run(`
-                    UPDATE tickets SET status = ? WHERE id = ?
-                `, [status, ticketId]);
+                    UPDATE tickets SET status = ?
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [status, guildId, ticketId, ticketId]);
             } catch (e) {
                 // Table might not have this row
             }
@@ -8473,28 +8397,40 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Update dm_tickets table
             try {
                 await this.bot.database.run(`
-                    UPDATE dm_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-                `, [status, ticketId]);
+                    UPDATE dm_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND guild_id = ?
+                `, [status, ticketId, guildId]);
             } catch (e) {
                 // Table might not have this row
+            }
+
+            try {
+                await this.bot.database.run(`
+                    UPDATE active_tickets SET status = ?
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [status, guildId, ticketId, ticketId]);
+            } catch (e) {
+                // Older ticket deployments may not use active_tickets.
             }
 
             // Update closed_at if closing
             if (status === 'closed') {
                 try {
                     await this.bot.database.run(`
-                        UPDATE tickets SET closed_at = CURRENT_TIMESTAMP WHERE id = ?
-                    `, [ticketId]);
+                        UPDATE tickets SET closed_at = CURRENT_TIMESTAMP
+                        WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                    `, [guildId, ticketId, ticketId]);
                 } catch (e) {}
                 
                 try {
                     await this.bot.database.run(`
-                        UPDATE dm_tickets SET closed_at = CURRENT_TIMESTAMP WHERE id = ?
-                    `, [ticketId]);
+                        UPDATE dm_tickets SET closed_at = CURRENT_TIMESTAMP
+                        WHERE id = ? AND guild_id = ?
+                    `, [ticketId, guildId]);
                 } catch (e) {}
             }
 
-            await this.addTicketHistoryEntry(ticketId, req.user?.username || 'Staff', `Changed status to ${status}`);
+            await this.addTicketHistoryEntry(guildId, ticketId, req.user?.username || 'Staff', `Changed status to ${status}`);
 
             res.json({ success: true, message: 'Status updated successfully' });
         } catch (error) {
@@ -8513,6 +8449,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 requireManage: true,
             });
             if (!ticketAccess) return;
+            const guildId = ticketAccess.guildId;
 
             if (!priority) {
                 return res.status(400).json({ error: 'Priority required' });
@@ -8526,8 +8463,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Update tickets table
             try {
                 await this.bot.database.run(`
-                    UPDATE tickets SET priority = ? WHERE id = ?
-                `, [priority, ticketId]);
+                    UPDATE tickets SET priority = ?
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [priority, guildId, ticketId, ticketId]);
             } catch (e) {
                 // Table might not have this row
             }
@@ -8535,13 +8473,23 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Update dm_tickets table
             try {
                 await this.bot.database.run(`
-                    UPDATE dm_tickets SET priority = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-                `, [priority, ticketId]);
+                    UPDATE dm_tickets SET priority = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND guild_id = ?
+                `, [priority, ticketId, guildId]);
             } catch (e) {
                 // Table might not have this row
             }
 
-            await this.addTicketHistoryEntry(ticketId, req.user?.username || 'Staff', `Changed priority to ${priority}`);
+            try {
+                await this.bot.database.run(`
+                    UPDATE active_tickets SET priority = ?
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [priority, guildId, ticketId, ticketId]);
+            } catch (e) {
+                // Older ticket deployments may not store priority here.
+            }
+
+            await this.addTicketHistoryEntry(guildId, ticketId, req.user?.username || 'Staff', `Changed priority to ${priority}`);
 
             res.json({ success: true, message: 'Priority updated successfully' });
         } catch (error) {
@@ -8560,6 +8508,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 requireManage: true,
             });
             if (!ticketAccess) return;
+            const guildId = ticketAccess.guildId;
 
             if (!raw) {
                 return res.status(400).json({ error: 'Category required' });
@@ -8590,8 +8539,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             try {
                 const result = await this.bot.database.run(
-                    `UPDATE tickets SET category = ? WHERE id = ?`,
-                    [category, ticketId]
+                    `UPDATE tickets SET category = ?
+                     WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)`,
+                    [category, guildId, ticketId, ticketId]
                 );
                 updated += Number(result?.changes || 0);
             } catch (e) {
@@ -8600,12 +8550,24 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             try {
                 const result = await this.bot.database.run(
-                    `UPDATE dm_tickets SET category = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-                    [category, ticketId]
+                    `UPDATE dm_tickets SET category = ?, updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ? AND guild_id = ?`,
+                    [category, ticketId, guildId]
                 );
                 updated += Number(result?.changes || 0);
             } catch (e) {
                 // dm_tickets row/table might not exist or lack category column
+            }
+
+            try {
+                const result = await this.bot.database.run(
+                    `UPDATE active_tickets SET category = ?
+                     WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)`,
+                    [category, guildId, ticketId, ticketId]
+                );
+                updated += Number(result?.changes || 0);
+            } catch (e) {
+                // Older ticket deployments may not store category here.
             }
 
             if (updated === 0) {
@@ -8613,6 +8575,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
 
             await this.addTicketHistoryEntry(
+                guildId,
                 ticketId,
                 req.user?.username || 'Staff',
                 `Changed category to ${category}`
@@ -8628,20 +8591,25 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async claimTicket(req, res) {
         try {
             const ticketId = req.params.id.replace('ticket-', '');
-            const staffId = req.user?.id || 'staff-unknown';
-            const staffName = req.user?.username || 'Staff Member';
+            const staffId = this.getRequestUserId(req);
+            const staffName = req.user?.globalName || req.user?.username || 'Staff Member';
 
             const ticketAccess = await this.requireTicketPermission(req, res, {
                 ticketId,
                 requireManage: true,
             });
             if (!ticketAccess) return;
+            if (!staffId) {
+                return res.status(401).json({ error: 'Authenticated Discord identity required' });
+            }
+            const guildId = ticketAccess.guildId;
 
             // Update tickets table
             try {
                 await this.bot.database.run(`
-                    UPDATE tickets SET assigned_to = ? WHERE id = ?
-                `, [staffId, ticketId]);
+                    UPDATE tickets SET assigned_to = ?
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [staffId, guildId, ticketId, ticketId]);
             } catch (e) {
                 // Table might not have this row
             }
@@ -8649,17 +8617,31 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Update dm_tickets table
             try {
                 await this.bot.database.run(`
-                    UPDATE dm_tickets SET assigned_to = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-                `, [staffId, ticketId]);
+                    UPDATE dm_tickets SET assigned_to = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND guild_id = ?
+                `, [staffId, ticketId, guildId]);
             } catch (e) {
                 // Table might not have this row
             }
 
-            await this.addTicketHistoryEntry(ticketId, staffName, 'Claimed this ticket');
+            try {
+                await this.bot.database.run(`
+                    UPDATE active_tickets SET assigned_to = ?, claimed_at = CURRENT_TIMESTAMP
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [staffId, guildId, ticketId, ticketId]);
+            } catch (e) {
+                // Older ticket deployments may use staff_id instead of assigned_to.
+                await this.bot.database.run(`
+                    UPDATE active_tickets SET staff_id = ?, claimed_at = CURRENT_TIMESTAMP
+                    WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                `, [staffId, guildId, ticketId, ticketId]).catch(() => {});
+            }
+
+            await this.addTicketHistoryEntry(guildId, ticketId, staffName, 'Claimed this ticket');
 
             // Notify claimer via DM; fallback to log channel
             try {
-                const guild = this.getGuildFromRequest(req);
+                const guild = this.bot.client.guilds.cache.get(guildId);
                 if (guild && staffId && staffId !== 'staff-unknown') {
                     const member = await guild.members.fetch(staffId).catch(() => null);
                     if (member) {
@@ -8697,7 +8679,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async addTicketNote(req, res) {
         try {
             const ticketId = req.params.id.replace('ticket-', '');
-            const { note } = req.body;
+            const note = String(req.body?.note || '').trim();
 
             const ticketAccess = await this.requireTicketPermission(req, res, {
                 ticketId,
@@ -8708,6 +8690,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             if (!note) {
                 return res.status(400).json({ error: 'Note required' });
             }
+            if (note.length > 2000) {
+                return res.status(400).json({ error: 'Internal notes cannot exceed 2,000 characters' });
+            }
 
             const staffId = req.user?.id || 'staff-unknown';
             const staffName = req.user?.username || 'Staff Member';
@@ -8716,6 +8701,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             await this.bot.database.run(`
                 CREATE TABLE IF NOT EXISTS ticket_notes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,
                     staff_id TEXT NOT NULL,
                     staff_name TEXT NOT NULL,
@@ -8725,11 +8711,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             `);
 
             await this.bot.database.run(`
-                INSERT INTO ticket_notes (ticket_id, staff_id, staff_name, note)
-                VALUES (?, ?, ?, ?)
-            `, [ticketId, staffId, staffName, note]);
+                INSERT INTO ticket_notes (guild_id, ticket_id, staff_id, staff_name, note)
+                VALUES (?, ?, ?, ?, ?)
+            `, [ticketAccess.guildId, ticketId, staffId, staffName, note]);
 
-            await this.addTicketHistoryEntry(ticketId, staffName, 'Added internal note');
+            await this.addTicketHistoryEntry(ticketAccess.guildId, ticketId, staffName, 'Added internal note');
 
             res.json({ success: true, message: 'Note added successfully' });
         } catch (error) {
@@ -8749,8 +8735,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             if (!ticketAccess) return;
 
             const notes = await this.bot.database.all(`
-                SELECT * FROM ticket_notes WHERE ticket_id = ? ORDER BY created_at DESC
-            `, [ticketId]);
+                SELECT * FROM ticket_notes
+                WHERE guild_id = ? AND ticket_id = ?
+                ORDER BY created_at DESC
+            `, [ticketAccess.guildId, ticketId]);
 
             res.json(notes || []);
         } catch (error) {
@@ -8770,6 +8758,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             await this.bot.database.run(`
                 CREATE TABLE IF NOT EXISTS ticket_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,
                     user TEXT NOT NULL,
                     action TEXT NOT NULL,
@@ -8778,8 +8767,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             `);
 
             const history = await this.bot.database.all(`
-                SELECT * FROM ticket_history WHERE ticket_id = ? ORDER BY timestamp DESC LIMIT 50
-            `, [ticketId]);
+                SELECT * FROM ticket_history
+                WHERE guild_id = ? AND ticket_id = ?
+                ORDER BY timestamp DESC LIMIT 50
+            `, [ticketAccess.guildId, ticketId]);
 
             res.json(history || []);
         } catch (error) {
@@ -8788,11 +8779,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         }
     }
 
-    async addTicketHistoryEntry(ticketId, user, action) {
+    async addTicketHistoryEntry(guildId, ticketId, user, action) {
         try {
             await this.bot.database.run(`
                 CREATE TABLE IF NOT EXISTS ticket_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,
                     user TEXT NOT NULL,
                     action TEXT NOT NULL,
@@ -8801,9 +8793,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             `);
 
             await this.bot.database.run(`
-                INSERT INTO ticket_history (ticket_id, user, action)
-                VALUES (?, ?, ?)
-            `, [ticketId, user, action]);
+                INSERT INTO ticket_history (guild_id, ticket_id, user, action)
+                VALUES (?, ?, ?, ?)
+            `, [guildId, ticketId, user, action]);
         } catch (error) {
             this.bot.logger.error('Error adding history entry:', error);
         }
@@ -8874,7 +8866,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Helper function to get guild from request (supports multi-server)
     getGuildFromRequest(req) {
         // Accept multiple parameter names for flexibility
-        const guildId = req.query.guildId || req.query.serverId || req.body?.guildId || req.body?.serverId;
+        const guildId = req.guildId || req.params?.guildId || req.query.guildId || req.query.serverId || req.body?.guildId || req.body?.serverId;
         const headerGuildId = req.headers['x-server-id'] || req.headers['x-guild-id'];
 
         const targetId = guildId || headerGuildId;
@@ -8882,8 +8874,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const guild = this.bot.client.guilds.cache.get(targetId);
             if (guild) return guild;
         }
-        // Fallback: first guild (only when nothing specified)
-        return this.bot.client.guilds.cache.first();
+        return null;
     }
 
     // New API endpoints for real live data
@@ -8941,7 +8932,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async getSecurityEvents(req, res) {
         try {
             const limit = parseInt(req.query.limit) || 50;
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const allEvents = [];
 
             if (this.bot.database) {
@@ -9089,7 +9080,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async getRecentEvents(req, res) {
         try {
-            const guildId = req.query.guildId || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const limit = Math.min(parseInt(req.query.limit) || 100, 500);
             const filter = req.query.filter || 'all';
 
@@ -9323,19 +9314,37 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         return [];
     }
 
+    async getAnalyticsCollectionState(guildId, forceRefresh = false) {
+        if (this.bot.analyticsManager?.getCollectionState) {
+            return this.bot.analyticsManager.getCollectionState(guildId, forceRefresh);
+        }
+
+        return {
+            optionalStatsDisabled: true,
+            status: 'unavailable',
+            warning: 'Server statistics collection status is unavailable, so optional charts cannot be shown safely.',
+            disabledSeries: ['memberActivity', 'commandUsage', 'hourlyActivity', 'topCommands']
+        };
+    }
+
     // NEW: Analytics overview endpoint
     async getAnalyticsOverview(req, res) {
         try {
             if (!this.bot.analyticsManager) {
-                return res.json({ error: 'Analytics system not available' });
+                return res.status(503).json({ error: 'Analytics system not available' });
             }
 
-            const guildId = req.query.guildId || req.user.guilds[0]?.id;
+            const guildId = req.guildId;
+            const collection = await this.getAnalyticsCollectionState(guildId);
+            if (collection.optionalStatsDisabled) {
+                return res.json({ success: true, data: null, collection });
+            }
             const report = await this.bot.analyticsManager.generateReport(guildId, '7d');
 
             res.json({
                 success: true,
-                data: report
+                data: report,
+                collection
             });
         } catch (error) {
             this.bot.logger.error('Error getting analytics overview:', error);
@@ -9346,7 +9355,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Unified Overview Stats: members, channels, roles, messagesToday, joins, leaves, actionsToday
     async getOverviewStats(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'] || this.getGuildFromRequest(req)?.id;
+            const guildId = req.guildId;
             if (!guildId) return res.status(400).json({ error: 'Guild ID required' });
 
             const guild = this.bot.client.guilds.cache.get(guildId);
@@ -9356,31 +9365,35 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 members: guild.memberCount || 0,
                 channels: guild.channels?.cache?.size || 0,
                 roles: guild.roles?.cache?.size || 0,
-                messagesToday: 0,
-                joinsToday: 0,
-                leavesToday: 0,
+                messagesToday: null,
+                joinsToday: null,
+                leavesToday: null,
                 actionsToday: 0
             };
 
+            const collection = await this.getAnalyticsCollectionState(guildId);
+
             if (this.bot.database) {
                 const today = new Date().toISOString().split('T')[0];
-                const messages = await this.bot.database.get(`
-                    SELECT COUNT(*) as c FROM security_logs 
-                    WHERE guild_id = ? AND event_type = 'MESSAGE_SCANNED' AND DATE(timestamp) = ?
-                `, [guildId, today]);
-                stats.messagesToday = messages?.c || 0;
+                if (!collection.optionalStatsDisabled) {
+                    const messages = await this.bot.database.get(`
+                        SELECT COALESCE(SUM(message_count), 0) as c FROM message_analytics
+                        WHERE guild_id = ? AND DATE(created_at) = ?
+                    `, [guildId, today]);
+                    stats.messagesToday = messages?.c || 0;
 
-                const joins = await this.bot.database.get(`
-                    SELECT COUNT(*) as c FROM security_logs 
-                    WHERE guild_id = ? AND event_type = 'MEMBER_JOIN' AND DATE(timestamp) = ?
-                `, [guildId, today]);
-                stats.joinsToday = joins?.c || 0;
+                    const joins = await this.bot.database.get(`
+                        SELECT COUNT(*) as c FROM join_analytics
+                        WHERE guild_id = ? AND DATE(created_at) = ?
+                    `, [guildId, today]);
+                    stats.joinsToday = joins?.c || 0;
 
-                const leaves = await this.bot.database.get(`
-                    SELECT COUNT(*) as c FROM security_logs 
-                    WHERE guild_id = ? AND event_type = 'MEMBER_LEAVE' AND DATE(timestamp) = ?
-                `, [guildId, today]);
-                stats.leavesToday = leaves?.c || 0;
+                    const leaves = await this.bot.database.get(`
+                        SELECT COUNT(*) as c FROM leave_analytics
+                        WHERE guild_id = ? AND DATE(created_at) = ?
+                    `, [guildId, today]);
+                    stats.leavesToday = leaves?.c || 0;
+                }
 
                 const actions = await this.bot.database.get(`
                     SELECT COUNT(*) as c FROM action_logs 
@@ -9389,7 +9402,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 stats.actionsToday = actions?.c || 0;
             }
 
-            return res.json({ success: true, stats });
+            return res.json({ success: true, stats, collection });
         } catch (err) {
             this.bot.logger.error('Overview stats error:', err);
             return res.status(500).json({ error: 'Failed to load overview stats' });
@@ -9400,17 +9413,22 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async getAnalyticsReport(req, res) {
         try {
             if (!this.bot.analyticsManager) {
-                return res.json({ error: 'Analytics system not available' });
+                return res.status(503).json({ error: 'Analytics system not available' });
             }
 
-            const guildId = req.query.guildId || req.user.guilds[0]?.id;
+            const guildId = req.guildId;
             const period = req.query.period || '7d';
+            const collection = await this.getAnalyticsCollectionState(guildId);
+            if (collection.optionalStatsDisabled) {
+                return res.json({ success: true, period, data: null, collection });
+            }
             const report = await this.bot.analyticsManager.generateReport(guildId, period);
 
             res.json({
                 success: true,
                 period,
-                data: report
+                data: report,
+                collection
             });
         } catch (error) {
             this.bot.logger.error('Error generating analytics report:', error);
@@ -9421,22 +9439,25 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // NEW: Full Analytics endpoint for dashboard charts with real data
     async getFullAnalytics(req, res) {
         try {
-            let guildId = req.query.guildId || req.user?.guilds?.[0]?.id || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const days = Math.min(parseInt(req.query.days) || 7, 90); // Cap at 90 days
 
             const today = new Date().toISOString().split('T')[0];
             const guild = this.bot.client?.guilds?.cache?.get(guildId);
+            const collection = await this.getAnalyticsCollectionState(guildId);
+            const optionalDefault = collection.optionalStatsDisabled ? null : 0;
 
             // Initialize response object with empty/default values
             const analytics = {
+                collection,
                 overview: {
                     totalMembers: guild?.memberCount || 0,
-                    joinsToday: 0,
-                    leavesToday: 0,
-                    totalMessages: 0,
-                    messagesToday: 0,
-                    totalCommands: 0,
-                    commandsToday: 0,
+                    joinsToday: optionalDefault,
+                    leavesToday: optionalDefault,
+                    totalMessages: optionalDefault,
+                    messagesToday: optionalDefault,
+                    totalCommands: optionalDefault,
+                    commandsToday: optionalDefault,
                     totalModActions: 0,
                     modActionsToday: 0
                 },
@@ -9462,12 +9483,15 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // just return the empty analytics payload instead of an error.
             if (!guildId || !this.bot.database) {
                 // Still fill date range so frontend charts render axes
-                analytics.memberActivity = _dateRange.map(date => ({ date, joins: 0, leaves: 0, messages: 0 }));
-                analytics.commandUsage = _dateRange.map(date => ({ date, count: 0 }));
+                if (!collection.optionalStatsDisabled) {
+                    analytics.memberActivity = _dateRange.map(date => ({ date, joins: 0, leaves: 0, messages: 0 }));
+                    analytics.commandUsage = _dateRange.map(date => ({ date, count: 0 }));
+                }
                 analytics.moderationTrend = _dateRange.map(date => ({ date, warns: 0, kicks: 0, bans: 0, timeouts: 0 }));
                 return res.json(analytics);
             }
 
+            if (!collection.optionalStatsDisabled) {
             try {
                 // 1. Member Activity (joins/leaves per day)
                 const joinData = await this.bot.database.all(`
@@ -9598,6 +9622,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             } catch (e) {
                 this.bot.logger.warn('Message analytics query failed:', e.message);
+            }
             }
 
             try {
@@ -9868,12 +9893,15 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async getLiveAnalytics(req, res) {
         try {
-            const guildId = req.query.guildId || req.user?.guilds?.[0]?.id || this.getDefaultGuildId();
+            const guildId = req.guildId;
             const now = new Date();
             const twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+            const collection = await this.getAnalyticsCollectionState(guildId);
+            const optionalDefault = collection.optionalStatsDisabled ? null : 0;
             
             // Initialize response with empty arrays (never null/undefined)
             const liveData = {
+                collection,
                 messages: [],
                 joins: [],
                 leaves: [],
@@ -9887,9 +9915,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                     botUptime: this.bot?.client?.uptime ? Math.floor(this.bot.client.uptime / 1000) : 0
                 },
                 summary: {
-                    totalMessages: 0,
-                    totalJoins: 0,
-                    totalLeaves: 0,
+                    totalMessages: optionalDefault,
+                    totalJoins: optionalDefault,
+                    totalLeaves: optionalDefault,
                     totalTimeouts: 0,
                     totalBans: 0,
                     totalKicks: 0,
@@ -9903,6 +9931,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.json(liveData);
             }
 
+            if (!collection.optionalStatsDisabled) {
             try {
                 // 1. Message activity (hourly for last 24h)
                 const messageData = await this.bot.database.all(`
@@ -9964,6 +9993,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 liveData.summary.totalLeaves = leaveData.reduce((sum, d) => sum + (d.count || 0), 0);
             } catch (e) {
                 this.bot.logger.warn('Live analytics - leaves query failed:', e.message);
+            }
             }
 
             try {
@@ -10046,162 +10076,25 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             });
         }
     }
-    // Public status aggregator
+    // Authenticated dashboard status snapshot.
     async getPublicStatus(req, res) {
         try {
-            // Health basics
-            const health = await (async () => {
-                let data = {
-                    status: 'healthy',
-                    gatewayPing: null,
-                    memoryUsageMB: null
-                };
-                if (this.bot.client.ws) data.gatewayPing = this.bot.client.ws.ping;
-                const mem = process.memoryUsage();
-                data.memoryUsageMB = Math.round(mem.heapUsed / 1024 / 1024);
-                if (!this.bot.client.user || (data.gatewayPing && data.gatewayPing > 500)) {
-                    data.status = 'warning';
-                }
-                return data;
-            })();
-
-            // Threat metrics (last 24h)
-            let threatsBlocked24h = 0;
-            let highThreats24h = 0;
-            if (this.bot.database) {
-                try {
-                    const threatRows = await this.bot.database.get(`
-                        SELECT COUNT(*) as total FROM security_logs
-                        WHERE created_at > datetime('now', '-24 hours')
-                    `);
-                    threatsBlocked24h = threatRows?.total || 0;
-                    const highRows = await this.bot.database.get(`
-                        SELECT COUNT(*) as total FROM security_logs
-                        WHERE created_at > datetime('now', '-24 hours') AND severity IN ('high','critical')
-                    `);
-                    highThreats24h = highRows?.total || 0;
-                } catch (e) {
-                    this.bot.logger.warn('Status threat query failed:', e.message);
-                }
-            }
-
-            // Recent incidents (high/critical)
-            let incidents = [];
-            if (this.bot.database) {
-                try {
-                    const rows = await this.bot.database.all(`
-                        SELECT id, incident_type, description, severity, created_at
-                        FROM security_logs
-                        WHERE severity IN ('high','critical')
-                        ORDER BY created_at DESC
-                        LIMIT 10
-                    `);
-                    incidents = rows.map(r => ({
-                        id: r.id,
-                        title: r.incident_type || 'Security Event',
-                        description: r.description || r.incident_type,
-                        severity: r.severity,
-                        time: r.created_at,
-                        status: 'resolved',
-                        statusText: 'Resolved',
-                        icon: r.severity === 'critical' ? 'fas fa-fire' : 'fas fa-shield-halved'
-                    }));
-                } catch (e) {
-                    this.bot.logger.warn('Status incidents query failed:', e.message);
-                }
-            }
-
-            // Scheduled maintenance placeholder
-            const scheduledMaintenance = [];
-
-            // Service cards
-            const services = [
-                {
-                    name: 'Discord Bot',
-                    description: 'Core bot & commands',
-                    status: health.status === 'healthy' ? 'operational' : 'degraded',
-                    statusText: health.status === 'healthy' ? 'Operational' : 'Degraded',
-                    icon: 'fas fa-robot',
-                    responseTime: health.gatewayPing ? `${Math.round(health.gatewayPing)}ms` : 'Ã¢â‚¬â€',
-                    uptime: '99.9%'
-                },
-                {
-                    name: 'Web Dashboard',
-                    description: 'UI & OAuth',
-                    status: 'operational',
-                    statusText: 'Operational',
-                    icon: 'fas fa-gauge-high',
-                    responseTime: 'Ã¢â‚¬â€',
-                    uptime: '99.9%'
-                },
-                {
-                    name: 'Database',
-                    description: 'Data persistence layer',
-                    status: 'operational',
-                    statusText: 'Operational',
-                    icon: 'fas fa-database',
-                    responseTime: 'Ã¢â‚¬â€',
-                    uptime: '99.99%'
-                },
-                {
-                    name: 'Security Scanner',
-                    description: 'Threat & link analysis',
-                    status: 'operational',
-                    statusText: 'Operational',
-                    icon: 'fas fa-shield-halved',
-                    responseTime: 'Ã¢â‚¬â€',
-                    uptime: '99.9%'
-                }
-            ];
-
-            res.json({
-                overall: health.status === 'healthy' ? 'operational' : 'degraded',
-                overallUptime: '99.9%',
-                totalServers: this.bot.client.guilds.cache.size || 0,
-                threatsBlocked24h: threatsBlocked24h,
-                health,
-                services,
-                metrics: {
-                    threats: {
-                        total24h: threatsBlocked24h,
-                        high24h: highThreats24h
-                    }
-                },
-                incidents,
-                scheduledMaintenance
-            });
+            res.json(await buildDashboardStatusSnapshot(this.bot));
         } catch (error) {
-            this.bot.logger.error('Error building public status:', error);
-            res.status(500).json({ error: 'Failed to build status' });
+            this.bot.logger?.error('Error building dashboard status:', error);
+            res.status(503).json({
+                success: false,
+                partial: true,
+                error: 'Status telemetry is temporarily unavailable'
+            });
         }
     }
 
     // NEW: Security logs endpoint
     async getSecurityLogs(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const userId = req.user?.discordId || req.user?.userId;
+            const guildId = req.guildId;
             const limit = parseInt(req.query.limit) || 50;
-
-            if (!guildId) {
-                return res.status(400).json({ error: 'Guild ID required' });
-            }
-
-            // SECURITY: Verify user is a member of the requested guild
-            if (userId && userId !== 'admin') {
-                const guild = this.bot.client.guilds.cache.get(guildId);
-                if (!guild) {
-                    return res.status(404).json({ error: 'Guild not found' });
-                }
-
-                const member = await guild.members.fetch(userId).catch(() => null);
-                if (!member) {
-                    this.bot.logger.warn(`[SECURITY] User ${userId} attempted to access logs for guild ${guildId} but is not a member`);
-                    return res.status(403).json({ error: 'Access denied - not a member of this server' });
-                }
-
-                this.bot.logger.debug(`[SECURITY] User ${userId} authorized to view logs for ${guild.name}`);
-            }
 
             const logs = await this.bot.database.all(`
                 SELECT * FROM security_logs 
@@ -10223,27 +10116,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // NEW: Security stats endpoint
     async getSecurityStats(req, res) {
         try {
-            const guildId = req.query.guildId;
-            const userId = req.user?.discordId || req.user?.userId;
-            if (!guildId) return res.status(400).json({ error: 'Guild ID required' });
-
-            // Check access: admin, guild member with permissions, or explicit database grant
-            if (userId && userId !== 'admin') {
-                const guild = this.bot.client.guilds.cache.get(guildId);
-                if (!guild) return res.status(404).json({ error: 'Guild not found' });
-                
-                // Check if user has explicit database access
-                const hasExplicitAccess = await this.bot.database.get(
-                    `SELECT 1 FROM dashboard_access WHERE guild_id = ? AND user_id = ? LIMIT 1`,
-                    [guildId, userId]
-                );
-                
-                // If no explicit access, check guild membership
-                if (!hasExplicitAccess) {
-                    const member = await guild.members.fetch(userId).catch(() => null);
-                    if (!member) return res.status(403).json({ error: 'Access denied' });
-                }
-            }
+            const guildId = req.guildId;
 
             const stats = { warnings:0, bans:0, kicks:0, timeouts:0, raidsBlocked:0 };
 
@@ -10271,7 +10144,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // NEW: Get moderation actions for security tab
     async getModerationActions(req, res) {
         try {
-            const guildId = req.query.guildId;
+            const guildId = req.guildId;
             const limit = parseInt(req.query.limit) || 50;
 
             if (!guildId) {
@@ -10299,7 +10172,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // NEW: Get recent security events for security tab
     async getRecentSecurityEvents(req, res) {
         try {
-            const guildId = req.query.guildId;
+            const guildId = req.guildId;
             const limit = parseInt(req.query.limit) || 20;
 
             if (!guildId) {
@@ -10378,19 +10251,14 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // NEW: Ticket stats endpoint
     async getTicketStats(req, res) {
         try {
-            const guild = this.bot?.client?.guilds?.cache?.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.json({
-                    activeTickets: 0,
-                    totalTickets: 0,
-                    closedToday: 0,
-                    avgResponseTime: '0m',
-                    recentTickets: [],
-                    ticketStats: { open: 0, pending: 0, resolved: 0 }
-                });
+                return res.status(400).json({ error: 'Select a server to view ticket analytics' });
             }
 
             const guildId = guild.id;
+            const ticketAccess = await this.requireTicketPermission(req, res, { guildId });
+            if (!ticketAccess) return;
             
             // Get ticket statistics from database
             const totalTickets = await this.bot.database.get(
@@ -10458,7 +10326,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                     userAvatar: userAvatar,
                     status: ticket.status || 'open',
                     priority: ticket.priority || 'normal',
-                    category: ticket.username || 'General',
+                    category: ticket.category || 'General',
                     created: this.formatTimeAgo(new Date(ticket.created_at)),
                     lastResponse: ticket.last_message_at ? this.formatTimeAgo(new Date(ticket.last_message_at)) : 'No response yet'
                 };
@@ -10472,10 +10340,14 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 [guildId]
             );
             
-            const avgMinutes = avgResponseRaw?.avg_minutes || 0;
-            const avgResponseTime = avgMinutes > 60 
-                ? `${Math.round(avgMinutes / 60)}h`
-                : `${Math.round(avgMinutes)}m`;
+            const avgMinutes = avgResponseRaw?.avg_minutes == null
+                ? null
+                : Number(avgResponseRaw.avg_minutes);
+            const avgResponseTime = Number.isFinite(avgMinutes)
+                ? (avgMinutes > 60
+                    ? `${Math.round(avgMinutes / 60)}h`
+                    : `${Math.round(avgMinutes)}m`)
+                : null;
 
             res.json({
                 activeTickets: activeTickets?.count || 0,
@@ -10491,14 +10363,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             });
         } catch (error) {
             this.bot.logger.error('Error getting ticket stats:', error);
-            res.json({
-                activeTickets: 0,
-                totalTickets: 0,
-                closedToday: 0,
-                avgResponseTime: '0m',
-                recentTickets: [],
-                ticketStats: { open: 0, pending: 0, resolved: 0 }
-            });
+            res.status(500).json({ error: 'Failed to load ticket analytics' });
         }
     }
 
@@ -10513,6 +10378,218 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         return `${Math.floor(seconds / 604800)}w ago`;
     }
 
+    _channelSelectorData(guild) {
+        const typeNames = {
+            0: 'Text',
+            2: 'Voice',
+            4: 'Category',
+            5: 'Announcement',
+            13: 'Stage',
+            15: 'Forum'
+        };
+        const botMember = guild.members.me;
+
+        return guild.channels.cache
+            .filter(channel => Object.hasOwn(typeNames, channel.type))
+            .map(channel => {
+                const permissions = botMember ? channel.permissionsFor(botMember) : null;
+                const botCanView = !!permissions?.has('ViewChannel');
+                const messageChannel = [0, 5, 15].includes(channel.type);
+                const botCanSend = !messageChannel || !!permissions?.has('SendMessages');
+                const botCanManage = !!permissions?.has('ManageChannels');
+                const missingPermissions = [];
+                if (!botCanView) missingPermissions.push('View Channel');
+                if (messageChannel && !botCanSend) missingPermissions.push('Send Messages');
+
+                return {
+                    id: channel.id,
+                    name: channel.name,
+                    type: channel.type,
+                    typeName: typeNames[channel.type],
+                    parentId: channel.parentId || null,
+                    parentName: channel.parent?.name || null,
+                    position: channel.rawPosition ?? channel.position ?? 0,
+                    botCanView,
+                    botCanSend,
+                    botCanManage,
+                    canView: botCanView,
+                    canSend: botCanSend,
+                    canManage: botCanManage,
+                    missingPermissions,
+                    selectable: botCanView,
+                    disabledReason: botCanView ? null : 'DarkLock cannot view this channel.',
+                    warning: botCanView ? null : 'DarkLock cannot view this channel.'
+                };
+            })
+            .sort((a, b) => {
+                const categoryCompare = String(a.parentName || '').localeCompare(String(b.parentName || ''));
+                return categoryCompare || a.position - b.position || a.name.localeCompare(b.name);
+            });
+    }
+
+    async _roleSelectorData(guild, req) {
+        const botMember = guild.members.me;
+        const actorId = this.getRequestUserId(req);
+        const actorMember = req.guildAccess?.member || (actorId
+            ? await guild.members.fetch(actorId).catch(() => null)
+            : null);
+        const actorIsOwner = guild.ownerId === actorId;
+        const actorIsAdmin = !!actorMember?.permissions?.has('Administrator');
+        const botCanManageRoles = !!botMember?.permissions?.has('ManageRoles');
+        const botHighestPosition = botMember?.roles?.highest?.position ?? -1;
+        const actorHighestPosition = actorMember?.roles?.highest?.position ?? -1;
+
+        return guild.roles.cache
+            .filter(role => role.id !== guild.id)
+            .map(role => {
+                const botCanManage = !role.managed && botCanManageRoles && role.position < botHighestPosition;
+                const actorCanManage = actorIsOwner || actorIsAdmin || (!role.managed && role.position < actorHighestPosition);
+                let disabledReason = null;
+                if (role.managed) disabledReason = 'This role is managed by an integration.';
+                else if (!botCanManageRoles) disabledReason = 'DarkLock needs Manage Roles.';
+                else if (role.position >= botHighestPosition) disabledReason = 'Move DarkLock above this role to manage it.';
+
+                return {
+                    id: role.id,
+                    name: role.name,
+                    color: role.hexColor,
+                    colorValue: role.color,
+                    position: role.position,
+                    managed: role.managed,
+                    permissions: role.permissions.bitfield.toString(),
+                    botCanManage,
+                    actorCanManage,
+                    manageable: botCanManage,
+                    canManage: botCanManage,
+                    editable: botCanManage,
+                    selectable: !role.managed,
+                    disabledReason,
+                    warning: disabledReason
+                };
+            })
+            .sort((a, b) => b.position - a.position || a.name.localeCompare(b.name));
+    }
+
+    async _validateGuildConfigReferences(guild, updates) {
+        const errors = [];
+        const warnings = [];
+        const channelKeys = new Set([
+            'alert_channel', 'log_channel_id', 'logs_channel_id', 'mod_log_channel',
+            'verification_channel_id', 'verification_staff_channel_id',
+            'welcome_channel', 'welcome_channel_id', 'goodbye_channel', 'goodbye_channel_id',
+            'ticket_channel_id', 'ticket_panel_channel', 'ticket_log_channel',
+            'ticket_log_channel_id', 'ticket_transcript_channel', 'phishing_log_channel',
+            'level_up_channel', 'appeal_review_channel', 'verified_welcome_channel_id',
+            'reaction_channel'
+        ]);
+        const categoryKeys = new Set(['ticket_category', 'ticket_category_id']);
+        const roleKeys = new Set([
+            'mod_role_id', 'admin_role_id', 'mute_role_id', 'verified_role_id',
+            'unverified_role_id', 'verification_staff_role_id', 'ticket_manage_role',
+            'ticket_staff_role', 'autorole_role_id', 'verification_role'
+        ]);
+        const assignableRoleKeys = new Set([
+            'mute_role_id', 'verified_role_id', 'unverified_role_id',
+            'autorole_role_id', 'verification_role'
+        ]);
+        const roleListKeys = new Set([
+            'verification_bypass_roles', 'phishing_whitelist_roles',
+            'word_filter_whitelist_roles', 'ticket_support_roles',
+            'protected_roles', 'autorole_roles', 'autoroles'
+        ]);
+        const channelListKeys = new Set([
+            'verification_bypass_channels', 'phishing_ignored_channels',
+            'word_filter_whitelist_channels', 'antispam_bypass_channels'
+        ]);
+
+        const parseIds = value => {
+            if (value === null || value === undefined || value === '') return [];
+            let candidate = value;
+            if (typeof candidate === 'string') {
+                const trimmed = candidate.trim();
+                if (!trimmed) return [];
+                try { candidate = JSON.parse(trimmed); } catch { candidate = trimmed.split(','); }
+            }
+            if (!Array.isArray(candidate)) candidate = [candidate];
+            return [...new Set(candidate.map(item => String(item || '').trim()).filter(Boolean))];
+        };
+
+        const validateSnowflake = (key, id) => {
+            if (!/^\d{17,20}$/.test(id)) {
+                errors.push(`${key} contains an invalid Discord ID.`);
+                return false;
+            }
+            return true;
+        };
+
+        for (const [key, value] of Object.entries(updates || {})) {
+            if (channelKeys.has(key) || categoryKeys.has(key)) {
+                const ids = parseIds(value);
+                for (const id of ids) {
+                    if (!validateSnowflake(key, id)) continue;
+                    const channel = guild.channels.cache.get(id);
+                    if (!channel) {
+                        if (key === 'mod_log_channel') {
+                            updates.mod_log_channel = null;
+                            warnings.push('The previous moderation log channel was unavailable and has been cleared.');
+                            continue;
+                        }
+                        errors.push(`The selected channel for ${key} is not in this server.`);
+                        continue;
+                    }
+                    if (categoryKeys.has(key) && channel.type !== 4) {
+                        errors.push(`${key} must use a channel category.`);
+                        continue;
+                    }
+                    const botPermissions = guild.members.me ? channel.permissionsFor(guild.members.me) : null;
+                    if (!botPermissions?.has('ViewChannel')) {
+                        warnings.push(`DarkLock cannot view #${channel.name}.`);
+                    } else if ([0, 5, 15].includes(channel.type) && !botPermissions.has('SendMessages')) {
+                        warnings.push(`DarkLock cannot send messages in #${channel.name}.`);
+                    }
+                }
+            }
+
+            if (roleKeys.has(key)) {
+                const ids = parseIds(value);
+                for (const id of ids) {
+                    if (!validateSnowflake(key, id)) continue;
+                    const role = guild.roles.cache.get(id);
+                    if (!role || role.id === guild.id) {
+                        errors.push(`The selected role for ${key} is not in this server.`);
+                        continue;
+                    }
+                    if (assignableRoleKeys.has(key) && !role.editable) {
+                        errors.push(`DarkLock cannot manage @${role.name}. Move the bot role above it.`);
+                    }
+                }
+            }
+
+            if (roleListKeys.has(key)) {
+                for (const id of parseIds(value).slice(0, 100)) {
+                    if (!validateSnowflake(key, id)) continue;
+                    const role = guild.roles.cache.get(id);
+                    if (!role || id === guild.id) {
+                        errors.push(`${key} contains a role that is not in this server.`);
+                    } else if (key === 'autoroles' && !role.editable) {
+                        errors.push(`DarkLock cannot assign @${role.name}. Move the bot role above it.`);
+                    }
+                }
+            }
+
+            if (channelListKeys.has(key)) {
+                for (const id of parseIds(value).slice(0, 100)) {
+                    if (!validateSnowflake(key, id)) continue;
+                    if (!guild.channels.cache.has(id)) {
+                        errors.push(`${key} contains a channel that is not in this server.`);
+                    }
+                }
+            }
+        }
+
+        return { errors: [...new Set(errors)], warnings: [...new Set(warnings)] };
+    }
+
     // Setup API handlers
     async getChannels(req, res) {
         try {
@@ -10520,21 +10597,15 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.json({ channels: [], categories: [] });
             }
 
-            // Get guild ID from query parameter or default to first guild
-            const guildId = req.query.guildId || req.user?.guilds?.[0]?.id;
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
+
             if (!guild) {
                 return res.json({ channels: [], categories: [] });
             }
 
-            const channels = guild.channels.cache
-                .filter(c => c.type === 0) // Text channels
-                .map(c => ({ id: c.id, name: c.name, type: c.type }));
-
-            const categories = guild.channels.cache
-                .filter(c => c.type === 4) // Categories
-                .map(c => ({ id: c.id, name: c.name, type: c.type }));
+            const allChannels = this._channelSelectorData(guild);
+            const channels = allChannels.filter(channel => channel.type !== 4);
+            const categories = allChannels.filter(channel => channel.type === 4);
 
             res.json({ channels, categories });
         } catch (error) {
@@ -10549,18 +10620,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.json({ roles: [] });
             }
 
-            // Get guild ID from query parameter or default to first guild
-            const guildId = req.query.guildId || req.user?.guilds?.[0]?.id;
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             
             if (!guild) {
                 return res.json({ roles: [] });
             }
 
-            const roles = guild.roles.cache
-                .filter(r => !r.managed && r.name !== '@everyone')
-                .map(r => ({ id: r.id, name: r.name, color: r.hexColor, position: r.position }))
-                .sort((a, b) => b.position - a.position);
+            const roles = await this._roleSelectorData(guild, req);
 
             res.json({ roles });
         } catch (error) {
@@ -10571,33 +10637,33 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getSecuritySettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.json({ settings: {} });
+                return res.status(404).json({ error: 'Guild not found' });
             }
 
-            const config = await this.bot.database.get(
-                'SELECT * FROM guild_configs WHERE guild_id = ?',
-                [guild.id]
-            );
+            const config = this.bot.configService
+                ? await this.bot.configService.get(guild.id)
+                : await this.bot.database.getGuildConfig(guild.id);
 
             const settings = {
                 antiRaid: {
-                    enabled: config?.antiraid_enabled || false,
-                    joinThreshold: 10,
-                    action: 'kick',
+                    enabled: !!(config?.anti_raid_enabled || config?.antiraid_enabled),
+                    joinThreshold: config?.raid_join_threshold ?? config?.raid_threshold ?? 10,
+                    action: config?.raid_action || 'quarantine',
                     alertChannel: config?.alert_channel || ''
                 },
                 antiSpam: {
-                    enabled: config?.antispam_enabled || false,
-                    messageLimit: 5,
-                    timeWindow: 10,
-                    punishment: 'timeout'
+                    enabled: !!(config?.anti_spam_enabled || config?.antispam_enabled),
+                    messageLimit: config?.antispam_flood_messages ?? config?.spam_threshold ?? 5,
+                    timeWindow: config?.antispam_flood_seconds ?? 10,
+                    punishment: config?.spam_action || 'timeout'
                 },
                 antiPhishing: {
-                    enabled: config?.antiphishing_enabled || false,
-                    action: 'delete',
-                    useDatabase: true
+                    enabled: !!(config?.anti_phishing_enabled || config?.antiphishing_enabled),
+                    action: config?.phishing_action || 'delete',
+                    useDatabase: true,
+                    databaseManaged: true
                 },
                 antiNuke: {
                     enabled: config?.antinuke_enabled || false,
@@ -10616,9 +10682,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveSecuritySettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Guild not found' });
             }
 
             const settings = req.body;
@@ -10628,37 +10694,66 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(400).json({ error: 'Invalid settings format' });
             }
 
-            // Ensure guild config exists
-            await this.bot.database.getGuildConfig(guild.id);
-
             // Validate numeric limits
             const roleLimit = this.validateLimit(settings.antiNuke?.roleLimit || 3, 50);
             const channelLimit = this.validateLimit(settings.antiNuke?.channelLimit || 3, 50);
             const banLimit = this.validateLimit(settings.antiNuke?.banLimit || 3, 50);
 
-            await this.bot.database.run(`
-                UPDATE guild_configs SET
-                    antiraid_enabled = ?,
-                    antispam_enabled = ?,
-                    antiphishing_enabled = ?,
-                    antinuke_enabled = ?,
-                    antinuke_role_limit = ?,
-                    antinuke_channel_limit = ?,
-                    antinuke_ban_limit = ?,
-                    alert_channel = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE guild_id = ?
-            `, [
-                settings.antiRaid?.enabled ? 1 : 0,
-                settings.antiSpam?.enabled ? 1 : 0,
-                settings.antiPhishing?.enabled ? 1 : 0,
-                settings.antiNuke?.enabled ? 1 : 0,
-                roleLimit,
-                channelLimit,
-                banLimit,
-                this.sanitizeString(settings.antiRaid?.alertChannel || '', 20),
-                guild.id
-            ]);
+            const raidAction = String(settings.antiRaid?.action || 'quarantine');
+            const spamAction = String(settings.antiSpam?.punishment || 'timeout');
+            const phishingAction = String(settings.antiPhishing?.action || 'delete');
+            if (!['alert', 'alert_only', 'verify', 'quarantine', 'kick', 'ban', 'lockdown'].includes(raidAction)) {
+                return res.status(400).json({ error: 'Choose a valid raid action.' });
+            }
+            if (!['delete', 'warn', 'timeout', 'kick', 'ban'].includes(spamAction)) {
+                return res.status(400).json({ error: 'Choose a valid spam action.' });
+            }
+            if (!['delete', 'timeout', 'kick', 'ban'].includes(phishingAction)) {
+                return res.status(400).json({ error: 'Choose a valid phishing action.' });
+            }
+
+            const updates = {
+                anti_raid_enabled: !!settings.antiRaid?.enabled,
+                raid_join_threshold: this.validateLimit(settings.antiRaid?.joinThreshold || 10, 100),
+                raid_threshold: this.validateLimit(settings.antiRaid?.joinThreshold || 10, 100),
+                raid_action: raidAction === 'alert' ? 'alert_only' : raidAction,
+                alert_channel: this.sanitizeString(settings.antiRaid?.alertChannel || '', 20) || null,
+                anti_spam_enabled: !!settings.antiSpam?.enabled,
+                antispam_flood_messages: this.validateLimit(settings.antiSpam?.messageLimit || 5, 100),
+                antispam_flood_seconds: this.validateLimit(settings.antiSpam?.timeWindow || 10, 300),
+                spam_threshold: this.validateLimit(settings.antiSpam?.messageLimit || 5, 100),
+                spam_action: spamAction,
+                anti_phishing_enabled: !!settings.antiPhishing?.enabled,
+                phishing_action: phishingAction,
+                antinuke_enabled: !!settings.antiNuke?.enabled,
+                antinuke_role_limit: roleLimit,
+                antinuke_channel_limit: channelLimit,
+                antinuke_ban_limit: banLimit
+            };
+
+            const referenceCheck = await this._validateGuildConfigReferences(guild, updates);
+            if (referenceCheck.errors.length > 0) {
+                return res.status(400).json({ error: referenceCheck.errors[0], errors: referenceCheck.errors });
+            }
+
+            const tierCheck = await enforceTierLimits(this.bot, guild.id, updates);
+            if (tierCheck.blocked.length > 0) {
+                return res.status(403).json({
+                    error: 'One or more settings require an upgraded plan for this server.',
+                    blocked: tierCheck.blocked,
+                    currentTier: tierCheck.tier,
+                    requiredTier: tierCheck.requiredTier,
+                    code: 'TIER_LIMIT_EXCEEDED'
+                });
+            }
+
+            await this.bot.database.getGuildConfig(guild.id);
+            const saved = this.bot.configService
+                ? await this.bot.configService.update(guild.id, updates, this.getRequestUserId(req) || 'dashboard')
+                : { success: true, config: await this.bot.database.updateGuildConfig(guild.id, updates) };
+            if (!saved.success) {
+                return res.status(400).json({ error: saved.errors?.[0] || 'Failed to validate settings', errors: saved.errors || [] });
+            }
             
             // Broadcast settings update via WebSocket
             if (this.wss) {
@@ -10678,13 +10773,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 });
             }
 
-            // Invalidate config cache
-            try {
-                if (this.bot.configService?.cache) this.bot.configService.cache.delete(guild.id);
-            } catch (e) { /* ignore */ }
-
             this.bot.logger.info(`Security settings updated for guild ${guild.id}`);
-            res.json({ success: true, message: 'Settings saved successfully' });
+            res.json({ success: true, message: 'Security settings saved.', warnings: referenceCheck.warnings });
         } catch (error) {
             this.bot.logger.error('Error saving security settings:', error);
             res.status(500).json({ error: 'Failed to save settings' });
@@ -10696,24 +10786,35 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // =====================================================
     async getAntiPhishingSettings(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            if (!guild) return res.json({});
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
 
             const config = await this.bot.database.get('SELECT * FROM guild_configs WHERE guild_id = ?', [guild.id]);
+            const plan = await this.bot.getGuildPlan(guild.id);
+            const tier = String(plan?.effectivePlan || plan?.plan || 'free').toLowerCase();
+            const entitled = Boolean(plan?.is_active && ['pro', 'enterprise'].includes(tier));
+            const legacyActions = {
+                delete_warn: 'warn',
+                delete_timeout: 'timeout',
+                delete_kick: 'kick',
+                delete_ban: 'ban'
+            };
+            const storedAction = String(config?.phishing_action || 'delete').toLowerCase();
 
             res.json({
                 enabled: !!(config?.antiphishing_enabled || config?.anti_phishing_enabled),
-                actionType: config?.phishing_action || 'delete',
-                logDetections: !!(config?.phishing_log_all ?? true),
-                useDatabase: true,
-                detectNitroScams: true,
+                runtimeEnabled: entitled && !!(config?.antiphishing_enabled || config?.anti_phishing_enabled),
+                actionType: legacyActions[storedAction] || storedAction,
                 blockShorteners: !!(config?.phishing_block_shorteners),
                 blockIpLinks: !!(config?.phishing_block_ip_links),
                 whitelistedDomains: this.safeJsonParse(config?.phishing_whitelist_domains, []),
                 blacklistedDomains: this.safeJsonParse(config?.phishing_blacklist_domains, []),
-                dmUser: !!(config?.phishing_dm_user ?? true),
-                sensitivity: config?.phishing_sensitivity || 'medium'
+                whitelistedChannels: this.safeJsonParse(config?.phishing_ignored_channels, []),
+                entitlement: {
+                    tier,
+                    active: entitled,
+                    requiredTier: 'pro'
+                }
             });
         } catch (error) {
             this.bot.logger?.error('Error getting anti-phishing settings:', error);
@@ -10723,12 +10824,22 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveAntiPhishingSettings(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            if (!guild) return res.status(400).json({ error: 'No guild found' });
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
 
             const s = req.body;
-            if (!s || typeof s !== 'object') return res.status(400).json({ error: 'Invalid settings' });
+            if (!s || typeof s !== 'object' || Array.isArray(s)) {
+                return res.status(400).json({ error: 'Invalid settings' });
+            }
+
+            const supported = new Set([
+                'enabled', 'actionType', 'blockShorteners', 'blockIpLinks',
+                'whitelistedDomains', 'blacklistedDomains', 'whitelistedChannels'
+            ]);
+            const unsupported = Object.keys(s).filter(key => !supported.has(key));
+            if (unsupported.length > 0) {
+                return res.status(400).json({ error: `Unsupported anti-phishing setting: ${unsupported[0]}` });
+            }
 
             const normalizeListEntry = (value) => {
                 let raw = String(value || '').trim().toLowerCase();
@@ -10738,104 +10849,154 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 try {
                     const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`;
                     const parsed = new URL(withScheme);
-                    return (parsed.hostname || raw).replace(/^www\./, '');
+                    const hostname = (parsed.hostname || '').replace(/^www\./, '').replace(/\.$/, '');
+                    if (!hostname || hostname.length > 253 || !/^[a-z0-9.-]+$/.test(hostname)) return null;
+                    return hostname;
                 } catch (_) {
-                    return raw.replace(/^www\./, '').split('/')[0].split(':')[0] || null;
+                    return null;
                 }
             };
 
             const normalizeDomainList = (value) => {
-                const input = Array.isArray(value) ? value : [];
-                return [...new Set(input.map(normalizeListEntry).filter(Boolean))];
+                if (!Array.isArray(value)) return null;
+                if (value.length > 200) throw new Error('Domain lists cannot contain more than 200 entries');
+                const normalized = value.map(normalizeListEntry);
+                if (normalized.some(domain => !domain)) throw new Error('Domain lists contain an invalid hostname');
+                return [...new Set(normalized)];
             };
 
-            const blacklistedDomains = normalizeDomainList(s.blacklistedDomains);
-            const whitelistedDomains = normalizeDomainList(s.whitelistedDomains);
-            const beforeConfig = await this.bot.database.get('SELECT * FROM guild_configs WHERE guild_id = ?', [guild.id]).catch(() => ({}));
+            const normalizeChannelList = (value) => {
+                if (!Array.isArray(value)) return null;
+                if (value.length > 100) throw new Error('Channel allowlist cannot contain more than 100 channels');
 
-            // Build updates only for columns that exist
-            const updates = {
-                antiphishing_enabled: s.enabled ? 1 : 0,
-                anti_phishing_enabled: s.enabled ? 1 : 0,
-                phishing_action: s.actionType || 'delete',
-                phishing_log_all: s.logDetections ? 1 : 0,
-                phishing_dm_user: s.dmUser ? 1 : 0,
-                phishing_sensitivity: s.sensitivity || 'medium',
-                phishing_block_shorteners: s.blockShorteners ? 1 : 0,
-                phishing_block_ip_links: s.blockIpLinks ? 1 : 0,
-                phishing_blacklist_domains: JSON.stringify(blacklistedDomains),
-                phishing_whitelist_domains: JSON.stringify(whitelistedDomains),
-                antilinks_phishing_domains: JSON.stringify(blacklistedDomains)
-            };
-
-            // Check which columns exist to avoid errors
-            let existingColumns;
-            try {
-                const tableInfo = await this.bot.database.all('PRAGMA table_info(guild_configs)');
-                existingColumns = new Set(tableInfo.map(col => col.name));
-            } catch (e) { existingColumns = null; }
-
-            const validUpdates = {};
-            for (const [k, v] of Object.entries(updates)) {
-                if (!existingColumns || existingColumns.has(k)) validUpdates[k] = v;
-            }
-
-            if (Object.keys(validUpdates).length > 0) {
-                await this.bot.database.run('INSERT OR IGNORE INTO guild_configs (guild_id) VALUES (?)', [guild.id]).catch(() => {});
-                const setClauses = Object.keys(validUpdates).map(key => `${key} = ?`).join(', ');
-                const vals = [...Object.values(validUpdates), guild.id];
-                await this.bot.database.run(`UPDATE guild_configs SET ${setClauses}, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`, vals);
-            }
-
-            // Invalidate config cache so bot respects the new enabled/disabled state immediately
-            try {
-                if (this.bot.configService?.cache) this.bot.configService.cache.delete(guild.id);
-            } catch (e) { /* ignore */ }
-
-            // Invalidate the antilinks guild domain cache so changes apply immediately
-            try {
-                if (this.bot.antiMaliciousLinks?.guildDomainCache) {
-                    this.bot.antiMaliciousLinks.guildDomainCache.delete(guild.id);
+                const ids = [...new Set(value.map(id => String(id || '').trim()))];
+                if (ids.some(id => !/^\d{17,20}$/.test(id))) {
+                    throw new Error('Channel allowlist contains an invalid channel ID');
                 }
-            } catch (e) { /* ignore */ }
-
-            try {
-                if (this.bot.linkAnalyzer?.analysisCache?.clear) this.bot.linkAnalyzer.analysisCache.clear();
-            } catch (e) { /* ignore */ }
-
-            try {
-                if (typeof this.bot.emitSettingChange === 'function') {
-                    const changedBy = req.user?.discordId || req.user?.id || req.user?.userId || 'Dashboard';
-                    const emitKeys = [
-                        'anti_phishing_enabled',
-                        'phishing_action',
-                        'phishing_log_all',
-                        'phishing_dm_user',
-                        'phishing_sensitivity',
-                        'phishing_block_shorteners',
-                        'phishing_block_ip_links',
-                        'phishing_blacklist_domains',
-                        'phishing_whitelist_domains'
-                    ];
-
-                    for (const key of emitKeys) {
-                        if (!Object.prototype.hasOwnProperty.call(validUpdates, key)) continue;
-                        const oldValue = beforeConfig?.[key];
-                        const newValue = validUpdates[key];
-                        if (String(oldValue ?? '') !== String(newValue ?? '')) {
-                            await this.bot.emitSettingChange(guild.id, changedBy, key, newValue, oldValue, 'security');
-                        }
+                for (const id of ids) {
+                    const channel = guild.channels.cache.get(id);
+                    if (!channel || !channel.isTextBased?.()) {
+                        throw new Error('Every allowlisted channel must belong to this server and support messages');
                     }
                 }
-            } catch (e) {
-                this.bot.logger?.warn && this.bot.logger.warn('emitSettingChange failed in saveAntiPhishingSettings:', e?.message || e);
+                return ids;
+            };
+
+            const updates = {};
+            if (Object.hasOwn(s, 'enabled')) updates.anti_phishing_enabled = !!s.enabled;
+            if (Object.hasOwn(s, 'actionType')) {
+                const actionMap = {
+                    delete_warn: 'warn', delete_timeout: 'timeout',
+                    delete_kick: 'kick', delete_ban: 'ban'
+                };
+                const action = actionMap[s.actionType] || String(s.actionType || '').toLowerCase();
+                if (!['delete', 'warn', 'timeout', 'kick', 'ban'].includes(action)) {
+                    return res.status(400).json({ error: 'Choose a valid anti-phishing action' });
+                }
+                updates.phishing_action = action;
+            }
+            if (Object.hasOwn(s, 'blockShorteners')) updates.phishing_block_shorteners = !!s.blockShorteners;
+            if (Object.hasOwn(s, 'blockIpLinks')) updates.phishing_block_ip_links = !!s.blockIpLinks;
+
+            const whitelistedDomains = Object.hasOwn(s, 'whitelistedDomains')
+                ? normalizeDomainList(s.whitelistedDomains)
+                : null;
+            const blacklistedDomains = Object.hasOwn(s, 'blacklistedDomains')
+                ? normalizeDomainList(s.blacklistedDomains)
+                : null;
+            const whitelistedChannels = Object.hasOwn(s, 'whitelistedChannels')
+                ? normalizeChannelList(s.whitelistedChannels)
+                : null;
+            if (whitelistedDomains) updates.phishing_whitelist_domains = whitelistedDomains;
+            if (blacklistedDomains) updates.phishing_blacklist_domains = blacklistedDomains;
+            if (whitelistedChannels) updates.phishing_ignored_channels = whitelistedChannels;
+
+            if (whitelistedDomains && blacklistedDomains) {
+                const overlap = whitelistedDomains.find(domain => blacklistedDomains.includes(domain));
+                if (overlap) return res.status(400).json({ error: `${overlap} cannot be both allowed and blocked` });
+            }
+            if (Object.keys(updates).length === 0) {
+                return res.status(400).json({ error: 'No anti-phishing settings provided' });
             }
 
+            // The page is tier-gated before this handler, but keep the check here
+            // so a future route change cannot persist a configuration the message
+            // pipeline will deliberately mask off at runtime.
+            const tierCheck = await enforceTierLimits(this.bot, guild.id, updates);
+            if (tierCheck.blocked.length > 0) {
+                return res.status(403).json({
+                    error: 'Anti-Phishing requires an active Pro or Enterprise plan for this server.',
+                    code: 'TIER_LIMIT_EXCEEDED',
+                    currentTier: tierCheck.tier,
+                    requiredTier: tierCheck.requiredTier || 'pro',
+                    blocked: tierCheck.blocked
+                });
+            }
+
+            const before = await this.bot.database.getGuildConfig(guild.id);
+
+            const result = this.bot.configService
+                ? await this.bot.configService.update(guild.id, updates, this.getRequestUserId(req) || 'dashboard')
+                : { success: true, ...(await this.bot.database.updateGuildConfig(guild.id, updates)) };
+            if (!result.success) {
+                return res.status(400).json({
+                    error: result.errors?.[0] || 'Failed to validate anti-phishing settings',
+                    errors: result.errors || [],
+                    blocked: result.blocked || []
+                });
+            }
+
+            this.bot.linkAnalyzer?.analysisCache?.clear?.();
+
+            const summarize = (config) => ({
+                enabled: !!(config?.anti_phishing_enabled || config?.antiphishing_enabled),
+                action: config?.phishing_action || 'delete',
+                blockShorteners: !!config?.phishing_block_shorteners,
+                blockIpLinks: !!config?.phishing_block_ip_links,
+                whitelistEntries: this.safeJsonParse(config?.phishing_whitelist_domains, []).length,
+                blacklistEntries: this.safeJsonParse(config?.phishing_blacklist_domains, []).length,
+                whitelistedChannels: this.safeJsonParse(config?.phishing_ignored_channels, []).length
+            });
+            const after = result.config || await this.bot.database.getGuildConfig(guild.id);
+            const actorId = this.getRequestUserId(req) || 'dashboard';
+
+            // Persist an audit record regardless of Discord log-channel availability.
+            await this.bot.database.insertAuditLog?.({
+                guild_id: guild.id,
+                event_type: 'anti_phishing_settings_updated',
+                event_category: 'configuration',
+                executor_id: actorId,
+                executor_tag: req.user?.username || 'Dashboard',
+                target_type: 'security_module',
+                target_id: 'anti_phishing',
+                target_name: 'Anti-Phishing',
+                changes: { before: summarize(before), after: summarize(after) },
+                reason: 'Anti-Phishing settings updated from dashboard'
+            });
+
+            // Send a concise server log without exposing the user-maintained domain list.
+            const logDispatched = await this.bot.discordLogger?.logDashboard?.(guild, {
+                event: 'anti_phishing_settings_updated',
+                title: 'Anti-Phishing Settings Updated',
+                adminId: actorId,
+                setting: 'Anti-Phishing',
+                before: summarize(before),
+                after: summarize(after),
+                source: 'Anti-Phishing dashboard'
+            }).catch(() => false);
+
             this.bot.logger?.info(`Anti-phishing settings updated for guild ${guild.id}`);
-            res.json({ success: true, message: 'Settings saved successfully' });
+            res.json({
+                success: true,
+                message: 'Anti-phishing settings saved and applied.',
+                runtimeEnabled: !!after?.anti_phishing_enabled,
+                auditRecorded: true,
+                logDispatched: !!logDispatched
+            });
         } catch (error) {
             this.bot.logger?.error('Error saving anti-phishing settings:', error);
-            res.status(500).json({ error: 'Failed to save settings' });
+            const validationError = /Domain lists/.test(error.message || '');
+            res.status(validationError ? 400 : 500).json({ error: validationError ? error.message : 'Failed to save settings' });
         }
     }
 
@@ -10844,21 +11005,21 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // =====================================================
     async getAntiNukeSettings(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            if (!guild) return res.json({});
+            const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+            const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable' });
 
-            const config = await this.bot.database.get('SELECT * FROM guild_configs WHERE guild_id = ?', [guild.id]);
+            const config = await this.bot.database.getGuildConfig(guild.id);
 
             res.json({
                 enabled: !!(config?.antinuke_enabled),
-                actionLimit: config?.antinuke_limit || config?.antinuke_role_limit || 5,
-                detectionWindow: config?.antinuke_window || 10,
+                actionLimit: config?.antinuke_role_limit ?? config?.antinuke_limit ?? 3,
+                detectionWindow: config?.antinuke_window ?? 10,
                 punishmentType: config?.antinuke_punishment || 'kick',
                 protections: this.safeJsonParse(config?.antinuke_protections, {
                     channel_delete: true, channel_create: true,
                     role_delete: true, role_create: true,
-                    ban: true, kick: true, webhook: true, emoji: true
+                    ban: true, kick: true, webhook: true
                 }),
                 whitelistedRoles: this.safeJsonParse(config?.antinuke_whitelist, []),
                 roleLimit: config?.antinuke_role_limit || 3,
@@ -10873,71 +11034,100 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveAntiNukeSettings(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            if (!guild) return res.status(400).json({ error: 'No guild found' });
+            const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+            const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable' });
 
             const s = req.body;
             if (!s || typeof s !== 'object') return res.status(400).json({ error: 'Invalid settings' });
 
-            const roleLimit = this.validateLimit(s.actionLimit || s.roleLimit || 3, 50);
-            const channelLimit = this.validateLimit(s.channelLimit || s.actionLimit || 3, 50);
-            const banLimit = this.validateLimit(s.banLimit || s.actionLimit || 3, 50);
+            const parseInteger = (value, label, min, max) => {
+                const parsed = Number(value);
+                if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+                    throw new TypeError(`${label} must be a whole number from ${min} to ${max}`);
+                }
+                return parsed;
+            };
+
+            const actionLimit = parseInteger(s.actionLimit ?? 3, 'Action limit', 1, 50);
+            const roleLimit = parseInteger(s.roleLimit ?? actionLimit, 'Role action limit', 1, 50);
+            const channelLimit = parseInteger(s.channelLimit ?? actionLimit, 'Channel action limit', 1, 50);
+            const banLimit = parseInteger(s.banLimit ?? actionLimit, 'Member action limit', 1, 50);
+            const detectionWindow = parseInteger(s.detectionWindow ?? 10, 'Detection window', 5, 120);
+            const punishmentType = String(s.punishmentType || 'kick');
+            const allowedPunishments = new Set(['kick', 'ban', 'remove_roles', 'timeout']);
+            if (!allowedPunishments.has(punishmentType)) {
+                return res.status(400).json({ error: 'Choose a supported anti-nuke response' });
+            }
+
+            const protectionKeys = [
+                'channel_delete', 'channel_create', 'role_delete', 'role_create',
+                'ban', 'kick', 'webhook'
+            ];
+            const submittedProtections = s.protections && typeof s.protections === 'object' && !Array.isArray(s.protections)
+                ? s.protections
+                : {};
+            const protections = Object.fromEntries(
+                protectionKeys.map(key => [key, submittedProtections[key] !== false])
+            );
+
+            if (!Array.isArray(s.whitelistedRoles || [])) {
+                return res.status(400).json({ error: 'Whitelisted roles must be a list' });
+            }
+            const whitelistedRoles = [...new Set((s.whitelistedRoles || []).map(String))];
+            if (whitelistedRoles.length > 50) {
+                return res.status(400).json({ error: 'Choose no more than 50 exempt roles' });
+            }
+            const invalidRole = whitelistedRoles.find(roleId => roleId === guild.id || !guild.roles.cache.has(roleId));
+            if (invalidRole) {
+                return res.status(400).json({ error: 'One or more exempt roles do not belong to the selected server' });
+            }
 
             const updates = {
-                antinuke_enabled: s.enabled ? 1 : 0,
+                antinuke_enabled: s.enabled === true,
                 antinuke_role_limit: roleLimit,
                 antinuke_channel_limit: channelLimit,
                 antinuke_ban_limit: banLimit,
-                antinuke_limit: s.actionLimit || 5,
-                antinuke_window: s.detectionWindow || 10,
-                antinuke_punishment: s.punishmentType || 'kick',
-                antinuke_protections: JSON.stringify(s.protections || {}),
-                antinuke_whitelist: JSON.stringify(s.whitelistedRoles || [])
+                antinuke_window: detectionWindow,
+                antinuke_punishment: punishmentType,
+                antinuke_protections: protections,
+                antinuke_whitelist: whitelistedRoles
             };
 
-            // Check which columns exist
-            let existingColumns;
-            try {
-                const tableInfo = await this.bot.database.all('PRAGMA table_info(guild_configs)');
-                existingColumns = new Set(tableInfo.map(col => col.name));
-            } catch (e) { existingColumns = null; }
-
-            const validUpdates = {};
-            for (const [k, v] of Object.entries(updates)) {
-                if (!existingColumns || existingColumns.has(k)) validUpdates[k] = v;
+            const result = this.bot.configService
+                ? await this.bot.configService.update(guild.id, updates, this.getRequestUserId(req) || 'dashboard')
+                : {
+                    success: true,
+                    ...(await this.bot.database.updateGuildConfig(guild.id, {
+                        ...updates,
+                        antinuke_protections: JSON.stringify(protections),
+                        antinuke_whitelist: JSON.stringify(whitelistedRoles)
+                    }))
+                };
+            if (!result.success) {
+                return res.status(result.requiredTier ? 403 : 400).json({
+                    error: result.errors?.[0] || 'Anti-nuke settings could not be saved',
+                    errors: result.errors || [],
+                    blocked: result.blocked || [],
+                    requiredTier: result.requiredTier || null
+                });
             }
-
-            if (Object.keys(validUpdates).length > 0) {
-                const setClauses = Object.keys(validUpdates).map(key => `${key} = ?`).join(', ');
-                const vals = [...Object.values(validUpdates), guild.id];
-                await this.bot.database.run(`UPDATE guild_configs SET ${setClauses}, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`, vals);
-            }
-
-            // Invalidate ALL config caches (database cache + configService cache)
-            try {
-                // Primary: invalidate the database's own config cache
-                if (typeof this.bot.database?.invalidateConfigCache === 'function') {
-                    this.bot.database.invalidateConfigCache(guild.id);
-                }
-                // Secondary: invalidate configService cache if it exists
-                if (this.bot.configService?.cache) {
-                    this.bot.configService.cache.delete(guild.id);
-                }
-            } catch (e) { /* ignore */ }
 
             // Live-update the AntiNuke module so it picks up the new enabled state immediately
             try {
                 if (this.bot.antiNuke && typeof this.bot.antiNuke.onSettingsChanged === 'function') {
-                    this.bot.antiNuke.onSettingsChanged(guild.id, validUpdates);
+                    this.bot.antiNuke.onSettingsChanged(guild.id, updates);
                 }
             } catch (e) { /* ignore */ }
 
             this.bot.logger?.info(`Anti-nuke settings updated for guild ${guild.id}`);
-            res.json({ success: true, message: 'Settings saved successfully' });
+            res.json({ success: true, message: 'Anti-nuke settings saved and applied.' });
         } catch (error) {
             this.bot.logger?.error('Error saving anti-nuke settings:', error);
-            res.status(500).json({ error: 'Failed to save settings' });
+            const validationError = error instanceof TypeError;
+            res.status(validationError ? 400 : 500).json({
+                error: validationError ? error.message : 'Failed to save anti-nuke settings'
+            });
         }
     }
 
@@ -10946,9 +11136,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // =====================================================
     async getNotificationSettings(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            if (!guild) return res.json({});
+            if (this.bot.discordLogger && typeof this.bot.discordLogger.getSettings === 'function') {
+                const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+                const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+                if (!guild) return res.status(404).json({ error: 'Server not found' });
+
+                const settings = await this.bot.discordLogger.getSettings(guild.id, true);
+                return res.json(publicNotificationSettings(settings));
+            }
+
+            const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+            const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable' });
 
             const config = await this.bot.database.get('SELECT * FROM guild_configs WHERE guild_id = ?', [guild.id]);
             const custom = await this.bot.database.get('SELECT * FROM guild_customization WHERE guild_id = ?', [guild.id]);
@@ -10992,12 +11191,19 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 server_changes_channel: notifSettings.server_changes_channel || '',
                 automod_log_channel: notifSettings.automod_log_channel || '',
 
+                // DarkLock platform announcements
+                global_announcement_channel_id: notifSettings.global_announcement_channel_id || '',
+                global_announcement_mode: ['all', 'critical', 'off'].includes(notifSettings.global_announcement_mode)
+                    ? notifSettings.global_announcement_mode
+                    : 'all',
+
                 // Premium: Granular Events
                 granular_events: notifSettings.granular_events || {},
 
                 // Premium: Webhooks
-                webhook_primary: notifSettings.webhook_primary || '',
-                webhook_secondary: notifSettings.webhook_secondary || '',
+                // Legacy integrations are intentionally never returned by this logging endpoint.
+                webhook_primary: '',
+                webhook_secondary: '',
 
                 // Premium: DM Notifications
                 dm_on_raid: !!(notifSettings.dm_on_raid ?? true),
@@ -11006,7 +11212,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 dm_on_settings: !!(notifSettings.dm_on_settings ?? false),
 
                 // Premium: Email Notifications
-                email_address: notifSettings.email_address || '',
+                email_address: '',
                 email_verified: !!(notifSettings.email_verified ?? false),
                 email_on_raid: !!(notifSettings.email_on_raid ?? true),
                 email_on_nuke: !!(notifSettings.email_on_nuke ?? true),
@@ -11043,9 +11249,125 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveNotificationSettings(req, res) {
         try {
-            const guildId = req.query.guildId || req.headers['x-guild-id'];
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
-            if (!guild) return res.status(400).json({ error: 'No guild found' });
+            if (
+                this.bot.discordLogger &&
+                this.bot.configService &&
+                typeof this.bot.discordLogger.getSettings === 'function'
+            ) {
+                const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+                const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+                if (!guild) return res.status(404).json({ error: 'Server not found' });
+                if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+                    return res.status(400).json({ error: 'Invalid settings payload' });
+                }
+
+                try {
+                    req.body = await normalizeNotificationInput(req.body, guild);
+                } catch (validationError) {
+                    return res.status(400).json({ error: validationError.message });
+                }
+
+                const booleanKeys = BOOLEAN_KEYS;
+                const channelKeys = CHANNEL_KEYS;
+
+                const style = String(req.body.logging_style || 'standard').toLowerCase();
+                if (!['compact', 'standard', 'detailed'].includes(style)) {
+                    return res.status(400).json({ error: 'Invalid logging style' });
+                }
+
+                const cleanChannels = {};
+                for (const key of channelKeys) {
+                    const value = String(req.body[key] || '').trim();
+                    if (!value) {
+                        cleanChannels[key] = '';
+                        continue;
+                    }
+                    if (!/^\d{17,20}$/.test(value)) {
+                        return res.status(400).json({ error: `${key} must be a Discord channel ID` });
+                    }
+                    let channel = guild.channels.cache.get(value) || null;
+                    if (!channel && guild.channels.fetch) channel = await guild.channels.fetch(value).catch(() => null);
+                    if (!channel?.isTextBased?.()) {
+                        return res.status(400).json({ error: `The selected channel for ${key} is unavailable or not text-based` });
+                    }
+                    cleanChannels[key] = value;
+                }
+
+                const currentRow = await this.bot.database.get(
+                    'SELECT notification_settings FROM guild_configs WHERE guild_id = ?', [guild.id]
+                ).catch(() => null);
+                let existing = {};
+                try { existing = currentRow?.notification_settings ? JSON.parse(currentRow.notification_settings) : {}; } catch (_) {}
+
+                const nextSettings = {
+                    ...existing,
+                    ...cleanChannels,
+                    logging_style: style,
+                    global_announcement_channel_id: req.body[ANNOUNCEMENT_CHANNEL_KEY] || '',
+                    global_announcement_mode: req.body.global_announcement_mode || 'all'
+                };
+                for (const key of booleanKeys) nextSettings[key] = req.body[key] === true;
+
+                const actorId = req.user?.discordId || req.user?.userId || req.user?.id || 'Dashboard';
+                const result = await this.bot.configService.update(guild.id, {
+                    notification_settings: nextSettings,
+                    log_channel_id: cleanChannels.log_channel_default || null,
+                    mod_log_channel: cleanChannels.log_channel_moderation || null,
+                    alert_channel: cleanChannels.log_channel_security || null
+                }, actorId);
+                if (!result.success) {
+                    return res.status(400).json({ error: result.errors?.join(', ') || 'Unable to save settings' });
+                }
+
+                await this.bot.database.run('INSERT OR IGNORE INTO guild_customization (guild_id) VALUES (?)', [guild.id]);
+                await this.bot.database.run(`UPDATE guild_customization SET
+                    mod_logging = ?, log_edits = ?, log_deletes = ?, log_members = ?,
+                    log_roles = ?, log_channels = ?, log_compact = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE guild_id = ?`, [
+                    nextSettings.log_moderation_enabled ? 1 : 0,
+                    nextSettings.log_message_enabled ? 1 : 0,
+                    nextSettings.log_message_enabled ? 1 : 0,
+                    nextSettings.log_member_enabled ? 1 : 0,
+                    nextSettings.log_audit_enabled ? 1 : 0,
+                    nextSettings.log_audit_enabled ? 1 : 0,
+                    nextSettings.logging_style === 'compact' ? 1 : 0,
+                    guild.id
+                ]);
+
+                this.bot.discordLogger.invalidateCache(guild.id);
+                this.bot.logger?.invalidateNotificationCache?.(guild.id);
+
+                const previous = await this.bot.discordLogger.getSettings(guild.id, true);
+                const changedKeys = [
+                    ...booleanKeys,
+                    'logging_style',
+                    ...channelKeys,
+                    ANNOUNCEMENT_CHANNEL_KEY,
+                    'global_announcement_mode'
+                ]
+                    .filter(key => String(existing[key] ?? '') !== String(nextSettings[key] ?? ''));
+                if (changedKeys.length && nextSettings.logging_enabled && nextSettings.log_dashboard_enabled) {
+                    this.bot.discordLogger.cancelQueuedDashboardChanges?.(guild.id, actorId, 'Dashboard');
+                    await this.bot.discordLogger.logDashboard(guild, {
+                        event: 'notification_settings_changed',
+                        admin: actorId === 'Dashboard' ? null : { id: String(actorId), username: req.user?.username },
+                        setting: `Notification settings (${changedKeys.length} changed)`,
+                        before: Object.fromEntries(changedKeys.map(key => [key, existing[key] ?? null])),
+                        after: Object.fromEntries(changedKeys.map(key => [key, nextSettings[key] ?? null])),
+                        source: 'Dashboard'
+                    }).catch(() => {});
+                }
+
+                return res.json({
+                    success: true,
+                    message: 'Notification settings saved',
+                    settings: publicNotificationSettings(previous)
+                });
+            }
+
+            const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+            const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+            if (!guild) return res.status(404).json({ error: 'Selected server is unavailable' });
 
             const s = req.body;
             if (!s || typeof s !== 'object') return res.status(400).json({ error: 'Invalid settings' });
@@ -11259,9 +11581,72 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         }
     }
 
+    async resetNotificationSettings(req, res) {
+        const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+        const current = guildId && this.bot.discordLogger?.getSettings
+            ? await this.bot.discordLogger.getSettings(String(guildId), true).catch(() => ({}))
+            : {};
+        req.body = {
+            logging_enabled: false,
+            logging_style: 'standard',
+            log_moderation_enabled: false,
+            log_security_enabled: false,
+            log_audit_enabled: false,
+            log_member_enabled: false,
+            log_message_enabled: false,
+            log_ticket_enabled: false,
+            log_dashboard_enabled: false,
+            log_invite_enabled: false,
+            log_webhook_enabled: false,
+            log_voice_enabled: false,
+            log_message_content_enabled: false,
+            log_channel_default: '',
+            log_channel_moderation: '',
+            log_channel_security: '',
+            log_channel_audit: '',
+            log_channel_member: '',
+            log_channel_message: '',
+            log_channel_ticket: '',
+            log_channel_dashboard: '',
+            log_channel_invite: '',
+            log_channel_webhook: '',
+            log_channel_voice: '',
+            // Reset means logging only; a server's platform-announcement
+            // channel and opt-out preference are independent controls.
+            global_announcement_channel_id: current.global_announcement_channel_id || '',
+            global_announcement_mode: current.global_announcement_mode || 'all'
+        };
+        return this.saveNotificationSettings(req, res);
+    }
+
+    async testNotificationLog(req, res) {
+        try {
+            const guildId = req.guildId || req.query.guildId || req.headers['x-guild-id'];
+            const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
+            if (!guild) return res.status(404).json({ error: 'Server not found' });
+            if (!this.bot.discordLogger) return res.status(503).json({ error: 'Logging service unavailable' });
+
+            const category = String(req.params.category || '').toLowerCase();
+            const allowed = new Set(['moderation', 'security', 'audit', 'member', 'message', 'ticket', 'dashboard', 'invite', 'webhook', 'voice']);
+            if (!allowed.has(category)) return res.status(400).json({ error: 'Unknown logging category' });
+
+            const sent = await this.bot.discordLogger.sendTestLog(guild, category);
+            if (!sent) {
+                return res.status(400).json({
+                    error: 'No usable channel is configured for this category. Check the channel and bot permissions.'
+                });
+            }
+            return res.json({ success: true, message: `${category} test log sent` });
+        } catch (error) {
+            this.bot.logger?.error('Error sending notification test log:', error);
+            return res.status(500).json({ error: 'Failed to send test log' });
+        }
+    }
+
     async verifyNotificationEmail(req, res) {
         try {
-            const { email, guildId } = req.body;
+            const { email } = req.body;
+            const guildId = req.guildId || req.body.guildId;
             if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
                 return res.status(400).json({ error: 'Invalid email address', message: 'Invalid email address' });
             }
@@ -11269,7 +11654,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const normalizedEmail = String(email).trim().toLowerCase();
 
             // Store pending verification token in DB
-            const guild = guildId ? this.bot.client.guilds.cache.get(guildId) : this.bot.client.guilds.cache.first();
+            const guild = guildId ? this.bot.client.guilds.cache.get(String(guildId)) : null;
             if (!guild) return res.status(400).json({ error: 'Guild not found' });
 
             await this.bot.database.run('INSERT OR IGNORE INTO guild_configs (guild_id) VALUES (?)', [guild.id]);
@@ -11486,7 +11871,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Guild-specific channels endpoint
     async getGuildChannels(req, res) {
         try {
-            const { guildId } = req.params;
+            const guildId = req.guildId;
             
             if (!guildId) {
                 return res.status(400).json({ error: 'Guild ID required' });
@@ -11494,13 +11879,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             const guild = this.bot.client.guilds.cache.get(guildId);
             if (!guild) {
-                return res.json([]);
+                return res.status(404).json({ error: 'Guild not found' });
             }
 
-            const channels = guild.channels.cache
-                .filter(c => c.type === 0 || c.type === 2) // Text and voice channels
-                .map(c => ({ id: c.id, name: c.name, type: c.type }))
-                .sort((a, b) => a.name.localeCompare(b.name));
+            const channels = this._channelSelectorData(guild);
 
             res.json(channels);
         } catch (error) {
@@ -11512,7 +11894,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Guild-specific roles endpoint
     async getGuildRoles(req, res) {
         try {
-            const { guildId } = req.params;
+            const guildId = req.guildId;
             
             if (!guildId) {
                 return res.status(400).json({ error: 'Guild ID required' });
@@ -11520,13 +11902,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             const guild = this.bot.client.guilds.cache.get(guildId);
             if (!guild) {
-                return res.json([]);
+                return res.status(404).json({ error: 'Guild not found' });
             }
 
-            const roles = guild.roles.cache
-                .filter(r => !r.managed && r.name !== '@everyone')
-                .map(r => ({ id: r.id, name: r.name, color: r.hexColor, position: r.position }))
-                .sort((a, b) => b.position - a.position);
+            const roles = await this._roleSelectorData(guild, req);
 
             res.json(roles);
         } catch (error) {
@@ -11538,18 +11917,27 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Guild-specific settings endpoint (GET)
     async getGuildSpecificSettings(req, res) {
         try {
-            const { guildId } = req.params;
+            const guildId = req.guildId;
             
             if (!guildId) {
                 return res.status(400).json({ error: 'Guild ID required' });
             }
 
-            const config = await this.bot.database.get(
-                'SELECT * FROM guild_configs WHERE guild_id = ?',
-                [guildId]
-            );
+            const storedConfig = this.bot.configService
+                ? await this.bot.configService.get(guildId)
+                : await this.bot.database.getGuildConfig(guildId);
 
-            res.json(config || {});
+            const config = { ...(storedConfig || {}) };
+            const guild = this.bot.client?.guilds?.cache?.get(guildId);
+            const modLogChannelId = String(config.mod_log_channel || '').trim();
+
+            // Do not feed a deleted or foreign optional log channel back into the
+            // moderation form. It will be cleared on the next successful save.
+            if (guild && modLogChannelId && !guild.channels.cache.has(modLogChannelId)) {
+                config.mod_log_channel = '';
+            }
+
+            res.json(config);
         } catch (error) {
             this.bot.logger.error('Error getting guild settings:', error);
             res.status(500).json({ error: 'Failed to get settings' });
@@ -11591,26 +11979,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     }
     async getTicketSettings(req, res) {
         try {
-            // Support guildId from query params, headers, or body
-            const guildId = req.query.guildId || req.headers['x-guild-id'] || req.body?.guildId;
-            let guild = null;
-            if (guildId) {
-                guild = this.bot?.client?.guilds?.cache?.get(guildId);
-            }
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                guild = this.getGuildFromRequest(req);
-            }
-            if (!guild) {
-                // Return empty settings instead of 500 when no guild found
-                return res.json({ settings: {
-                    enabled: false,
-                    panelChannelId: '', categoryId: '', logChannelId: '',
-                    staffRoleId: '', manageRoleId: '',
-                    welcomeMessage: 'Thank you for creating a ticket! A support team member will be with you shortly.',
-                    ticketCategories: ["General Support","Technical Issue","Billing","Report User","Other"],
-                    maxOpen: 1,
-                    autoClose: { enabled: false, hours: 48 }
-                }});
+                return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
             }
 
             // Ensure guild config exists
@@ -11625,19 +11996,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 config = null;
             }
 
-            // Also try to load guild channels and roles for frontend selects
-            let channels = [];
-            let roles = [];
-            try {
-                channels = guild.channels.cache
-                    .filter(ch => [0, 4].includes(ch.type))
-                    .map(ch => ({ id: ch.id, name: ch.name, type: ch.type }))
-                    .sort((a, b) => a.name.localeCompare(b.name));
-                roles = guild.roles.cache
-                    .filter(r => !r.managed && r.id !== guild.id)
-                    .map(r => ({ id: r.id, name: r.name, color: r.hexColor }))
-                    .sort((a, b) => b.position - a.position);
-            } catch (e) { /* ignore */ }
+            const channels = this._channelSelectorData(guild).filter(channel => [0, 4].includes(channel.type));
+            const roles = await this._roleSelectorData(guild, req);
 
             const settings = {
                 enabled: !!(config?.tickets_enabled),
@@ -11650,11 +12010,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 welcomeMessage: config?.ticket_welcome_message || 'Thank you for creating a ticket! A support team member will be with you shortly.',
                 ticketCategories: this.safeJsonParse(config?.ticket_categories, ["General Support","Technical Issue","Billing","Report User","Other"]),
                 maxOpen: config?.ticket_max_open || 1,
-                transcriptEnabled: !!(config?.ticket_transcript_enabled),
-                autoClose: {
-                    enabled: !!(config?.ticket_autoclose),
-                    hours: config?.ticket_autoclose_hours || 48
-                }
             };
 
             res.json({ settings, channels, roles });
@@ -11666,66 +12021,83 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveTicketSettings(req, res) {
         try {
-            // Support guildId from query params, headers, or body for consistency
-            const guildIdParam = req.query.guildId || req.headers['x-guild-id'] || req.body?.guildId;
-            let guild = null;
-            if (guildIdParam) guild = this.bot?.client?.guilds?.cache?.get(guildIdParam);
-            if (!guild) guild = this.getGuildFromRequest(req);
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
             }
 
             const settings = req.body;
             
             // Validate settings
-            if (!settings || typeof settings !== 'object') {
+            if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
                 return res.status(400).json({ error: 'Invalid settings format' });
             }
 
-            // Validate role IDs
-            const validateId = (id) => (typeof id === 'string' && /^\d{17,19}$/.test(id)) ? id : '';
-            
-            const ticketCategories = Array.isArray(settings.ticketCategories)
-                ? settings.ticketCategories.filter(cat => typeof cat === 'string').slice(0, 25).map(cat => this.sanitizeString(cat, 100))
-                : ["General Support","Technical Issue","Billing","Report User","Other"];
-
-            const welcomeMessage = this.sanitizeString(settings.welcomeMessage || 'Thank you for creating a ticket!', 2000);
-            const autoCloseHours = this.validateLimit(settings.autoClose?.hours || 48, 720);
-            const maxOpen = Math.min(Math.max(parseInt(settings.maxOpen) || 1, 1), 10);
-
-            await this.bot.database.run(`
-                UPDATE guild_configs SET
-                    tickets_enabled = ?,
-                    ticket_channel_id = ?,
-                    ticket_category_id = ?,
-                    ticket_staff_role = ?,
-                    ticket_manage_role = ?,
-                    ticket_log_channel = ?,
-                    ticket_welcome_message = ?,
-                    ticket_categories = ?,
-                    ticket_autoclose = ?,
-                    ticket_autoclose_hours = ?,
-                    ticket_max_open = ?
-                WHERE guild_id = ?
-            `, [
-                settings.enabled ? 1 : 0,
-                validateId(settings.panelChannelId || ''),
-                validateId(settings.categoryId || ''),
-                validateId(settings.staffRoleId || ''),
-                validateId(settings.manageRoleId || ''),
-                validateId(settings.logChannelId || ''),
-                welcomeMessage,
-                JSON.stringify(ticketCategories),
-                settings.autoClose?.enabled ? 1 : 0,
-                autoCloseHours,
-                maxOpen,
-                guild.id
+            const supported = new Set([
+                'enabled', 'panelChannelId', 'categoryId', 'staffRoleId',
+                'manageRoleId', 'logChannelId', 'welcomeMessage',
+                'ticketCategories', 'maxOpen', 'guildId'
             ]);
+            const unsupported = Object.keys(settings).filter(key => !supported.has(key));
+            if (unsupported.length > 0) {
+                return res.status(400).json({ error: `Unsupported ticket setting: ${unsupported[0]}` });
+            }
 
-            // Invalidate ConfigService cache so bot picks up changes immediately
-            try {
-                if (this.bot.configService?.cache) this.bot.configService.cache.delete(guild.id);
-            } catch (e) { /* ignore */ }
+            const fields = {};
+            const nullableId = value => String(value || '').trim() || null;
+            if (Object.hasOwn(settings, 'enabled')) fields.tickets_enabled = !!settings.enabled;
+            if (Object.hasOwn(settings, 'panelChannelId')) fields.ticket_channel_id = nullableId(settings.panelChannelId);
+            if (Object.hasOwn(settings, 'categoryId')) fields.ticket_category_id = nullableId(settings.categoryId);
+            if (Object.hasOwn(settings, 'staffRoleId')) fields.ticket_staff_role = nullableId(settings.staffRoleId);
+            if (Object.hasOwn(settings, 'manageRoleId')) fields.ticket_manage_role = nullableId(settings.manageRoleId);
+            if (Object.hasOwn(settings, 'logChannelId')) fields.ticket_log_channel = nullableId(settings.logChannelId);
+            if (Object.hasOwn(settings, 'welcomeMessage')) {
+                fields.ticket_welcome_message = this.sanitizeString(
+                    String(settings.welcomeMessage || '').trim() || 'Thank you for creating a ticket!',
+                    2000
+                );
+            }
+            if (Object.hasOwn(settings, 'ticketCategories')) {
+                if (!Array.isArray(settings.ticketCategories)) {
+                    return res.status(400).json({ error: 'Ticket categories must be a list' });
+                }
+                fields.ticket_categories = settings.ticketCategories
+                    .filter(category => typeof category === 'string')
+                    .slice(0, 25)
+                    .map(category => this.sanitizeString(category.trim(), 100))
+                    .filter(Boolean);
+            }
+            if (Object.hasOwn(settings, 'maxOpen')) {
+                const maxOpen = Number(settings.maxOpen);
+                if (!Number.isInteger(maxOpen) || maxOpen < 1 || maxOpen > 10) {
+                    return res.status(400).json({ error: 'Max open tickets must be between 1 and 10' });
+                }
+                fields.ticket_max_open = maxOpen;
+            }
+            if (fields.tickets_enabled && !fields.ticket_staff_role) {
+                const current = await this.bot.database.getGuildConfig(guild.id);
+                const effectiveStaffRole = Object.hasOwn(fields, 'ticket_staff_role')
+                    ? fields.ticket_staff_role
+                    : current?.ticket_staff_role;
+                if (!effectiveStaffRole) {
+                    return res.status(400).json({ error: 'Choose a staff role before enabling tickets' });
+                }
+            }
+            if (Object.keys(fields).length === 0) {
+                return res.status(400).json({ error: 'No ticket settings provided' });
+            }
+
+            const referenceCheck = await this._validateGuildConfigReferences(guild, fields);
+            if (referenceCheck.errors.length > 0) {
+                return res.status(400).json({ error: referenceCheck.errors[0], errors: referenceCheck.errors });
+            }
+
+            const saved = this.bot.configService
+                ? await this.bot.configService.update(guild.id, fields, this.getRequestUserId(req) || 'dashboard')
+                : { success: true, ...(await this.bot.database.updateGuildConfig(guild.id, fields)) };
+            if (!saved.success) {
+                return res.status(400).json({ error: saved.errors?.[0] || 'Failed to validate ticket settings' });
+            }
 
             // Single batch notification
             try {
@@ -11741,7 +12113,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             } catch (e) { this.bot.logger?.warn('Broadcast ticket settings failed:', e.message || e); }
 
             this.bot.logger.info(`Ticket settings updated for guild ${guild.id}`);
-            res.json({ success: true, message: 'Settings saved successfully' });
+            res.json({
+                success: true,
+                message: 'Ticket settings saved and applied.',
+                warnings: referenceCheck.warnings
+            });
         } catch (error) {
             this.bot.logger.error('Error saving ticket settings:', error);
             res.status(500).json({ error: 'Failed to save settings' });
@@ -11750,23 +12126,22 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getModerationSettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.json({ settings: {} });
+                return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
             }
 
-            const config = await this.bot.database.get(
-                'SELECT * FROM guild_configs WHERE guild_id = ?',
-                [guild.id]
-            );
+            const config = this.bot.configService
+                ? await this.bot.configService.get(guild.id)
+                : await this.bot.database.getGuildConfig(guild.id);
 
             const settings = {
                 enabled: true,
                 modLogChannel: config?.mod_log_channel || '',
                 autoModEnabled: config?.auto_mod_enabled || false,
-                dmOnWarn: config?.dm_on_warn || true,
-                dmOnKick: config?.dm_on_kick || true,
-                dmOnBan: config?.dm_on_ban || true,
+                dmOnWarn: config?.dm_on_warn !== false && config?.dm_on_warn !== 0,
+                dmOnKick: config?.dm_on_kick !== false && config?.dm_on_kick !== 0,
+                dmOnBan: config?.dm_on_ban !== false && config?.dm_on_ban !== 0,
                 maxWarnings: config?.max_warnings || 3,
                 warningAction: config?.warning_action || 'timeout'
             };
@@ -11780,48 +12155,60 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveModerationSettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Selected server is unavailable to DarkLock' });
             }
 
             const settings = req.body;
             
             // Validate settings
-            if (!settings || typeof settings !== 'object') {
+            if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
                 return res.status(400).json({ error: 'Invalid settings format' });
             }
 
-            // Validate warning action
-            const validActions = ['timeout', 'kick', 'ban', 'none'];
-            const warningAction = validActions.includes(settings.warningAction) ? settings.warningAction : 'timeout';
-            const maxWarnings = this.validateLimit(settings.maxWarnings || 3, 20);
-
-            await this.bot.database.run(`
-                UPDATE guild_configs SET
-                    mod_log_channel = ?,
-                    auto_mod_enabled = ?,
-                    dm_on_warn = ?,
-                    dm_on_kick = ?,
-                    dm_on_ban = ?,
-                    max_warnings = ?,
-                    warning_action = ?
-                WHERE guild_id = ?
-            `, [
-                this.sanitizeString(settings.modLogChannel || '', 20),
-                settings.autoModEnabled ? 1 : 0,
-                settings.dmOnWarn ? 1 : 0,
-                settings.dmOnKick ? 1 : 0,
-                settings.dmOnBan ? 1 : 0,
-                maxWarnings,
-                warningAction,
-                guild.id
+            const supported = new Set([
+                'modLogChannel', 'autoModEnabled', 'dmOnWarn', 'dmOnKick',
+                'dmOnBan', 'maxWarnings', 'warningAction', 'guildId'
             ]);
+            const unsupported = Object.keys(settings).filter(key => !supported.has(key));
+            if (unsupported.length > 0) {
+                return res.status(400).json({ error: `Unsupported moderation setting: ${unsupported[0]}` });
+            }
 
-            // Invalidate ConfigService cache so bot picks up changes immediately
-            try {
-                if (this.bot.configService?.cache) this.bot.configService.cache.delete(guild.id);
-            } catch (e) { /* ignore */ }
+            const fields = {};
+            if (Object.hasOwn(settings, 'modLogChannel')) fields.mod_log_channel = String(settings.modLogChannel || '').trim() || null;
+            if (Object.hasOwn(settings, 'autoModEnabled')) fields.auto_mod_enabled = !!settings.autoModEnabled;
+            if (Object.hasOwn(settings, 'dmOnWarn')) fields.dm_on_warn = !!settings.dmOnWarn;
+            if (Object.hasOwn(settings, 'dmOnKick')) fields.dm_on_kick = !!settings.dmOnKick;
+            if (Object.hasOwn(settings, 'dmOnBan')) fields.dm_on_ban = !!settings.dmOnBan;
+            if (Object.hasOwn(settings, 'maxWarnings')) {
+                const maxWarnings = Number(settings.maxWarnings);
+                if (!Number.isInteger(maxWarnings) || maxWarnings < 1 || maxWarnings > 20) {
+                    return res.status(400).json({ error: 'Maximum warnings must be between 1 and 20' });
+                }
+                fields.max_warnings = maxWarnings;
+            }
+            if (Object.hasOwn(settings, 'warningAction')) {
+                const warningAction = String(settings.warningAction);
+                if (!['timeout', 'kick', 'ban', 'none'].includes(warningAction)) {
+                    return res.status(400).json({ error: 'Choose a valid warning action' });
+                }
+                fields.warning_action = warningAction;
+            }
+            if (Object.keys(fields).length === 0) return res.status(400).json({ error: 'No moderation settings provided' });
+
+            const referenceCheck = await this._validateGuildConfigReferences(guild, fields);
+            if (referenceCheck.errors.length > 0) {
+                return res.status(400).json({ error: referenceCheck.errors[0], errors: referenceCheck.errors });
+            }
+
+            const saved = this.bot.configService
+                ? await this.bot.configService.update(guild.id, fields, this.getRequestUserId(req) || 'dashboard')
+                : { success: true, ...(await this.bot.database.updateGuildConfig(guild.id, fields)) };
+            if (!saved.success) {
+                return res.status(400).json({ error: saved.errors?.[0] || 'Failed to validate moderation settings' });
+            }
 
             // Single batch notification (not per-field)
             try {
@@ -11837,7 +12224,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             } catch (e) { this.bot.logger?.warn('Broadcast moderation settings failed:', e.message || e); }
 
             this.bot.logger.info(`Moderation settings updated for guild ${guild.id}`);
-            res.json({ success: true, message: 'Settings saved successfully' });
+            res.json({ success: true, message: 'Moderation settings saved and applied.', warnings: referenceCheck.warnings });
         } catch (error) {
             this.bot.logger.error('Error saving moderation settings:', error);
             res.status(500).json({ error: 'Failed to save settings' });
@@ -11846,22 +12233,21 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getFeatureSettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.json({ settings: {} });
+                return res.status(404).json({ error: 'Guild not found' });
             }
 
-            const config = await this.bot.database.get(
-                'SELECT * FROM guild_configs WHERE guild_id = ?',
-                [guild.id]
-            );
+            const config = this.bot.configService
+                ? await this.bot.configService.get(guild.id)
+                : await this.bot.database.getGuildConfig(guild.id);
 
             const settings = {
                 autoRole: {
                     enabled: config?.autorole_enabled || false
                 },
                 reactionRoles: {
-                    enabled: config?.reactionroles_enabled || false
+                    enabled: !!(config?.reactionroles_enabled || config?.reaction_roles_enabled)
                 },
                 welcomeMessages: {
                     enabled: config?.welcome_enabled || false,
@@ -11883,9 +12269,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveFeatureSettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Guild not found' });
             }
 
             const settings = req.body;
@@ -11895,51 +12281,53 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(400).json({ error: 'Invalid settings format' });
             }
 
-            // Sanitize strings
-            const welcomeMessage = this.sanitizeString(settings.welcomeMessages?.message || 'Welcome {user} to {server}!', 2000);
+            const fields = {};
+            if (settings.autoRole && typeof settings.autoRole === 'object') {
+                fields.autorole_enabled = !!settings.autoRole.enabled;
+            }
+            if (settings.reactionRoles && typeof settings.reactionRoles === 'object') {
+                fields.reactionroles_enabled = !!settings.reactionRoles.enabled;
+                fields.reaction_roles_enabled = !!settings.reactionRoles.enabled;
+            }
+            if (settings.welcomeMessages && typeof settings.welcomeMessages === 'object') {
+                fields.welcome_enabled = !!settings.welcomeMessages.enabled;
+                fields.welcome_channel = this.sanitizeString(settings.welcomeMessages.channel || '', 20) || null;
+                fields.welcome_message = this.sanitizeString(
+                    settings.welcomeMessages.message || 'Welcome {user} to {server}!',
+                    2000
+                );
+            }
+            if (settings.verification && typeof settings.verification === 'object') {
+                fields.verification_enabled = !!settings.verification.enabled;
+                fields.verification_role = this.sanitizeString(settings.verification.role || '', 20) || null;
+            }
 
-            await this.bot.database.run(`
-                UPDATE guild_configs SET
-                    autorole_enabled = ?,
-                    reactionroles_enabled = ?,
-                    welcome_enabled = ?,
-                    welcome_channel = ?,
-                    welcome_message = ?,
-                    verification_enabled = ?,
-                    verification_role = ?
-                WHERE guild_id = ?
-            `, [
-                settings.autoRole?.enabled ? 1 : 0,
-                settings.reactionRoles?.enabled ? 1 : 0,
-                settings.welcomeMessages?.enabled ? 1 : 0,
-                this.sanitizeString(settings.welcomeMessages?.channel || '', 20),
-                welcomeMessage,
-                settings.verification?.enabled ? 1 : 0,
-                this.sanitizeString(settings.verification?.role || '', 20),
-                guild.id
-            ]);
+            if (Object.keys(fields).length === 0) {
+                return res.status(400).json({ error: 'No supported feature settings were provided' });
+            }
 
-            // Read previous row for diffing & confirmations
-            const previous = await this.bot.database.get(
-                'SELECT autorole_enabled, reactionroles_enabled, welcome_enabled, welcome_channel, welcome_message, verification_enabled, verification_role FROM guild_configs WHERE guild_id = ?',
-                [guild.id]
-            );
+            const referenceCheck = await this._validateGuildConfigReferences(guild, fields);
+            if (referenceCheck.errors.length > 0) {
+                return res.status(400).json({ error: referenceCheck.errors[0], errors: referenceCheck.errors });
+            }
 
-            // Post-save: compute diffs, emit setting changes, send confirmation embeds and broadcast
-            const fields = {
-                autorole_enabled: settings.autoRole?.enabled ? 1 : 0,
-                reactionroles_enabled: settings.reactionRoles?.enabled ? 1 : 0,
-                welcome_enabled: settings.welcomeMessages?.enabled ? 1 : 0,
-                welcome_channel: this.sanitizeString(settings.welcomeMessages?.channel || '', 20),
-                welcome_message: welcomeMessage,
-                verification_enabled: settings.verification?.enabled ? 1 : 0,
-                verification_role: this.sanitizeString(settings.verification?.role || '', 20)
-            };
+            const tierCheck = await enforceTierLimits(this.bot, guild.id, fields);
+            if (tierCheck.blocked.length > 0) {
+                return res.status(403).json({
+                    error: 'One or more settings require an upgraded plan for this server.',
+                    blocked: tierCheck.blocked,
+                    currentTier: tierCheck.tier,
+                    requiredTier: tierCheck.requiredTier,
+                    code: 'TIER_LIMIT_EXCEEDED'
+                });
+            }
 
-            // Invalidate ConfigService cache so bot picks up changes immediately
-            try {
-                if (this.bot.configService?.cache) this.bot.configService.cache.delete(guild.id);
-            } catch (e) { /* ignore */ }
+            const saved = this.bot.configService
+                ? await this.bot.configService.update(guild.id, tierCheck.allowed, this.getRequestUserId(req) || 'dashboard')
+                : { success: true, config: await this.bot.database.updateGuildConfig(guild.id, tierCheck.allowed) };
+            if (!saved.success) {
+                return res.status(400).json({ error: saved.errors?.[0] || 'Failed to save feature settings' });
+            }
 
             // Single batch notification
             try {
@@ -11965,14 +12353,22 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // AI Settings handlers
     async getAISettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
-            if (!guild) return res.json({ settings: {} });
-            let settings = await this.bot.database.get('SELECT * FROM ai_settings WHERE guild_id = ?', [guild.id]);
-            if (!settings) {
-                await this.bot.database.run('INSERT INTO ai_settings (guild_id, enabled) VALUES (?, ?)', [guild.id, 0]);
-                settings = await this.bot.database.get('SELECT * FROM ai_settings WHERE guild_id = ?', [guild.id]);
-            }
-            res.json({ settings });
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
+            if (!guild) return res.status(404).json({ error: 'Guild not found' });
+            const details = await this.bot.database.get('SELECT * FROM ai_settings WHERE guild_id = ?', [guild.id]);
+            const config = this.bot.configService
+                ? await this.bot.configService.get(guild.id)
+                : await this.bot.database.getGuildConfig(guild.id);
+            res.json({
+                settings: {
+                    enabled: !!config?.ai_enabled,
+                    system_prompt: details?.system_prompt || 'You are an AI assistant for this Discord server.',
+                    model: details?.model || 'gpt-4o-mini',
+                    embedding_model: details?.embedding_model || 'text-embedding-3-small',
+                    rate_messages_per_minute: details?.rate_messages_per_minute || 5,
+                    rate_tokens_per_day: details?.rate_tokens_per_day || 50000
+                }
+            });
         } catch (error) {
             this.bot.logger.error('Error getting AI settings:', error);
             res.status(500).json({ error: 'Failed to get AI settings' });
@@ -11981,8 +12377,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveAISettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
-            if (!guild) return res.status(400).json({ error: 'No guild found' });
+            const guild = this.bot.client.guilds.cache.get(req.guildId);
+            if (!guild) return res.status(404).json({ error: 'Guild not found' });
             const body = req.body || {};
             // Sanitize
             const enabled = body.enabled ? 1 : 0;
@@ -11991,6 +12387,16 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const embedding_model = this.sanitizeString(body.embedding_model || 'text-embedding-3-small', 64);
             const rate_messages_per_minute = Math.min(100, Math.max(1, parseInt(body.rate_messages_per_minute || 5)));
             const rate_tokens_per_day = Math.min(1000000, Math.max(100, parseInt(body.rate_tokens_per_day || 50000)));
+
+            const oldConfig = this.bot.configService
+                ? await this.bot.configService.get(guild.id)
+                : await this.bot.database.getGuildConfig(guild.id);
+            const configResult = this.bot.configService
+                ? await this.bot.configService.update(guild.id, { ai_enabled: !!enabled }, this.getRequestUserId(req) || 'dashboard')
+                : { success: true, config: await this.bot.database.updateGuildConfig(guild.id, { ai_enabled: !!enabled }) };
+            if (!configResult.success) {
+                return res.status(400).json({ error: configResult.errors?.[0] || 'Failed to validate AI settings' });
+            }
 
             await this.bot.database.run(`
                 INSERT INTO ai_settings (guild_id, enabled, system_prompt, model, embedding_model, rate_messages_per_minute, rate_tokens_per_day)
@@ -12037,8 +12443,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Send confirmation embed to guild logs and broadcast to connected dashboards
             try {
-                const oldRow = await this.bot.database.get('SELECT enabled FROM ai_settings WHERE guild_id = ?', [guild.id]);
-                const oldVal = oldRow ? !!oldRow.enabled : undefined;
+                const oldVal = !!oldConfig?.ai_enabled;
                 if (this.bot.confirmationManager) {
                     await this.bot.confirmationManager.sendConfirmation(
                         guild.id,
@@ -12075,10 +12480,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getThemeSettings(req, res) {
         try {
-            const guildId = req.query.guildId;
-            if (!guildId) {
-                return res.status(400).json({ error: 'Guild ID required' });
-            }
+            const guildId = req.guildId;
 
             const themeData = await this.bot.database.get(
                 'SELECT dashboard_theme FROM guild_configs WHERE guild_id = ?',
@@ -12103,12 +12505,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveThemeSettings(req, res) {
         try {
-            const guildId = req.body.guildId;
+            const guildId = req.guildId;
             const theme = req.body.theme;
-
-            if (!guildId) {
-                return res.status(400).json({ error: 'Guild ID required' });
-            }
 
             if (!theme || typeof theme !== 'object') {
                 return res.status(400).json({ error: 'Invalid theme data' });
@@ -12148,17 +12546,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async uploadThemeImage(req, res) {
         try {
-            const { image, type, guildId } = req.body || {};
-            const userId = req.user?.userId;
+            const { image, type } = req.body || {};
+            const guildId = req.guildId;
+            const userId = this.getRequestUserId(req);
 
-            if (!image || !guildId || !userId) {
-                return res.status(400).json({ error: 'Image, guildId, and user required' });
-            }
-
-            // Require guild admin/manage permissions
-            const access = await this.checkGuildAccess(userId, guildId, true);
-            if (!access?.authorized) {
-                return res.status(403).json({ error: access?.error || 'Unauthorized' });
+            if (!image || !userId) {
+                return res.status(400).json({ error: 'Image and authenticated user required' });
             }
 
             const match = typeof image === 'string'
@@ -12208,24 +12601,22 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getXPSettings(req, res) {
         try {
-            const guildId = req.query.guildId;
-            if (!guildId) {
-                return res.status(400).json({ error: 'Guild ID required' });
+            const guildId = req.guildId;
+            if (!this.bot.xpDatabase?.getGuildSettings) {
+                return res.status(503).json({ error: 'XP settings are temporarily unavailable' });
             }
-
-            // Get XP settings from guild_configs table
-            const settings = await this.bot.database.get(
-                'SELECT xp_message, xp_voice, xp_cooldown, xp_levelup_channel, xp_levelup_message, xp_levelup_embed_color, xp_levelup_title, xp_levelup_show_xp, xp_levelup_show_messages FROM guild_configs WHERE guild_id = ?',
-                [guildId]
-            );
+            const settings = await this.bot.xpDatabase.getGuildSettings(guildId);
+            const min = Number(settings?.xp_per_message_min ?? 15);
+            const max = Number(settings?.xp_per_message_max ?? 25);
 
             res.json({
-                xp_message: settings?.xp_message || 20,
-                xp_voice: settings?.xp_voice || 10,
-                xp_cooldown: settings?.xp_cooldown || 60,
-                xp_levelup_channel: settings?.xp_levelup_channel || '',
-                xp_levelup_message: settings?.xp_levelup_message || 'Congratulations {user}! You\'ve reached **Level {level}**!',
-                xp_levelup_embed_color: settings?.xp_levelup_embed_color || '#00ff41',
+                xp_enabled: settings?.xp_enabled !== 0,
+                xp_message: Math.round((min + max) / 2),
+                xp_voice: null,
+                xp_cooldown: settings?.cooldown_seconds ?? 60,
+                xp_levelup_channel: settings?.level_up_channel_id || '',
+                xp_levelup_message: settings?.level_up_message || 'GG {user}, you just advanced to **Level {level}**!',
+                xp_levelup_embed_color: null,
                 xp_levelup_title: settings?.xp_levelup_title || 'Ã°Å¸Å½â€° Level Up!',
                 xp_levelup_show_xp: settings?.xp_levelup_show_xp !== 0,
                 xp_levelup_show_messages: settings?.xp_levelup_show_messages !== 0
@@ -12238,16 +12629,16 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveXPSettings(req, res) {
         try {
-            const guildId = req.query.guildId;
-            const { 
+            const guildId = req.guildId;
+            const body = req.body || {};
+            if (!this.bot.xpDatabase?.updateGuildSettings) {
+                return res.status(503).json({ error: 'XP settings are temporarily unavailable' });
+            }
+            const {
                 xp_message, xp_voice, xp_cooldown, xp_levelup_channel,
                 xp_levelup_message, xp_levelup_embed_color, xp_levelup_title,
                 xp_levelup_show_xp, xp_levelup_show_messages
-            } = req.body;
-
-            if (!guildId) {
-                return res.status(400).json({ error: 'Guild ID required' });
-            }
+            } = body;
 
             // Validate inputs
             const messageXp = Math.max(5, Math.min(100, parseInt(xp_message) || 20));
@@ -12260,28 +12651,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const showXP = xp_levelup_show_xp === true || xp_levelup_show_xp === 1 ? 1 : 0;
             const showMessages = xp_levelup_show_messages === true || xp_levelup_show_messages === 1 ? 1 : 0;
 
-            // Get current settings for audit log
-            const current = await this.bot.database.get(
-                'SELECT * FROM guild_configs WHERE guild_id = ?',
-                [guildId]
-            );
+            const guild = this.bot.client.guilds.cache.get(guildId);
+            if (levelupChannel && !guild?.channels.cache.has(levelupChannel)) {
+                return res.status(400).json({ error: 'Choose a channel from this server.' });
+            }
 
-            // Save XP settings to guild_configs table
-            await this.bot.database.run(`
-                INSERT INTO guild_configs (guild_id, xp_message, xp_voice, xp_cooldown, xp_levelup_channel, xp_levelup_message, xp_levelup_embed_color, xp_levelup_title, xp_levelup_show_xp, xp_levelup_show_messages)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    xp_message = excluded.xp_message,
-                    xp_voice = excluded.xp_voice,
-                    xp_cooldown = excluded.xp_cooldown,
-                    xp_levelup_channel = excluded.xp_levelup_channel,
-                    xp_levelup_message = excluded.xp_levelup_message,
-                    xp_levelup_embed_color = excluded.xp_levelup_embed_color,
-                    xp_levelup_title = excluded.xp_levelup_title,
-                    xp_levelup_show_xp = excluded.xp_levelup_show_xp,
-                    xp_levelup_show_messages = excluded.xp_levelup_show_messages,
-                    updated_at = CURRENT_TIMESTAMP
-            `, [guildId, messageXp, voiceXp, cooldown, levelupChannel, levelupMessage, embedColor, embedTitle, showXP, showMessages]);
+            const current = await this.bot.xpDatabase.getGuildSettings(guildId);
+            await this.bot.xpDatabase.updateGuildSettings(guildId, {
+                xp_enabled: body.xp_enabled === false ? 0 : 1,
+                xp_per_message_min: messageXp,
+                xp_per_message_max: messageXp,
+                cooldown_seconds: cooldown,
+                level_up_channel_id: levelupChannel || null,
+                level_up_message: levelupMessage
+            });
 
             // Insert audit log
             const userId = req.user?.id || 'Dashboard User';
@@ -12295,25 +12678,23 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                     target_type: 'xp_settings',
                     target_name: 'xp_configuration',
                     changes: {
-                        xp_message: { from: current?.xp_message, to: messageXp },
-                        xp_levelup_message: { from: current?.xp_levelup_message, to: levelupMessage },
-                        xp_levelup_embed_color: { from: current?.xp_levelup_embed_color, to: embedColor }
+                        xp_message: { from: current?.xp_per_message_min, to: messageXp },
+                        xp_cooldown: { from: current?.cooldown_seconds, to: cooldown },
+                        xp_levelup_channel: { from: current?.level_up_channel_id, to: levelupChannel || null }
                     },
-                    before_state: current ? {
-                        xp_message: current.xp_message,
-                        xp_levelup_message: current.xp_levelup_message
-                    } : null,
+                    before_state: current || null,
                     after_state: {
                         xp_message: messageXp,
-                        xp_levelup_message: levelupMessage,
-                        xp_levelup_embed_color: embedColor
+                        xp_cooldown: cooldown,
+                        xp_levelup_channel: levelupChannel || null,
+                        xp_levelup_message: levelupMessage
                     }
                 });
             } catch (auditErr) {
                 this.bot.logger?.warn && this.bot.logger.warn('Failed to insert audit log:', auditErr.message);
             }
 
-            this.bot.logger.info(`XP settings updated for guild ${guildId}: message=${messageXp}, voice=${voiceXp}, cooldown=${cooldown}`);
+            this.bot.logger.info(`XP settings updated for guild ${guildId}: message=${messageXp}, cooldown=${cooldown}`);
             res.json({ success: true, message: 'XP settings saved successfully' });
         } catch (error) {
             this.bot.logger.error('Error saving XP settings:', error);
@@ -12326,9 +12707,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async getGuildCommands(req, res) {
         try {
-            const guildId = req.params.guildId;
+            const guildId = req.guildId;
             // Validate guild presence
-            const guild = this.bot.client.guilds.cache.get(guildId) || this.bot.client.guilds.cache.first();
+            const guild = this.bot.client.guilds.cache.get(guildId);
             if (!guild) return res.status(404).json({ error: 'Guild not found' });
 
             const commands = Array.from(this.bot.commands.values()).map(cmd => {
@@ -12368,7 +12749,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async getGuildCommandPermissions(req, res) {
         try {
-            const guildId = req.params.guildId;
+            const guildId = req.guildId;
             const list = await this.bot.permissionManager.list(guildId);
             res.json({ entries: list });
         } catch (error) {
@@ -12383,7 +12764,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async saveGuildCommandPermissions(req, res) {
         try {
-            const guildId = req.params.guildId;
+            const guildId = req.guildId;
             const body = req.body || {};
             const scope = body.scope === 'group' ? 'group' : 'command';
             const name = String(body.name || '').trim();
@@ -12448,9 +12829,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const status = req.query.status || 'pending';
             const limit = this.validateLimit(req.query.limit, 100) || 50;
             
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.json({ messages: [] });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
             const messages = await this.bot.database.all(`
@@ -12479,19 +12860,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async approveQuarantinedMessage(req, res) {
         try {
             const { id } = req.params;
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
-            await this.bot.database.run(`
+            const result = await this.bot.database.run(`
                 UPDATE quarantined_messages 
                 SET status = 'approved',
                     reviewed_by = ?,
                     reviewed_at = ?,
                     action = 'approved'
-                WHERE id = ?
-            `, ['admin', new Date().toISOString(), id]);
+                WHERE id = ? AND guild_id = ?
+            `, [this.getRequestUserId(req) || 'dashboard', new Date().toISOString(), id, guild.id]);
+            if (!result?.changes) return res.status(404).json({ error: 'Quarantined message not found in this server' });
 
             this.bot.logger.info(`Quarantined message ${id} approved`);
             res.json({ success: true, message: 'Message approved' });
@@ -12504,17 +12886,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async deleteQuarantinedMessage(req, res) {
         try {
             const { id } = req.params;
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
             // Get message details
             const msg = await this.bot.database.get(`
-                SELECT * FROM quarantined_messages WHERE id = ?
-            `, [id]);
+                SELECT * FROM quarantined_messages WHERE id = ? AND guild_id = ?
+            `, [id, guild.id]);
 
-            if (msg) {
+            if (!msg) return res.status(404).json({ error: 'Quarantined message not found in this server' });
+            {
                 // Try to delete from Discord
                 try {
                     const channel = guild.channels.cache.get(msg.channel_id);
@@ -12535,8 +12918,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                         reviewed_by = ?,
                         reviewed_at = ?,
                         action = 'deleted'
-                    WHERE id = ?
-                `, ['admin', new Date().toISOString(), id]);
+                    WHERE id = ? AND guild_id = ?
+                `, [this.getRequestUserId(req) || 'dashboard', new Date().toISOString(), id, guild.id]);
             }
 
             this.bot.logger.info(`Quarantined message ${id} deleted`);
@@ -12550,9 +12933,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async getScanHistory(req, res) {
         try {
             const limit = this.validateLimit(req.query.limit, 50) || 10;
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.json({ scans: [] });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
             const scans = await this.bot.database.all(`
@@ -12571,9 +12954,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async startSecurityScan(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
             if (!this.bot.securityScanner) {
@@ -12601,9 +12984,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getAutoDeleteSettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.json({ settings: {} });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
             const settings = await this.bot.database.get(`
@@ -12632,9 +13015,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async saveAutoDeleteSettings(req, res) {
         try {
-            const guild = this.bot.client.guilds.cache.first();
+            const guild = this.getGuildFromRequest(req);
             if (!guild) {
-                return res.status(400).json({ error: 'No guild found' });
+                return res.status(404).json({ error: 'Selected server is unavailable' });
             }
 
             const settings = req.body;
@@ -13007,22 +13390,8 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getCurrentServer(req, res) {
         try {
-            const serverId = req.query.serverId || req.headers['x-server-id'];
-            
-            if (!serverId) {
-                // Return first server as default
-                const guild = this.bot.client.guilds.cache.first();
-                if (!guild) {
-                    return res.status(404).json({ error: 'No servers available' });
-                }
-                
-                return res.json({
-                    id: guild.id,
-                    name: guild.name,
-                    icon: guild.iconURL({ dynamic: true, size: 128 }),
-                    memberCount: guild.memberCount
-                });
-            }
+            const serverId = req.guildId || req.query.serverId || req.headers['x-server-id'];
+            if (!serverId) return res.status(400).json({ error: 'Select a server first' });
 
             const guild = this.bot.client.guilds.cache.get(serverId);
             
@@ -13045,29 +13414,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     }
 
     // Bug Report Handler
-    async submitBugReport(req, res) {
-        try {
-            const { title, severity, category, description, expected, actual, discord_server, contact } = req.body;
-
-            if (!title || !severity || !category || !description) {
-                return res.status(400).json({ error: 'Missing required fields' });
-            }
-
-            // Store bug report in database
-            await this.bot.database.run(`
-                INSERT INTO bug_reports (title, severity, category, description, expected_behavior, actual_behavior, discord_server, contact, created_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), 'open')
-            `, [title, severity, category, description, expected || null, actual || null, discord_server || null, contact || null]);
-
-            this.bot.logger.info(`Bug report submitted: ${title} (${severity})`);
-
-            res.json({ success: true, message: 'Bug report submitted successfully' });
-        } catch (error) {
-            this.bot.logger.error('Error submitting bug report:', error);
-            res.status(500).json({ error: 'Failed to submit bug report' });
-        }
-    }
-
     // User Registration Handler
     async registerUser(req, res) {
         try {
@@ -13229,11 +13575,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async getGuildTickets(req, res) {
         try {
-            const guildId = req.params.guildId;
-            
-            if (!guildId) {
-                return res.status(400).json({ error: 'Guild ID required' });
-            }
+            const guildId = req.guildId;
 
             // Get all tickets for guild
             const tickets = await this.bot.database.all(`
@@ -13288,11 +13630,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         try {
             const ticketId = req.params.ticketId || req.params.id;
             const cleanTicketId = String(ticketId || '').replace('ticket-', '').trim();
-            const senderId = req.body?.senderId || req.body?.staffId || req.user?.discordId || req.user?.userId || req.user?.id;
-            const { message } = req.body;
+            const message = String(req.body?.message || '').trim();
             
-            if (!ticketId || !message || !senderId) {
-                return res.status(400).json({ error: 'Ticket ID, message, and sender ID required' });
+            if (!cleanTicketId || !message) {
+                return res.status(400).json({ error: 'Ticket ID and message are required' });
+            }
+            if (message.length > 2000) {
+                return res.status(400).json({ error: 'Ticket replies cannot exceed 2,000 characters' });
             }
 
             const ticketAccess = await this.requireTicketPermission(req, res, {
@@ -13302,15 +13646,23 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             if (!ticketAccess) return;
 
             const actingUserId = ticketAccess.userId || this.getRequestUserId(req);
+            if (!actingUserId) {
+                return res.status(401).json({ error: 'Authenticated Discord identity required' });
+            }
+            const guildId = ticketAccess.guildId;
 
-            // Fast path for dashboard route /api/tickets/:id/reply using DM ticket manager.
-            if (req.params.id && this.bot.dmTicketManager) {
-                const staffName = req.body?.staffName || req.user?.username || req.user?.globalName || 'Staff Member';
+            // Use the DM manager only when this exact ticket belongs to the selected guild.
+            const dmTicket = await this.bot.database.get(
+                'SELECT id FROM dm_tickets WHERE id = ? AND guild_id = ? LIMIT 1',
+                [cleanTicketId, guildId]
+            ).catch(() => null);
+            if (req.params.id && dmTicket && this.bot.dmTicketManager) {
+                const staffName = req.user?.globalName || req.user?.username || 'Staff Member';
                 const result = await this.bot.dmTicketManager.sendStaffReply(
                     cleanTicketId,
-                    String(senderId),
+                    String(actingUserId),
                     staffName,
-                    String(message)
+                    message
                 );
 
                 if (result?.success) {
@@ -13319,9 +13671,21 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
 
             // Get ticket details (needed to determine guild and channel)
-            const ticket = await this.bot.database.get(`
-                SELECT * FROM active_tickets WHERE ticket_id = ?
-            `, [cleanTicketId]);
+            let ticket = await this.bot.database.get(
+                `SELECT * FROM active_tickets
+                 WHERE guild_id = ? AND (ticket_id = ? OR CAST(id AS TEXT) = ?)
+                 LIMIT 1`,
+                [guildId, cleanTicketId, cleanTicketId]
+            ).catch(() => null);
+
+            if (!ticket) {
+                ticket = await this.bot.database.get(
+                    `SELECT * FROM tickets
+                     WHERE guild_id = ? AND (ticket_id = ? OR CAST(id AS TEXT) = ?)
+                     LIMIT 1`,
+                    [guildId, cleanTicketId, cleanTicketId]
+                ).catch(() => null);
+            }
 
             if (!ticket) {
                 return res.status(404).json({ error: 'Ticket not found' });
@@ -13343,14 +13707,19 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
 
             // Get sender (staff member)
-            const sender = await guild.members.fetch(senderId).catch(() => null);
+            const sender = await guild.members.fetch(actingUserId).catch(() => null);
             if (!sender) {
                 return res.status(404).json({ error: 'Sender not found' });
             }
 
             // Prefer bot-side handling to ensure consistent storage/action
             if (this.bot.ticketSystem && typeof this.bot.ticketSystem.replyFromDashboard === 'function') {
-                const result = await this.bot.ticketSystem.replyFromDashboard(cleanTicketId, senderId, message);
+                const result = await this.bot.ticketSystem.replyFromDashboard(
+                    ticket.id || ticket.ticket_id || cleanTicketId,
+                    actingUserId,
+                    message,
+                    guildId
+                );
                 if (result.ok) {
                     // Confirmation log
                     try {
@@ -13435,7 +13804,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Prefer bot-side handling to ensure transcripts/logs and consistent cleanup
             if (this.bot.ticketSystem && typeof this.bot.ticketSystem.closeFromDashboard === 'function') {
-                const result = await this.bot.ticketSystem.closeFromDashboard(ticketId, closerId, req.body.reason || null);
+                const result = await this.bot.ticketSystem.closeFromDashboard(ticketId, closerId, req.body.reason || null, ticketAccess.guildId);
                 if (result.ok) {
                     try {
                         if (this.bot.confirmationManager && typeof this.bot.confirmationManager.sendConfirmation === 'function') {
@@ -13521,13 +13890,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Claim ticket from dashboard (assign staff member)
     async claimTicketFromDashboard(req, res) {
         try {
-            const guildId = req.params.guildId;
+            const guildId = req.guildId;
             const ticketId = req.params.ticketId;
             const { staffId } = req.body || {};
 
             if (!guildId || !ticketId || !staffId) return res.status(400).json({ error: 'guildId, ticketId and staffId are required' });
 
-            const ticket = await this.bot.database.get(`SELECT * FROM active_tickets WHERE id = ? OR ticket_id = ?`, [ticketId, ticketId]);
+            const ticket = await this.bot.database.get(
+                `SELECT * FROM active_tickets
+                 WHERE guild_id = ? AND (CAST(id AS TEXT) = ? OR ticket_id = ?)
+                 LIMIT 1`,
+                [guildId, ticketId, ticketId]
+            );
             if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
             if (ticket.status === 'closed') return res.status(400).json({ error: 'Ticket already closed' });
 
@@ -13542,7 +13916,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Prefer bot-side handling
             if (this.bot.ticketSystem && typeof this.bot.ticketSystem.claimFromDashboard === 'function') {
-                const result = await this.bot.ticketSystem.claimFromDashboard(ticket.id || ticket.ticket_id, staffId);
+                const result = await this.bot.ticketSystem.claimFromDashboard(ticket.id || ticket.ticket_id, staffId, guildId);
                 if (result.ok) {
                     try {
                         if (this.bot.confirmationManager && typeof this.bot.confirmationManager.sendConfirmation === 'function') {
@@ -13680,7 +14054,21 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(401).json({ error: 'Unauthorized' });
             }
 
-            const { messages, model, temperature, maxTokens } = req.body;
+            const { guildId, messages, model, temperature, maxTokens } = req.body || {};
+
+            if (!/^\d{5,25}$/.test(String(guildId || ''))) {
+                return res.status(400).json({ error: 'Valid guildId required' });
+            }
+            const entitlement = await resolveGuildEntitlement(this.bot, guildId);
+            if (entitlement.state === 'unavailable') {
+                return res.status(503).json({
+                    error: 'Plan verification is temporarily unavailable',
+                    code: 'ENTITLEMENT_UNAVAILABLE'
+                });
+            }
+            if (!['pro', 'enterprise'].includes(entitlement.tier)) {
+                return res.status(403).json({ error: 'This server requires Pro for AI chat' });
+            }
 
             // Validate request
             if (!messages || !Array.isArray(messages)) {
@@ -13761,19 +14149,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Guild settings endpoints for toggle persistence with debounce support
     async getGuildSettings(req, res) {
         try {
-            const guildId = req.params.guildId;
-            const userId = req.user?.discordId || req.user?.userId;
-            
-            if (!guildId) {
-                return res.status(400).json({ error: 'guildId required' });
-            }
-
-            // Authorization check
-            const access = await this.checkGuildAccess(userId, guildId, true);
-            if (!access.authorized) {
-                this.bot.logger.error(`[SECURITY] Unauthorized getGuildSettings attempt by ${userId} for guild ${guildId}`);
-                return res.status(403).json({ error: access.error });
-            }
+            const guildId = req.guildId;
 
             const settings = await this.bot.database.getGuildConfig(guildId);
             
@@ -13781,7 +14157,40 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(404).json({ error: 'Guild not found' });
             }
 
-            res.json(settings);
+            const responseSettings = { ...settings };
+            try {
+                const autoroleRows = await this.bot.database.all(
+                    'SELECT role_id FROM autoroles WHERE guild_id = ? ORDER BY id ASC',
+                    [guildId]
+                );
+                responseSettings.autoroles = autoroleRows.map(row => row.role_id);
+                responseSettings.autorole_delay = Number(responseSettings.autorole_delay_seconds || 0);
+                responseSettings.bot_autorole = !Boolean(responseSettings.autorole_bypass_bots);
+
+                const panelId = `dash${guildId}`;
+                const panel = await this.bot.database.get(
+                    'SELECT * FROM reaction_role_panels WHERE panel_id = ? AND guild_id = ?',
+                    [panelId, guildId]
+                );
+                if (panel) {
+                    const mappings = await this.bot.database.all(
+                        'SELECT role_id, emoji, description FROM reaction_role_mappings WHERE panel_id = ? ORDER BY id ASC',
+                        [panelId]
+                    );
+                    responseSettings.reaction_channel = panel.channel_id;
+                    responseSettings.reaction_title = panel.title;
+                    responseSettings.reaction_desc = panel.description || '';
+                    responseSettings.reaction_roles = mappings.map(mapping => ({
+                        role: mapping.role_id,
+                        emoji: mapping.emoji,
+                        description: mapping.description || ''
+                    }));
+                }
+            } catch (bridgeError) {
+                this.bot.logger?.warn?.(`[SETTINGS] Role automation bridge unavailable for ${guildId}: ${bridgeError.message}`);
+            }
+
+            res.json(responseSettings);
         } catch (error) {
             this.bot.logger.error('Error getting guild settings:', error);
             res.status(500).json({ error: 'Failed to fetch guild settings' });
@@ -13790,19 +14199,15 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
     async updateGuildSettings(req, res) {
         try {
-            const guildId = req.params.guildId;
-            const userId = req.user?.discordId || req.user?.userId;
+            const guildId = req.guildId;
+            const userId = this.getRequestUserId(req);
             const updates = req.body;
 
-            if (!guildId) {
-                return res.status(400).json({ error: 'guildId required' });
+            if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+                return res.status(400).json({ error: 'Settings must be a JSON object' });
             }
-
-            // Authorization check
-            const access = await this.checkGuildAccess(userId, guildId, true);
-            if (!access.authorized) {
-                this.bot.logger.error(`[SECURITY] Unauthorized updateGuildSettings attempt by ${userId} for guild ${guildId}`);
-                return res.status(403).json({ error: access.error });
+            if (!this.bot?.configService) {
+                return res.status(503).json({ error: 'Configuration service is unavailable' });
             }
 
             // Comprehensive whitelist of allowed settings to update
@@ -13859,6 +14264,14 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 'verification_type', 'verification_method', 'verification_level',
                 'verify_timeout', 'dm_verification',
                 'manual_approval_enabled', 'auto_kick_unverified', 'verification_role',
+                'verification_timeout_minutes', 'verification_min_account_age_days',
+                'verification_staff_role_id', 'verification_staff_channel_id',
+                'verification_max_attempts', 'verification_cooldown',
+                'verification_timeout_action', 'verification_deny_action', 'verification_bot_action',
+                'verification_bypass_roles', 'verification_bypass_users',
+                'verification_dm_instructions', 'verification_dm_result', 'verification_delete_response_after_success',
+                'verification_embed_title', 'verification_embed_description',
+                'verification_button_label', 'verification_rules_text', 'verified_welcome_message',
 
                 // === Welcome/Goodbye Settings ===
                 'welcome_embed_enabled', 'welcome_ping_user', 'welcome_delete_after',
@@ -13866,6 +14279,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
                 // === Autorole Settings ===
                 'bot_autorole', 'autorole_delay', 'autoroles',
+                'autorole_delay_seconds', 'autorole_bypass_bots',
                 'reaction_roles_enabled', 'reaction_channel', 'reaction_title',
                 'reaction_desc', 'reaction_roles',
 
@@ -13934,9 +14348,17 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
             if (rejectedKeys.length > 0) {
                 this.bot.logger?.warn(`[SECURITY] Rejected non-allowlisted setting keys: ${rejectedKeys.join(', ')}`);
+                return res.status(400).json({
+                    error: `Unsupported settings: ${rejectedKeys.join(', ')}`,
+                    unsupported: rejectedKeys
+                });
             }
             if (missingColumns.length > 0) {
-                this.bot.logger?.warn(`[DB] Skipped settings with no matching column: ${missingColumns.join(', ')}. Run migrations to add them.`);
+                this.bot.logger?.error(`[DB] Refusing partial settings write; missing columns: ${missingColumns.join(', ')}`);
+                return res.status(503).json({
+                    error: 'The dashboard database schema is not ready for these settings. Run pending migrations and try again.',
+                    missingColumns
+                });
             }
 
             if (Object.keys(validUpdates).length === 0) {
@@ -13946,12 +14368,127 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(400).json({ error: msg });
             }
 
+            if (Object.hasOwn(validUpdates, 'language')) {
+                if (!this.bot.languageSystem) {
+                    return res.status(503).json({ error: 'Language service is unavailable' });
+                }
+                const requestedLanguage = String(validUpdates.language || '').trim().toLowerCase();
+                if (!this.bot.languageSystem.supportedLanguages.includes(requestedLanguage)) {
+                    return res.status(400).json({ error: 'Unsupported language' });
+                }
+                validUpdates.language = requestedLanguage;
+            }
+
             // Read previous settings for confirmation messages
             const previous = await this.bot.database.get('SELECT * FROM guild_configs WHERE guild_id = ?', [guildId]);
 
             // Ensure guild config row exists before trying to UPDATE
             if (!previous) {
                 await this.bot.database.run("INSERT OR IGNORE INTO guild_configs (guild_id, raid_action) VALUES (?, 'quarantine')", [guildId]);
+            }
+
+            const parseArray = (value) => {
+                if (Array.isArray(value)) return value;
+                if (typeof value !== 'string') return null;
+                try {
+                    const parsed = JSON.parse(value);
+                    return Array.isArray(parsed) ? parsed : null;
+                } catch {
+                    return null;
+                }
+            };
+            const parseBoolean = (key) => {
+                const value = validUpdates[key];
+                if (![true, false, 0, 1, '0', '1'].includes(value)) return null;
+                return value === true || value === 1 || value === '1' ? 1 : 0;
+            };
+
+            let autoroleRoleIds = null;
+            let reactionMappings = null;
+            const reactionPanelKeys = new Set([
+                'reaction_roles_enabled', 'reaction_channel', 'reaction_title',
+                'reaction_desc', 'reaction_roles'
+            ]);
+            const reactionPanelTouched = Object.keys(validUpdates).some(key => reactionPanelKeys.has(key));
+
+            for (const key of ['autorole_enabled', 'bot_autorole', 'autorole_bypass_bots', 'reaction_roles_enabled']) {
+                if (!Object.hasOwn(validUpdates, key)) continue;
+                const normalized = parseBoolean(key);
+                if (normalized === null) {
+                    return res.status(400).json({ error: `${key} must be true or false` });
+                }
+                validUpdates[key] = normalized;
+            }
+
+            if (Object.hasOwn(validUpdates, 'bot_autorole')) {
+                validUpdates.autorole_bypass_bots = validUpdates.bot_autorole ? 0 : 1;
+            } else if (Object.hasOwn(validUpdates, 'autorole_bypass_bots')) {
+                validUpdates.bot_autorole = validUpdates.autorole_bypass_bots ? 0 : 1;
+            }
+
+            if (Object.hasOwn(validUpdates, 'autorole_delay') || Object.hasOwn(validUpdates, 'autorole_delay_seconds')) {
+                const rawDelay = Object.hasOwn(validUpdates, 'autorole_delay_seconds')
+                    ? validUpdates.autorole_delay_seconds
+                    : validUpdates.autorole_delay;
+                const delay = Number(rawDelay);
+                if (!Number.isInteger(delay) || delay < 0 || delay > 300) {
+                    return res.status(400).json({ error: 'Autorole delay must be between 0 and 300 seconds' });
+                }
+                validUpdates.autorole_delay = delay;
+                validUpdates.autorole_delay_seconds = delay;
+            }
+
+            if (Object.hasOwn(validUpdates, 'autoroles')) {
+                const parsed = parseArray(validUpdates.autoroles);
+                if (!parsed) return res.status(400).json({ error: 'Autoroles must be a list of roles' });
+                autoroleRoleIds = [...new Set(parsed.map(value => String(value || '').trim()).filter(Boolean))];
+                if (autoroleRoleIds.length > 20 || autoroleRoleIds.some(id => !/^\d{17,20}$/.test(id))) {
+                    return res.status(400).json({ error: 'Choose up to 20 valid autoroles from this server' });
+                }
+                validUpdates.autoroles = autoroleRoleIds;
+            }
+
+            if (Object.hasOwn(validUpdates, 'reaction_channel')) {
+                validUpdates.reaction_channel = String(validUpdates.reaction_channel || '').trim() || null;
+            }
+            if (Object.hasOwn(validUpdates, 'reaction_title')) {
+                const title = String(validUpdates.reaction_title || '').trim();
+                if (!title || title.length > 100) {
+                    return res.status(400).json({ error: 'Reaction-role panel title must be between 1 and 100 characters' });
+                }
+                validUpdates.reaction_title = title;
+            }
+            if (Object.hasOwn(validUpdates, 'reaction_desc')) {
+                const description = String(validUpdates.reaction_desc || '').trim();
+                if (description.length > 1000) {
+                    return res.status(400).json({ error: 'Reaction-role description cannot exceed 1,000 characters' });
+                }
+                validUpdates.reaction_desc = description;
+            }
+            if (Object.hasOwn(validUpdates, 'reaction_roles')) {
+                const parsed = parseArray(validUpdates.reaction_roles);
+                if (!parsed || parsed.length > 20) {
+                    return res.status(400).json({ error: 'Choose up to 20 reaction roles' });
+                }
+                reactionMappings = [];
+                const roleIds = new Set();
+                const emojis = new Set();
+                for (const mapping of parsed) {
+                    const role = String(mapping?.role || mapping?.role_id || '').trim();
+                    const emoji = String(mapping?.emoji || '').trim();
+                    const description = String(mapping?.description || '').trim().slice(0, 100);
+                    const validEmoji = /^<a?:[A-Za-z0-9_]{2,32}:\d{17,20}>$/.test(emoji) || /\p{Extended_Pictographic}/u.test(emoji);
+                    if (!/^\d{17,20}$/.test(role) || !validEmoji || emoji.length > 100) {
+                        return res.status(400).json({ error: 'Every reaction role needs a valid server role and emoji' });
+                    }
+                    if (roleIds.has(role) || emojis.has(emoji)) {
+                        return res.status(400).json({ error: 'Each role and emoji can only be used once per panel' });
+                    }
+                    roleIds.add(role);
+                    emojis.add(emoji);
+                    reactionMappings.push({ role, emoji, description });
+                }
+                validUpdates.reaction_roles = reactionMappings;
             }
 
             // Update database
@@ -13978,17 +14515,283 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 validUpdates.goodbye_channel_id = validUpdates.goodbye_channel;
             }
 
+            const appealKeys = new Set([
+                'appeal_system_enabled', 'appeal_review_channel', 'appeal_cooldown_hours',
+                'appeal_auto_dm', 'appeal_url', 'appeal_message_template',
+                'appeal_require_reason', 'appeal_min_length'
+            ]);
+            const appealSettingsTouched = Object.keys(validUpdates).some(key => appealKeys.has(key));
+            if (appealSettingsTouched) {
+                const booleanKeys = ['appeal_system_enabled', 'appeal_auto_dm', 'appeal_require_reason'];
+                for (const key of booleanKeys) {
+                    if (!Object.hasOwn(validUpdates, key)) continue;
+                    const value = validUpdates[key];
+                    if (![true, false, 0, 1, '0', '1'].includes(value)) {
+                        return res.status(400).json({ error: `${key} must be true or false` });
+                    }
+                    validUpdates[key] = value === true || value === 1 || value === '1' ? 1 : 0;
+                }
+
+                if (Object.hasOwn(validUpdates, 'appeal_cooldown_hours')) {
+                    const hours = Number(validUpdates.appeal_cooldown_hours);
+                    if (!Number.isInteger(hours) || hours < 24 || hours > 720) {
+                        return res.status(400).json({ error: 'Appeal cooldown must be between 24 and 720 hours' });
+                    }
+                    validUpdates.appeal_cooldown_hours = hours;
+                }
+                if (Object.hasOwn(validUpdates, 'appeal_min_length')) {
+                    const minLength = Number(validUpdates.appeal_min_length);
+                    if (!Number.isInteger(minLength) || minLength < 10 || minLength > 500) {
+                        return res.status(400).json({ error: 'Appeal reason minimum must be between 10 and 500 characters' });
+                    }
+                    validUpdates.appeal_min_length = minLength;
+                }
+                if (Object.hasOwn(validUpdates, 'appeal_url')) {
+                    const rawUrl = String(validUpdates.appeal_url || '').trim();
+                    if (rawUrl) {
+                        let parsed;
+                        try { parsed = new URL(rawUrl); } catch { return res.status(400).json({ error: 'Enter a valid appeal URL' }); }
+                        if (!['https:', 'http:'].includes(parsed.protocol) || rawUrl.length > 2048) {
+                            return res.status(400).json({ error: 'Appeal URL must use HTTP or HTTPS' });
+                        }
+                    }
+                    validUpdates.appeal_url = rawUrl || null;
+                }
+                if (Object.hasOwn(validUpdates, 'appeal_message_template')) {
+                    const template = String(validUpdates.appeal_message_template || '').trim().replace(/\0/g, '');
+                    if (!template || template.length > 2000) {
+                        return res.status(400).json({ error: 'Appeal message must be between 1 and 2,000 characters' });
+                    }
+                    validUpdates.appeal_message_template = template;
+                }
+                if (Object.hasOwn(validUpdates, 'appeal_review_channel')) {
+                    validUpdates.appeal_review_channel = String(validUpdates.appeal_review_channel || '').trim() || null;
+                }
+            }
+
+            const guild = this.bot.client?.guilds?.cache?.get(guildId);
+            if (!guild) {
+                return res.status(404).json({ error: 'Guild not found' });
+            }
+
+            // Moderation logging is optional. Remove a deleted or foreign channel
+            // before generic reference validation, then persist a cleared value
+            // only after every remaining setting has passed validation.
+            let clearStaleModLogChannel = false;
+            if (Object.hasOwn(validUpdates, 'mod_log_channel')) {
+                const modLogChannelId = String(validUpdates.mod_log_channel || '').trim();
+                if (modLogChannelId && guild.channels.cache.has(modLogChannelId)) {
+                    validUpdates.mod_log_channel = modLogChannelId;
+                } else {
+                    delete validUpdates.mod_log_channel;
+                    clearStaleModLogChannel = true;
+                }
+            }
+
+            const referenceCheck = await this._validateGuildConfigReferences(guild, validUpdates);
+            if (referenceCheck.errors.length > 0) {
+                this.bot.logger?.warn?.(
+                    `[SETTINGS] Validation rejected guild ${guildId}: ${referenceCheck.errors.join(' | ')}`
+                );
+                return res.status(400).json({
+                    error: referenceCheck.errors[0],
+                    errors: referenceCheck.errors
+                });
+            }
+
+            if (clearStaleModLogChannel) {
+                validUpdates.mod_log_channel = null;
+            }
+
+            if (reactionMappings) {
+                for (const mapping of reactionMappings) {
+                    const role = guild.roles.cache.get(mapping.role);
+                    if (!role || role.id === guild.id) {
+                        return res.status(400).json({ error: 'A reaction role no longer exists in this server' });
+                    }
+                    if (!role.editable) {
+                        return res.status(400).json({ error: `DarkLock cannot assign @${role.name}. Move the bot role above it.` });
+                    }
+                    if (role.permissions.has('Administrator') || role.permissions.has('ManageGuild') || role.permissions.has('ManageRoles')) {
+                        return res.status(400).json({ error: `@${role.name} has administrative permissions and cannot be self-assigned` });
+                    }
+                }
+            }
+
+            const reactionEnabled = Object.hasOwn(validUpdates, 'reaction_roles_enabled')
+                ? Boolean(validUpdates.reaction_roles_enabled)
+                : Boolean(previous?.reaction_roles_enabled ?? previous?.reactionroles_enabled);
+            const reactionChannelId = Object.hasOwn(validUpdates, 'reaction_channel')
+                ? validUpdates.reaction_channel
+                : previous?.reaction_channel;
+            const effectiveReactionMappings = reactionMappings || parseArray(previous?.reaction_roles) || [];
+            if (reactionEnabled) {
+                if (!reactionChannelId) {
+                    return res.status(400).json({ error: 'Choose a channel before enabling reaction roles' });
+                }
+                if (effectiveReactionMappings.length === 0) {
+                    return res.status(400).json({ error: 'Add at least one role before enabling reaction roles' });
+                }
+                const reactionChannel = guild.channels.cache.get(reactionChannelId);
+                if (!reactionChannel?.isTextBased?.()) {
+                    return res.status(400).json({ error: 'Reaction roles require a text channel in this server' });
+                }
+                const permissions = guild.members.me ? reactionChannel.permissionsFor(guild.members.me) : null;
+                const missing = ['ViewChannel', 'SendMessages', 'EmbedLinks', 'AddReactions', 'ReadMessageHistory']
+                    .filter(permission => !permissions?.has(permission));
+                if (missing.length > 0) {
+                    return res.status(400).json({
+                        error: `DarkLock needs ${missing.join(', ')} in #${reactionChannel.name}`,
+                        missingPermissions: missing
+                    });
+                }
+            }
+
+            // Enforce the selected server's plan on the write path. Page locks are
+            // informational only; direct API requests must receive the same gate.
+            const tierCheck = await enforceTierLimits(this.bot, guildId, validUpdates);
+            if (tierCheck.blocked.length > 0) {
+                return res.status(403).json({
+                    error: 'One or more settings are not available on this server\'s plan.',
+                    blocked: tierCheck.blocked,
+                    currentTier: tierCheck.tier,
+                    requiredTier: tierCheck.requiredTier,
+                    code: 'TIER_LIMIT_EXCEEDED'
+                });
+            }
+
+            // Tier enforcement can normalize bounded list values. Keep the
+            // validated result as the only payload written below.
+            for (const key of Object.keys(validUpdates)) delete validUpdates[key];
+            Object.assign(validUpdates, tierCheck.allowed);
+
             const setClauses = Object.keys(validUpdates).map(key => `${key} = ?`).join(', ');
             const values = [...Object.values(validUpdates), guildId];
+            const dashboardPanelId = `dash${guildId}`;
+            let refreshReactionPanel = false;
 
-            await this.bot.database.run(
-                `UPDATE guild_configs SET ${setClauses}, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`,
-                values
-            );
+            await this.bot.database.run('BEGIN IMMEDIATE');
+            try {
+                await this.bot.database.run(
+                    `UPDATE guild_configs SET ${setClauses}, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`,
+                    values,
+                    { suppressConfigEvents: true }
+                );
+
+                if (Object.hasOwn(validUpdates, 'language')) {
+                    await this.bot.database.run(`
+                        INSERT INTO guild_language (guild_id, language, updated_at)
+                        VALUES (?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(guild_id) DO UPDATE SET
+                            language = excluded.language,
+                            updated_at = CURRENT_TIMESTAMP
+                    `, [guildId, validUpdates.language]);
+                }
+
+                if (autoroleRoleIds !== null) {
+                    await this.bot.database.run('DELETE FROM autoroles WHERE guild_id = ?', [guildId]);
+                    for (const roleId of autoroleRoleIds) {
+                        await this.bot.database.run(
+                            'INSERT INTO autoroles (guild_id, role_id) VALUES (?, ?)',
+                            [guildId, roleId]
+                        );
+                    }
+                }
+
+                if (reactionPanelTouched && reactionChannelId) {
+                    const panelTitle = String(validUpdates.reaction_title || previous?.reaction_title || 'Self Roles');
+                    const panelDescription = String(validUpdates.reaction_desc || previous?.reaction_desc || 'React to choose your roles.');
+                    await this.bot.database.run(`
+                        INSERT INTO reaction_role_panels (
+                            panel_id, guild_id, type, title, description, mode, channel_id, created_by
+                        ) VALUES (?, ?, 'reaction', ?, ?, 'multiple', ?, ?)
+                        ON CONFLICT(panel_id) DO UPDATE SET
+                            title = excluded.title,
+                            description = excluded.description,
+                            channel_id = excluded.channel_id
+                    `, [
+                        dashboardPanelId,
+                        guildId,
+                        panelTitle,
+                        panelDescription,
+                        reactionChannelId,
+                        this.getRequestUserId(req) || 'dashboard'
+                    ]);
+
+                    if (reactionMappings !== null) {
+                        await this.bot.database.run(
+                            'DELETE FROM reaction_role_mappings WHERE panel_id = ?',
+                            [dashboardPanelId]
+                        );
+                        for (const mapping of reactionMappings) {
+                            await this.bot.database.run(`
+                                INSERT INTO reaction_role_mappings (panel_id, role_id, emoji, description)
+                                VALUES (?, ?, ?, ?)
+                            `, [dashboardPanelId, mapping.role, mapping.emoji, mapping.description]);
+                        }
+                    }
+                    refreshReactionPanel = reactionEnabled;
+                }
+
+                if (appealSettingsTouched) {
+                    const merged = { ...(previous || {}), ...validUpdates };
+                    await this.bot.database.run(`
+                        INSERT INTO appeal_config (
+                            guild_id, enabled, review_channel_id, cooldown_hours,
+                            auto_dm_banned, appeal_url, message_template,
+                            require_reason, min_length, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(guild_id) DO UPDATE SET
+                            enabled = excluded.enabled,
+                            review_channel_id = excluded.review_channel_id,
+                            cooldown_hours = excluded.cooldown_hours,
+                            auto_dm_banned = excluded.auto_dm_banned,
+                            appeal_url = excluded.appeal_url,
+                            message_template = excluded.message_template,
+                            require_reason = excluded.require_reason,
+                            min_length = excluded.min_length,
+                            updated_at = CURRENT_TIMESTAMP
+                    `, [
+                        guildId,
+                        merged.appeal_system_enabled ? 1 : 0,
+                        merged.appeal_review_channel || null,
+                        Number(merged.appeal_cooldown_hours) || 168,
+                        merged.appeal_auto_dm === 0 ? 0 : 1,
+                        merged.appeal_url || null,
+                        merged.appeal_message_template || null,
+                        merged.appeal_require_reason === 0 ? 0 : 1,
+                        Number(merged.appeal_min_length) || 50
+                    ]);
+                }
+
+                await this.bot.database.run('COMMIT');
+            } catch (writeError) {
+                await this.bot.database.run('ROLLBACK').catch(() => {});
+                throw writeError;
+            }
+
+            if (Object.hasOwn(validUpdates, 'language')) {
+                await this.bot.languageSystem.applyPersistedLanguage(
+                    guildId,
+                    validUpdates.language,
+                    this.getRequestUserId(req) || 'dashboard'
+                );
+            }
+
+            if (refreshReactionPanel) {
+                try {
+                    if (!this.bot.client.database) this.bot.client.database = this.bot.database;
+                    const reactionRoleCommand = require('../commands/admin/reactionrole');
+                    await reactionRoleCommand.updatePanelMessage(this.bot.client, dashboardPanelId);
+                } catch (panelError) {
+                    referenceCheck.warnings.push(`Settings were saved, but the panel could not be published: ${panelError.message}`);
+                    this.bot.logger?.warn?.(`[REACTION ROLES] Failed to publish ${dashboardPanelId}: ${panelError.message}`);
+                }
+            }
 
             // Log the settings change for visibility
             const changedKeys = Object.keys(validUpdates);
-            const changedBy = req.user?.username || req.user?.discordId || 'unknown';
+            const changedBy = req.user?.username || req.user?.discordId || 'dashboard-session';
             this.bot.logger?.info(`[SETTINGS] Guild ${guildId}: ${changedBy} updated ${changedKeys.length} setting(s): ${changedKeys.join(', ')}`);
 
             // Invalidate all cache layers so bot picks up changes immediately
@@ -14017,6 +14820,43 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 this.bot.logger?.warn('Cache invalidation failed:', e.message || e);
             }
 
+            // Feed legacy dashboard writes into the same live subscriber path as
+            // ConfigService.update(). This preserves the broad legacy schema while
+            // ensuring bot modules refresh immediately and history remains useful.
+            if (this.bot.configService) {
+                const configService = this.bot.configService;
+                const actorId = this.getRequestUserId(req) || 'dashboard';
+                const mutationId = crypto.randomUUID();
+                for (const [key, newValue] of Object.entries(validUpdates)) {
+                    const oldValue = previous?.[key] ?? null;
+                    const valuesEqual = typeof configService.valuesEqual === 'function'
+                        ? configService.valuesEqual(key, oldValue, newValue)
+                        : JSON.stringify(oldValue) === JSON.stringify(newValue);
+                    if (valuesEqual) continue;
+                    await configService.saveHistory(guildId, actorId, key, oldValue, newValue);
+                    configService.emit('configChanged', {
+                        guildId,
+                        userId: actorId,
+                        key,
+                        oldValue,
+                        newValue,
+                        mutationId,
+                        historyRecorded: true
+                    });
+                    if (typeof this.bot.emitSettingChange === 'function') {
+                        await Promise.resolve(this.bot.emitSettingChange(
+                            guildId,
+                            actorId,
+                            key,
+                            newValue,
+                            oldValue,
+                            'configuration',
+                            { mutationId, historyRecorded: true, source: 'Dashboard' }
+                        ));
+                    }
+                }
+            }
+
             // Apply certain updates to in-memory modules immediately (e.g., AI toggle)
             try {
                 if (typeof validUpdates.ai_enabled !== 'undefined' && this.bot.aiAssistant) {
@@ -14027,16 +14867,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 }
             } catch (e) {
                 this.bot.logger?.warn('Failed to apply in-memory AI enabled update:', e.message || e);
-            }
-
-            // Emit ONE setting change event for the batch (not per-field)
-            try {
-                const changedBy = req.user?.id || req.user?.sub || null;
-                if (typeof this.bot.emitSettingChange === 'function') {
-                    await this.bot.emitSettingChange(guildId, changedBy, 'bulk_update', validUpdates, null, 'configuration');
-                }
-            } catch (e) {
-                this.bot.logger?.warn('Failed to emit settingChange event:', e?.message || e);
             }
 
             // Send ONE summary confirmation (not per-field — prevents notification flood)
@@ -14064,11 +14894,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 this.bot.logger?.warn('Broadcast to guild failed:', e.message || e);
             }
 
-            const response = { ok: true, success: true, updated: validUpdates };
-            if (missingColumns.length > 0) {
-                response.skipped = missingColumns;
-                response.message = `Saved ${Object.keys(validUpdates).length} setting(s). ${missingColumns.length} field(s) not yet in database.`;
-            }
+            const response = {
+                ok: true,
+                success: true,
+                updated: validUpdates,
+                warnings: referenceCheck.warnings
+            };
             res.json(response);
         } catch (error) {
             this.bot.logger.error('Error updating guild settings:', error);
@@ -14376,9 +15207,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     getConsoleMessages(req, res) {
         try {
-            const limit = parseInt(req.query.limit) || 1000;
-            const messages = this.consoleMessages.slice(-limit);
-            res.json({ success: true, messages });
+            const guildId = req.guildId;
+            const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 500);
+            const messages = this.consoleMessages
+                .filter(entry => String(entry.guildId || '') === String(guildId))
+                .slice(-limit);
+            res.json({ success: true, messages, logs: messages });
         } catch (error) {
             this.bot?.logger?.error && this.bot.logger.error('Error getting console messages:', error);
             res.status(500).json({ error: 'Internal server error' });
@@ -14396,22 +15230,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             const filters = {
                 type: req.query.type || null,
-                guildId: req.query.guildId || null,
+                guildId: req.guildId,
                 userId: req.query.userId || null,
                 startDate: req.query.startDate || null,
                 endDate: req.query.endDate || null,
                 limit: parseInt(req.query.limit) || 100,
                 offset: parseInt(req.query.offset) || 0
             };
-
-            // Verify user has access to the guild if guildId is specified
-            if (filters.guildId && req.user) {
-                const userGuilds = req.user.guilds || [];
-                const hasAccess = userGuilds.some(g => g.id === filters.guildId && (g.permissions & 0x8) === 0x8);
-                if (!hasAccess) {
-                    return res.status(403).json({ error: 'No permission to view logs for this server' });
-                }
-            }
 
             const logs = await this.bot.logger.getLogs(filters);
             res.json({ success: true, logs, count: logs.length });
@@ -14431,21 +15256,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
 
             const filters = {
-                guildId: req.query.guildId || null,
+                guildId: req.guildId,
                 adminId: req.query.adminId || null,
                 eventType: req.query.eventType || null,
                 limit: parseInt(req.query.limit) || 100,
                 offset: parseInt(req.query.offset) || 0
             };
-
-            // Verify user has access to the guild if guildId is specified
-            if (filters.guildId && req.user) {
-                const userGuilds = req.user.guilds || [];
-                const hasAccess = userGuilds.some(g => g.id === filters.guildId && (g.permissions & 0x8) === 0x8);
-                if (!hasAccess) {
-                    return res.status(403).json({ error: 'No permission to view audit logs for this server' });
-                }
-            }
 
             const logs = await this.bot.logger.getDashboardAudit(filters);
             res.json({ success: true, logs, count: logs.length });
@@ -14458,7 +15274,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Lockdown status endpoint
     async getLockdownStatus(req, res) {
         try {
-            const guildId = req.query.guildId;
+            const guildId = req.guildId;
             
             if (!guildId) {
                 return res.status(400).json({ error: 'Guild ID required' });
@@ -14480,7 +15296,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     // Lockdown history endpoint
     async getLockdownHistory(req, res) {
         try {
-            const guildId = req.query.guildId;
+            const guildId = req.guildId;
             const limit = parseInt(req.query.limit) || 10;
             
             if (!guildId) {
@@ -14518,13 +15334,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Get user access grants
             const userAccess = await this.bot.database.all(
-                `SELECT user_id, granted_by, created_at FROM dashboard_access WHERE guild_id = ?`,
+                `SELECT user_id, permission_level, granted_by, created_at FROM dashboard_access WHERE guild_id = ?`,
                 [guildId]
             );
 
             // Get role access grants
             const roleAccess = await this.bot.database.all(
-                `SELECT role_id, granted_by, created_at FROM dashboard_role_access WHERE guild_id = ?`,
+                `SELECT role_id, permission_level, granted_by, created_at FROM dashboard_role_access WHERE guild_id = ?`,
                 [guildId]
             );
 
@@ -14595,6 +15411,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         try {
             const guildId = req.params.guildId;
             const { userId: targetUserId } = req.body;
+            if (!DASHBOARD_ACCESS_LEVELS.has(String(req.body.permission || '').toLowerCase())) {
+                return res.status(400).json({ error: 'Permission must be viewer, moderator, or admin' });
+            }
+            const permissionLevel = normalizeDashboardAccessLevel(req.body.permission);
             const userId = req.user?.discordId || req.user?.userId;
 
             // Check if user can manage this guild
@@ -14609,13 +15429,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Insert or update access grant
             await this.bot.database.run(
-                `INSERT OR REPLACE INTO dashboard_access (guild_id, user_id, granted_by, created_at) 
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
-                [guildId, targetUserId, userId]
+                `INSERT OR REPLACE INTO dashboard_access (guild_id, user_id, permission_level, granted_by, created_at)
+                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+                [guildId, targetUserId, permissionLevel, userId]
             );
 
             this.bot.logger.info(`[SHARED_ACCESS] User ${userId} granted access to user ${targetUserId} for guild ${guildId}`);
-            res.json({ success: true, message: 'Access granted successfully' });
+            res.json({ success: true, message: 'Access granted successfully', permission: permissionLevel });
         } catch (error) {
             this.bot.logger.error('Error granting user access:', error);
             res.status(500).json({ error: 'Failed to grant access' });
@@ -14629,6 +15449,10 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         try {
             const guildId = req.params.guildId;
             const { roleId } = req.body;
+            if (!DASHBOARD_ACCESS_LEVELS.has(String(req.body.permission || '').toLowerCase())) {
+                return res.status(400).json({ error: 'Permission must be viewer, moderator, or admin' });
+            }
+            const permissionLevel = normalizeDashboardAccessLevel(req.body.permission);
             const userId = req.user?.discordId || req.user?.userId;
 
             // Check if user can manage this guild
@@ -14650,13 +15474,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Insert or update role access grant
             await this.bot.database.run(
-                `INSERT OR REPLACE INTO dashboard_role_access (guild_id, role_id, granted_by, created_at) 
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
-                [guildId, roleId, userId]
+                `INSERT OR REPLACE INTO dashboard_role_access (guild_id, role_id, permission_level, granted_by, created_at)
+                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+                [guildId, roleId, permissionLevel, userId]
             );
 
             this.bot.logger.info(`[SHARED_ACCESS] User ${userId} granted access to role ${roleId} for guild ${guildId}`);
-            res.json({ success: true, message: 'Role access granted successfully', roleName: role.name });
+            res.json({ success: true, message: 'Role access granted successfully', roleName: role.name, permission: permissionLevel });
         } catch (error) {
             this.bot.logger.error('Error granting role access:', error);
             res.status(500).json({ error: 'Failed to grant role access' });
@@ -15252,18 +16076,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async getLevelsLeaderboard(req, res) {
         try {
-            const guildId = req.query.guildId;
+            const guildId = req.guildId;
             if (!guildId) return res.status(400).json({ error: 'Missing guildId' });
 
-            // Get top 10 users by XP
-            const leaderboard = await this.bot.database.all(
-                `SELECT user_id, xp, level, total_messages
-                 FROM user_levels 
-                 WHERE guild_id = ? 
-                 ORDER BY xp DESC 
-                 LIMIT 10`,
-                [guildId]
-            );
+            if (!this.bot.xpDatabase?.getLeaderboard) {
+                return res.status(503).json({ error: 'XP leaderboard is temporarily unavailable' });
+            }
+            const leaderboard = await this.bot.xpDatabase.getLeaderboard(guildId, 10, 'overall');
 
             // Fetch usernames for each user
             const leaderboardWithNames = await Promise.all(leaderboard.map(async (user) => {
@@ -15293,29 +16112,22 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      */
     async resetGuildLevels(req, res) {
         try {
-            const guildId = req.body?.guildId;
-            const userId = req.headers['x-user-id'] || req.body?.userId;
+            const guildId = req.guildId;
+            const userId = this.getRequestUserId(req);
 
             if (!guildId || !userId) {
                 return res.status(400).json({ error: 'Missing guildId or userId' });
             }
 
-            // Verify user is admin of the guild
             const guild = this.bot.client.guilds.cache.get(guildId);
             if (!guild) return res.status(404).json({ error: 'Guild not found' });
 
-            const member = await guild.members.fetch(userId).catch(() => null);
-            if (!member || !member.permissions.has('ADMINISTRATOR')) {
-                return res.status(403).json({ error: 'Unauthorized' });
+            if (!this.bot.xpDatabase?.resetGuild) {
+                return res.status(503).json({ error: 'XP reset is temporarily unavailable' });
             }
+            const result = await this.bot.xpDatabase.resetGuild(guildId);
 
-            // Reset all XP for the guild
-            await this.bot.database.run(
-                'DELETE FROM user_levels WHERE guild_id = ?',
-                [guildId]
-            );
-
-            res.json({ success: true, message: 'All XP reset successfully' });
+            res.json({ success: true, message: 'All XP reset successfully', affectedUsers: result.changes });
         } catch (error) {
             this.bot.logger.error('Error resetting guild levels:', error);
             res.status(500).json({ success: false, error: 'Failed to reset XP' });
@@ -15330,6 +16142,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { status, category, limit = 50 } = req.query;
+            const guildId = req.guildId;
 
             if (!this.bot.helpTicketSystem) {
                 return res.status(503).json({ error: 'Help ticket system not available' });
@@ -15338,11 +16151,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             let tickets = [];
             
             if (status) {
-                tickets = await this.bot.helpTicketSystem.getTicketsByStatus(status, parseInt(limit));
+                tickets = await this.bot.helpTicketSystem.getTicketsByStatus(guildId, status, parseInt(limit));
             } else if (category) {
-                tickets = await this.bot.helpTicketSystem.getTicketsByCategory(category, parseInt(limit));
+                tickets = await this.bot.helpTicketSystem.getTicketsByCategory(guildId, category, parseInt(limit));
             } else {
-                tickets = await this.bot.helpTicketSystem.getAllTickets(parseInt(limit));
+                tickets = await this.bot.helpTicketSystem.getAllTickets(guildId, parseInt(limit));
             }
 
             res.json({ success: true, tickets });
@@ -15357,7 +16170,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const user = req.user;
             if (!user) return res.status(401).json({ error: 'Access token required' });
 
-            const guildId = req.query.guildId || req.user.guildId;
+            const guildId = req.guildId;
 
             if (!this.bot.helpTicketSystem) {
                 return res.status(503).json({ error: 'Help ticket system not available' });
@@ -15377,17 +16190,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
+            const guildId = req.guildId;
 
             if (!this.bot.helpTicketSystem) {
                 return res.status(503).json({ error: 'Help ticket system not available' });
             }
 
-            const ticket = await this.bot.helpTicketSystem.getTicket(ticketId);
+            const ticket = await this.bot.helpTicketSystem.getTicket(guildId, ticketId);
             if (!ticket) {
                 return res.status(404).json({ error: 'Ticket not found' });
             }
 
-            const messages = await this.bot.helpTicketSystem.getTicketMessages(ticketId);
+            const messages = await this.bot.helpTicketSystem.getTicketMessages(guildId, ticketId);
             
             res.json({ success: true, ticket: { ...ticket, messages } });
         } catch (error) {
@@ -15399,16 +16213,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async updateHelpTicketStatus(req, res) {
         try {
             const user = req.user;
-            if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Admin access required' });
+            if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
             const { status, response } = req.body;
+            const guildId = req.guildId;
+            if (!['open', 'in_progress', 'resolved', 'closed'].includes(String(status || '').toLowerCase())) {
+                return res.status(400).json({ error: 'Invalid ticket status' });
+            }
 
             if (!this.bot.helpTicketSystem) {
                 return res.status(503).json({ error: 'Help ticket system not available' });
             }
 
-            const success = await this.bot.helpTicketSystem.updateTicketStatus(ticketId, status, response);
+            const success = await this.bot.helpTicketSystem.updateTicketStatus(guildId, ticketId, status, response);
             
             if (success) {
                 res.json({ success: true, message: 'Ticket status updated' });
@@ -15424,17 +16242,18 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async assignHelpTicket(req, res) {
         try {
             const user = req.user;
-            if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Admin access required' });
+            if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
             const { adminId } = req.body;
+            const guildId = req.guildId;
 
             if (!this.bot.helpTicketSystem) {
                 return res.status(503).json({ error: 'Help ticket system not available' });
             }
 
             const assignToId = adminId || user.discordId || user.id || 'admin';
-            const success = await this.bot.helpTicketSystem.assignTicket(ticketId, assignToId);
+            const success = await this.bot.helpTicketSystem.assignTicket(guildId, ticketId, assignToId);
             
             if (success) {
                 res.json({ success: true, message: 'Ticket assigned' });
@@ -15450,10 +16269,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async replyToHelpTicket(req, res) {
         try {
             const user = req.user;
-            if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Admin access required' });
+            if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
             const { message } = req.body;
+            const guildId = req.guildId;
 
             if (!message) {
                 return res.status(400).json({ error: 'Message required' });
@@ -15466,12 +16286,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             // Use Discord user ID if available, otherwise use 'admin' as identifier
             const adminId = user.discordId || user.id || 'admin';
             
-            const success = await this.bot.helpTicketSystem.addTicketMessage(ticketId, adminId, message, true);
+            const success = await this.bot.helpTicketSystem.addTicketMessage(guildId, ticketId, adminId, message, true);
             
             if (success) {
                 // Try to send DM to user
                 try {
-                    const ticket = await this.bot.helpTicketSystem.getTicket(ticketId);
+                    const ticket = await this.bot.helpTicketSystem.getTicket(guildId, ticketId);
                     if (ticket && ticket.user_id) {
                         const userObj = await this.bot.client.users.fetch(ticket.user_id).catch(() => null);
                         if (userObj) {
@@ -15506,10 +16326,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async updateHelpTicketPriority(req, res) {
         try {
             const user = req.user;
-            if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Admin access required' });
+            if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
             const { priority } = req.body;
+            const guildId = req.guildId;
 
             if (!priority || !['low', 'normal', 'high', 'urgent'].includes(priority)) {
                 return res.status(400).json({ error: 'Valid priority required (low, normal, high, urgent)' });
@@ -15519,7 +16340,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(503).json({ error: 'Help ticket system not available' });
             }
 
-            const success = await this.bot.helpTicketSystem.updateTicketPriority(ticketId, priority);
+            const success = await this.bot.helpTicketSystem.updateTicketPriority(guildId, ticketId, priority);
             
             if (success) {
                 res.json({ success: true, message: 'Priority updated' });
@@ -15535,10 +16356,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async addHelpTicketNote(req, res) {
         try {
             const user = req.user;
-            if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Admin access required' });
+            if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
             const { note } = req.body;
+            const guildId = req.guildId;
 
             if (!note) {
                 return res.status(400).json({ error: 'Note required' });
@@ -15549,7 +16371,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             }
 
             const adminId = user.discordId || user.id || 'admin';
-            const success = await this.bot.helpTicketSystem.addTicketNote(ticketId, adminId, note);
+            const success = await this.bot.helpTicketSystem.addTicketNote(guildId, ticketId, adminId, note);
             
             if (success) {
                 res.json({ success: true, message: 'Note added' });
@@ -15565,15 +16387,16 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
     async deleteHelpTicket(req, res) {
         try {
             const user = req.user;
-            if (!user || user.role !== 'admin') return res.status(401).json({ error: 'Admin access required' });
+            if (!user) return res.status(401).json({ error: 'Access token required' });
 
             const { ticketId } = req.params;
+            const guildId = req.guildId;
 
             if (!this.bot.helpTicketSystem) {
                 return res.status(503).json({ error: 'Help ticket system not available' });
             }
 
-            const success = await this.bot.helpTicketSystem.deleteTicket(ticketId);
+            const success = await this.bot.helpTicketSystem.deleteTicket(guildId, ticketId);
             
             if (success) {
                 res.json({ success: true, message: 'Ticket deleted' });
@@ -15600,10 +16423,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(401).json({ error: 'Admin ID missing in token' });
             }
 
-            const { durationDays = 30, maxUses = 1, description = '' } = req.body;
+            const requestedDurationDays = Number(req.body?.durationDays ?? 30);
+            const requestedMaxUses = Number(req.body?.maxUses ?? 1);
+            const durationDays = Number.isSafeInteger(requestedDurationDays)
+                ? Math.min(Math.max(requestedDurationDays, 1), 3650)
+                : 30;
+            const maxUses = Number.isSafeInteger(requestedMaxUses)
+                ? Math.min(Math.max(requestedMaxUses, 1), 1000)
+                : 1;
+            const description = typeof req.body?.description === 'string'
+                ? req.body.description.trim().slice(0, 500)
+                : '';
 
             // Generate unique code
-            const code = this.generateUniqueCode();
+            const code = this.generateProCodeValue();
             const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
 
             // Store in database
@@ -15666,69 +16499,41 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 return res.status(400).json({ error: 'Guild ID required' });
             }
 
-            // Check if code exists and is valid
-            const codeRecord = await this.bot.database.get(
-                `SELECT * FROM pro_codes WHERE code = ?`,
-                [code]
-            );
-
-            if (!codeRecord) {
-                return res.status(404).json({ error: 'Code not found' });
+            const access = await this.checkGuildAccess(userId, guildId, true);
+            if (!access?.authorized) {
+                return res.status(403).json({ error: 'You are not authorized to manage this server' });
             }
 
-            if (codeRecord.status && codeRecord.status !== 'active') {
-                return res.status(400).json({ error: 'Code is not active' });
-            }
-
-            if (new Date(codeRecord.expires_at) < new Date()) {
-                return res.status(400).json({ error: 'Code has expired' });
-            }
-
-            if (codeRecord.current_uses >= codeRecord.max_uses) {
-                return res.status(400).json({ error: 'Code has reached maximum uses' });
-            }
-
-            // Check if user already redeemed
-            const existing = await this.bot.database.get(
-                `SELECT * FROM pro_redemptions WHERE code = ? AND user_id = ?`,
-                [code, userId]
-            );
-
-            if (existing) {
-                return res.status(400).json({ error: 'You have already redeemed this code' });
-            }
-
-            // Ensure guild config row exists before updating
-            await this.bot.database.getGuildConfig(guildId);
-
-            // Activate pro plan for guild
-            await this.bot.database.run(
-                `UPDATE guild_configs SET pro_enabled = 1, pro_expires_at = datetime('now', '+' || CAST(? AS INTEGER) || ' days')
-                 WHERE guild_id = ?`,
-                [parseInt(codeRecord.duration_days, 10) || 30, guildId]
-            );
-
-            // Record redemption
-            await this.bot.database.run(
-                `INSERT INTO pro_redemptions (code, user_id, guild_id, redeemed_at)
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
-                [code, userId, guildId]
-            );
-
-            // Increment usage count
-            await this.bot.database.run(
-                `UPDATE pro_codes SET current_uses = current_uses + 1, last_used_at = CURRENT_TIMESTAMP
-                 WHERE code = ?`,
-                [code]
-            );
+            const grant = await this.bot.database.redeemPlanCode(code, userId, guildId);
+            const entitlementService = require('../services/entitlements').getEntitlementService(this.bot);
+            entitlementService.clearCache(String(guildId));
+            this.clearUserPlanCache(userId);
 
             res.json({
                 success: true,
-                message: `Ã¢Å“â€¦ Pro plan activated for ${codeRecord.duration_days} days!`,
-                expiresAt: new Date(Date.now() + codeRecord.duration_days * 24 * 60 * 60 * 1000).toISOString()
+                message: 'Pro plan activated for this server.',
+                plan: grant.plan,
+                expiresAt: grant.expiresAt
+                    ? new Date(Number(grant.expiresAt) * 1000).toISOString()
+                    : null
             });
         } catch (error) {
-            this.bot.logger.error('Error redeeming pro code:', error);
+            const safeErrors = new Set([
+                'Invalid activation code',
+                'Invalid user identity',
+                'Invalid guild identity',
+                'Code already used',
+                'Code not found',
+                'Code is not active',
+                'Code has expired',
+                'Code has reached maximum uses',
+                'You have already redeemed this code'
+            ]);
+            const message = String(error?.message || '');
+            if (safeErrors.has(message)) {
+                return res.status(message === 'Code not found' ? 404 : 400).json({ error: message });
+            }
+            this.bot.logger?.error?.('Error redeeming plan code:', error);
             res.status(500).json({ error: 'Failed to redeem code' });
         }
     }
@@ -15776,13 +16581,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         }
     }
 
-    generateUniqueCode() {
+    generateProCodeValue() {
         const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-        let code = 'PRO-';
-        for (let i = 0; i < 12; i++) {
-            code += chars.charAt(Math.floor(Math.random() * chars.length));
-        }
-        return code;
+        const suffix = Array.from(
+            { length: 12 },
+            () => chars[crypto.randomInt(0, chars.length)]
+        ).join('');
+        return `PRO-${suffix}`;
     }
 
     /**
@@ -15907,12 +16712,13 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const trace = {
                 host: req.get('host'),
                 hasToken: Boolean(token),
-                tokenTail: token ? String(token).slice(-8) : null,
                 guildId: guildId || null,
                 userId: userId || null,
                 userAgent: req.get('user-agent') || null
             };
             this.bot.logger?.info('[WebVerifyTrace] init request received', trace);
+
+            if (!token) return res.status(400).json({ error: 'A personal verification token is required' });
 
             // Lookup by token first
             if (token) {
@@ -15923,6 +16729,9 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
                 if (!session) {
                     this.bot.logger?.warn('[WebVerifyTrace] init token lookup failed', trace);
+                    return res.status(404).json({ error: 'Invalid or expired verification link' });
+                }
+                if (session.method !== 'web') {
                     return res.status(404).json({ error: 'Invalid or expired verification link' });
                 }
 
@@ -15957,20 +16766,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                     });
                 }
 
-                // If method needs a visible code, generate a fresh one and update the session
-                let captchaCode = null;
-                if (session.method === 'captcha') {
-                    const crypto = require('crypto');
-                    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-                    captchaCode = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-                    const codeHash = crypto.createHash('sha256').update(captchaCode.toLowerCase()).digest('hex');
-                    const newExpiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-                    await this.bot.database?.run(
-                        `UPDATE verification_sessions SET code_hash = ?, expires_at = ?, attempts = 0 WHERE id = ?`,
-                        [codeHash, newExpiry, session.id]
-                    );
-                }
-
                 return res.json({
                     success: true,
                     guildId: session.guild_id,
@@ -15980,50 +16775,11 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                     guildIcon: guild?.iconURL() || null,
                     method: session.method,
                     riskScore: session.risk_score,
-                    captchaCode,
-                    maxAttempts: 5,
+                    captchaCode: null,
+                    maxAttempts: 0,
                     attempts: session.attempts || 0
                 });
             }
-
-            // Legacy: lookup by guildId/userId
-            if (guildId && userId) {
-                this.bot.logger?.info('[WebVerifyTrace] init legacy lookup starting', trace);
-                const session = await this.bot.database?.get(
-                    `SELECT * FROM verification_sessions 
-                     WHERE guild_id = ? AND user_id = ? AND status = 'pending'
-                     ORDER BY created_at DESC LIMIT 1`,
-                    [guildId, userId]
-                );
-
-                if (session) {
-                    const guild = this.bot.client.guilds.cache.get(guildId);
-                    this.bot.logger?.info('[WebVerifyTrace] init legacy session found', {
-                        ...trace,
-                        sessionId: session.id,
-                        method: session.method,
-                        status: session.status,
-                        expiresAt: session.expires_at || null,
-                        guildFound: Boolean(guild)
-                    });
-                    return res.json({
-                        success: true,
-                        guildId,
-                        userId,
-                        serverName: guild?.name || 'Unknown Server',
-                        guildName: guild?.name || 'Unknown Server',
-                        guildIcon: guild?.iconURL() || null,
-                        method: session.method,
-                        riskScore: session.risk_score,
-                        captchaCode: null,
-                        maxAttempts: 5,
-                        attempts: session.attempts || 0
-                    });
-                }
-            }
-
-            this.bot.logger?.warn('[WebVerifyTrace] init found no pending verification', trace);
-            return res.status(404).json({ error: 'No pending verification found' });
         } catch (error) {
             this.bot.logger?.error('[WebVerifyTrace] init error:', error);
             res.status(500).json({ error: 'Server error' });
@@ -16039,7 +16795,6 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             const trace = {
                 host: req.get('host'),
                 hasToken: Boolean(token),
-                tokenTail: token ? String(token).slice(-8) : null,
                 guildId: guildId || null,
                 userId: userId || null,
                 hasCode: Boolean(code),
@@ -16047,26 +16802,20 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             };
             this.bot.logger?.info('[WebVerifyTrace] submit request received', trace);
 
+            if (!token) return res.status(400).json({ error: 'A personal verification token is required' });
+
             // Allow legacy fallback when token is missing but guild/user provided
             let session = null;
-            if (token) {
-                session = await this.bot.database?.get(
-                    `SELECT * FROM verification_sessions WHERE token = ? AND status = 'pending'`,
-                    [token]
-                );
-            } else if (guildId && userId) {
-                session = await this.bot.database?.get(
-                    `SELECT * FROM verification_sessions WHERE guild_id = ? AND user_id = ? AND status = 'pending'
-                     ORDER BY created_at DESC LIMIT 1`,
-                    [guildId, userId]
-                );
-            } else {
-                this.bot.logger?.warn('[WebVerifyTrace] submit failed: missing identifiers', trace);
-                return res.status(400).json({ error: 'Token or guild/user IDs required' });
-            }
+            session = await this.bot.database?.get(
+                `SELECT * FROM verification_sessions WHERE token = ? AND status = 'pending'`,
+                [token]
+            );
 
             if (!session) {
                 this.bot.logger?.warn('[WebVerifyTrace] submit session not found', trace);
+                return res.status(404).json({ error: 'Invalid or expired session' });
+            }
+            if (session.method !== 'web') {
                 return res.status(404).json({ error: 'Invalid or expired session' });
             }
 
@@ -16154,186 +16903,42 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
      * Refresh verification code
      */
     async handleWebVerifyRefresh(req, res) {
-        try {
-            const { token, guildId, userId } = req.body;
-
-            if (!token && (!guildId || !userId)) {
-                return res.status(400).json({ error: 'Token or guild/user IDs required' });
-            }
-
-            const session = token
-                ? await this.bot.database?.get(
-                    `SELECT * FROM verification_sessions WHERE token = ?`,
-                    [token]
-                )
-                : await this.bot.database?.get(
-                    `SELECT * FROM verification_sessions WHERE guild_id = ? AND user_id = ? AND status = 'pending'
-                     ORDER BY created_at DESC LIMIT 1`,
-                    [guildId, userId]
-                );
-
-            if (!session || session.status !== 'pending') {
-                return res.status(404).json({ error: 'Invalid session' });
-            }
-
-            // Generate new code
-            const crypto = require('crypto');
-            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            let code = '';
-            for (let i = 0; i < 6; i++) {
-                code += chars.charAt(Math.floor(Math.random() * chars.length));
-            }
-            const codeHash = crypto.createHash('sha256').update(code.toLowerCase()).digest('hex');
-
-            // Update session
-            const newExpiry = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-            await this.bot.database?.run(
-                `UPDATE verification_sessions SET code_hash = ?, expires_at = ?, attempts = 0 WHERE id = ?`,
-                [codeHash, newExpiry, session.id]
-            );
-
-            // Try to DM new code to user
-            try {
-                const guild = this.bot.client.guilds.cache.get(session.guild_id);
-                const member = await guild?.members.fetch(session.user_id);
-                if (member) {
-                    await member.send({
-                        embeds: [{
-                            title: '🔄 New Verification Code',
-                            description: `Your new verification code for **${guild.name}** is:\n\n**\`${code}\`**`,
-                            color: 0x00d4ff
-                        }]
-                    });
-                }
-            } catch (dmError) {
-                // DM failed - code still available via API response in dev mode
-            }
-
-            return res.json({ 
-                success: true, 
-                message: 'New code sent to your DMs',
-                expiresAt: newExpiry,
-                captchaCode: code
-            });
-        } catch (error) {
-            this.bot.logger?.error('Web verify refresh error:', error);
-            res.status(500).json({ error: 'Server error' });
-        }
+        return res.status(410).json({ error: 'Web verification links cannot be refreshed. Start again from the server panel.' });
     }
 
     /**
      * Complete web verification and assign roles
      */
     async completeWebVerification(session) {
-        const trace = {
-            sessionId: session?.id || null,
-            guildId: session?.guild_id || null,
-            userId: session?.user_id || null,
-            method: session?.method || null
-        };
-        this.bot.logger?.info('[WebVerifyTrace] complete start', trace);
-
-        const guild = this.bot.client.guilds.cache.get(session.guild_id);
-        this.bot.logger?.info('[WebVerifyTrace] complete guild lookup', {
-            ...trace,
-            guildFound: Boolean(guild),
-            guildName: guild?.name || null
-        });
-        if (!guild) {
-            this.bot.logger?.error('[WebVerifyTrace] complete failed: guild not found', trace);
-            throw new Error('Guild not found');
+        if (!session || session.method !== 'web' || session.status !== 'pending') {
+            throw new Error('Web verification session is not active');
         }
-
-        const member = await guild.members.fetch(session.user_id).catch(() => null);
-        this.bot.logger?.info('[WebVerifyTrace] complete member lookup', {
-            ...trace,
-            memberFound: Boolean(member)
-        });
-        if (!member) {
-            this.bot.logger?.error('[WebVerifyTrace] complete failed: member not found', trace);
-            throw new Error('Member not found');
+        if (!this.bot.verificationService) throw new Error('Verification service unavailable');
+        const config = await this.bot.verificationService.getConfig(session.guild_id, true);
+        if (!config.verification_enabled || config.verification_method !== 'web') {
+            throw new Error('Web verification is no longer enabled for this server');
         }
-
-        const config = await this.bot.database?.getGuildConfig(session.guild_id);
-        this.bot.logger?.info('[WebVerifyTrace] complete config loaded', {
-            ...trace,
-            hasConfig: Boolean(config),
-            verifiedRoleId: config?.verified_role_id || null,
-            unverifiedRoleId: config?.unverified_role_id || null
-        });
-
-        // Add verified role
-        if (config?.verified_role_id) {
-            const role = guild.roles.cache.get(config.verified_role_id);
-            this.bot.logger?.info('[WebVerifyTrace] complete verified role lookup', {
-                ...trace,
-                roleId: config.verified_role_id,
-                roleFound: Boolean(role)
-            });
-            if (role) {
-                await member.roles.add(role).catch(() => {});
-                this.bot.logger?.info('[WebVerifyTrace] complete verified role add attempted', {
-                    ...trace,
-                    roleId: role.id
-                });
-            }
-        }
-
-        // Remove unverified role
-        if (config?.unverified_role_id) {
-            const role = guild.roles.cache.get(config.unverified_role_id);
-            this.bot.logger?.info('[WebVerifyTrace] complete unverified role lookup', {
-                ...trace,
-                roleId: config.unverified_role_id,
-                roleFound: Boolean(role)
-            });
-            if (role) {
-                await member.roles.remove(role).catch(() => {});
-                this.bot.logger?.info('[WebVerifyTrace] complete unverified role remove attempted', {
-                    ...trace,
-                    roleId: role.id
-                });
-            }
-        }
-
-        // Delete any old sessions for this user to avoid UNIQUE constraint issues
-        this.bot.logger?.info('[WebVerifyTrace] complete deleting old sessions', trace);
-        await this.bot.database?.run(
-            `DELETE FROM verification_sessions 
-             WHERE guild_id = ? AND user_id = ? AND id != ?`,
-            [session.guild_id, session.user_id, session.id]
+        return this.bot.verificationService.completeVerification(
+            session.guild_id,
+            session.user_id,
+            'web',
+            session.user_id
         );
-
-        // Update session status
-        this.bot.logger?.info('[WebVerifyTrace] complete updating session status', trace);
-        await this.bot.database?.run(
-            `UPDATE verification_sessions 
-             SET status = 'completed', completed_at = CURRENT_TIMESTAMP, completed_by = ?
-             WHERE id = ?`,
-            ['web', session.id]
-        );
-
-        // Log to forensics
-        if (this.bot.forensicsManager) {
-            await this.bot.forensicsManager.logAuditEvent({
-                guildId: session.guild_id,
-                eventType: 'verification_complete',
-                eventCategory: 'verification',
-                executor: { id: session.user_id },
-                target: { id: session.user_id, type: 'user' },
-                metadata: { method: 'web', via: 'dashboard' }
-            });
-        }
-
-        this.bot.logger?.info('[WebVerifyTrace] complete success', trace);
-        this.bot.logger?.info(`[WebVerify] Verified ${session.user_id} in ${session.guild_id}`);
     }
 
     // ==================== Access Code Management ====================
 
     async generateAccessCode(req, res) {
         try {
-            const { guildId, type, permission, expiry, note } = req.body;
+            const body = req.body || {};
+            const guildId = req.guildId || req.params?.guildId || body.guildId;
+            const type = ['single', 'multi', 'unlimited'].includes(body.type) ? body.type : 'single';
+            if (!DASHBOARD_ACCESS_LEVELS.has(String(body.permission || '').toLowerCase())) {
+                return res.status(400).json({ error: 'Permission must be viewer, moderator, or admin' });
+            }
+            const permission = normalizeDashboardAccessLevel(body.permission);
+            const expiry = ['never', '1h', '24h', '7d', '30d'].includes(body.expiry) ? body.expiry : '24h';
+            const note = typeof body.note === 'string' ? body.note.trim().slice(0, 200) : '';
             const userId = req.user?.discordId || req.user?.userId;
 
             if (!guildId || !userId) {
@@ -16352,12 +16957,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 guild.ownerId === userId
             );
 
-            if (!hasAdminAccess && userId !== 'admin') {
+            if (!hasAdminAccess && !(req.user?.role === 'admin' && userId === 'admin')) {
                 return res.status(403).json({ error: 'Admin access required to generate codes' });
             }
 
             // Generate unique code
-            const code = this.generateUniqueCode();
+            const code = this.generateAccessCodeValue();
 
             // Calculate expiry date
             let expiresAt = null;
@@ -16378,7 +16983,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
             await this.bot.database.run(`
                 INSERT INTO access_codes (code, guild_id, permission_level, code_type, max_uses, uses_remaining, created_by, expires_at, note)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `, [code, guildId, permission || 'viewer', type, maxUses, maxUses, userId, expiresAt?.toISOString(), note]);
+            `, [code, guildId, permission, type, maxUses, maxUses, userId, expiresAt?.toISOString(), note]);
 
             this.bot.logger.info(`[AccessCode] Generated code ${code} for guild ${guildId} by ${userId}`);
 
@@ -16386,7 +16991,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
                 success: true,
                 code,
                 expiresAt: expiresAt?.toISOString(),
-                permission: permission || 'viewer',
+                permission,
                 type
             });
         } catch (error) {
@@ -16395,16 +17000,12 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
         }
     }
 
-    generateUniqueCode() {
+    generateAccessCodeValue() {
         const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-        const segments = [];
-        for (let i = 0; i < 4; i++) {
-            let segment = '';
-            for (let j = 0; j < 4; j++) {
-                segment += chars.charAt(Math.floor(Math.random() * chars.length));
-            }
-            segments.push(segment);
-        }
+        const segments = Array.from({ length: 4 }, () => Array.from(
+            { length: 4 },
+            () => chars[crypto.randomInt(0, chars.length)]
+        ).join(''));
         return segments.join('-');
     }
 
@@ -16450,7 +17051,7 @@ ${Object.entries(colors).map(([key, value]) => `    ${key}: ${value};`).join('\n
 
             // Grant dashboard access based on permission level
             await this.bot.database.run(`
-                INSERT OR REPLACE INTO dashboard_access (user_id, guild_id, access_level, granted_by, granted_at)
+                INSERT OR REPLACE INTO dashboard_access (user_id, guild_id, permission_level, granted_by, created_at)
                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
             `, [userId, accessCode.guild_id, accessCode.permission_level, accessCode.created_by]);
 

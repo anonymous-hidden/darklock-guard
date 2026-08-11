@@ -25,6 +25,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const {
+    DEFAULT_LOCALE,
+    getLocaleInfo,
+    getSupportedLocaleCodes,
+    isSupportedLocale,
+    normalizeLocale
+} = require('../i18n/locale-registry');
 
 class LanguageSystem {
     constructor(bot) {
@@ -32,7 +39,7 @@ class LanguageSystem {
         this.db = bot.database?.db || null;
         
         // Supported languages
-        this.supportedLanguages = ['en', 'es', 'de', 'fr', 'pt'];
+        this.supportedLanguages = getSupportedLocaleCodes();
         
         // In-memory cache: guildId -> languageCode
         this.cache = new Map();
@@ -85,19 +92,96 @@ class LanguageSystem {
      */
     async ensureTables() {
         if (!this.db) return;
-        
-        return new Promise((resolve, reject) => {
-            this.db.run(`
+
+        const run = (sql, params = []) => new Promise((resolve, reject) => {
+            this.db.run(sql, params, (err) => {
+                if (err) reject(err);
+                else resolve();
+            });
+        });
+        const get = (sql, params = []) => new Promise((resolve, reject) => {
+            this.db.get(sql, params, (err, row) => {
+                if (err) reject(err);
+                else resolve(row);
+            });
+        });
+
+        await run(`
                 CREATE TABLE IF NOT EXISTS guild_language (
                     guild_id TEXT PRIMARY KEY,
                     language TEXT DEFAULT 'en',
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
-            `, (err) => {
-                if (err) reject(err);
-                else resolve();
-            });
-        });
+            `);
+
+        const legacyTable = await get(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'guild_configs'"
+        );
+        if (!legacyTable) return;
+
+        const placeholders = this.supportedLanguages.map(() => '?').join(', ');
+        await run(`
+            INSERT OR IGNORE INTO guild_language (guild_id, language, updated_at)
+            SELECT guild_id,
+                   CASE
+                       WHEN LOWER(TRIM(language)) IN (${placeholders}) THEN LOWER(TRIM(language))
+                       ELSE ?
+                   END,
+                   CURRENT_TIMESTAMP
+            FROM guild_configs
+        `, [...this.supportedLanguages, DEFAULT_LOCALE]);
+
+        // Recover a damaged authoritative value from a valid compatibility
+        // value before applying the default. Valid authoritative values win.
+        await run(`
+            UPDATE guild_language
+            SET language = (
+                    SELECT LOWER(TRIM(guild_configs.language))
+                    FROM guild_configs
+                    WHERE guild_configs.guild_id = guild_language.guild_id
+                ),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE (language IS NULL OR LOWER(TRIM(language)) NOT IN (${placeholders}))
+              AND EXISTS (
+                    SELECT 1
+                    FROM guild_configs
+                    WHERE guild_configs.guild_id = guild_language.guild_id
+                      AND LOWER(TRIM(guild_configs.language)) IN (${placeholders})
+                )
+        `, [...this.supportedLanguages, ...this.supportedLanguages]);
+
+        await run(`
+            UPDATE guild_language
+            SET language = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE language IS NULL
+               OR LOWER(TRIM(language)) NOT IN (${placeholders})
+        `, [DEFAULT_LOCALE, ...this.supportedLanguages]);
+
+        await run(`
+            UPDATE guild_language
+            SET language = LOWER(TRIM(language)), updated_at = CURRENT_TIMESTAMP
+            WHERE language != LOWER(TRIM(language))
+        `);
+
+        await run(`
+            UPDATE guild_configs
+            SET language = (
+                    SELECT guild_language.language
+                    FROM guild_language
+                    WHERE guild_language.guild_id = guild_configs.guild_id
+                ),
+                updated_at = CURRENT_TIMESTAMP
+            WHERE EXISTS (
+                    SELECT 1
+                    FROM guild_language
+                    WHERE guild_language.guild_id = guild_configs.guild_id
+                )
+              AND COALESCE(LOWER(TRIM(language)), '') != (
+                    SELECT guild_language.language
+                    FROM guild_language
+                    WHERE guild_language.guild_id = guild_configs.guild_id
+                )
+        `);
     }
 
     /**
@@ -105,7 +189,8 @@ class LanguageSystem {
      */
     async loadCacheFromDB() {
         if (!this.db) return;
-        
+
+        this.cache.clear();
         return new Promise((resolve, reject) => {
             this.db.all('SELECT guild_id, language FROM guild_language', [], (err, rows) => {
                 if (err) {
@@ -113,7 +198,7 @@ class LanguageSystem {
                     return;
                 }
                 for (const row of rows || []) {
-                    this.cache.set(row.guild_id, row.language);
+                    this.cache.set(row.guild_id, normalizeLocale(row.language));
                 }
                 resolve();
             });
@@ -125,11 +210,11 @@ class LanguageSystem {
      * Always returns a valid language code
      */
     async getLanguage(guildId) {
-        if (!guildId) return 'en';
+        if (!guildId) return DEFAULT_LOCALE;
         
         // Check cache first
         if (this.cache.has(guildId)) {
-            return this.cache.get(guildId);
+            return normalizeLocale(this.cache.get(guildId));
         }
         
         // Query database
@@ -146,7 +231,7 @@ class LanguageSystem {
                     );
                 });
                 
-                const lang = row?.language || 'en';
+                const lang = normalizeLocale(row?.language);
                 this.cache.set(guildId, lang);
                 return lang;
             } catch (e) {
@@ -154,7 +239,7 @@ class LanguageSystem {
             }
         }
         
-        return 'en';
+        return DEFAULT_LOCALE;
     }
 
     /**
@@ -162,8 +247,8 @@ class LanguageSystem {
      * Uses cache only - call getLanguage() first if needed
      */
     getLanguageSync(guildId) {
-        if (!guildId) return 'en';
-        return this.cache.get(guildId) || 'en';
+        if (!guildId) return DEFAULT_LOCALE;
+        return normalizeLocale(this.cache.get(guildId));
     }
 
     /**
@@ -171,51 +256,95 @@ class LanguageSystem {
      */
     async setLanguage(guildId, language, userId = 'System') {
         // Validate language
-        if (!this.supportedLanguages.includes(language)) {
+        if (!isSupportedLocale(language)) {
             return { 
                 success: false, 
                 error: `Language '${language}' is not supported. Available: ${this.supportedLanguages.join(', ')}` 
             };
         }
 
-        // Update database
+        language = normalizeLocale(language);
+
+        // Keep the authoritative table and the legacy dashboard compatibility
+        // column in one transaction so the two surfaces cannot drift.
         if (this.db) {
             try {
-                await new Promise((resolve, reject) => {
-                    this.db.run(
+                const run = (sql, params = []) => new Promise((resolve, reject) => {
+                    this.db.run(sql, params, (err) => {
+                        if (err) reject(err);
+                        else resolve();
+                    });
+                });
+
+                await run('BEGIN IMMEDIATE');
+                try {
+                    await run(
                         `INSERT INTO guild_language (guild_id, language, updated_at)
                          VALUES (?, ?, CURRENT_TIMESTAMP)
                          ON CONFLICT(guild_id) DO UPDATE SET
                             language = excluded.language,
                             updated_at = CURRENT_TIMESTAMP`,
-                        [guildId, language],
-                        (err) => {
-                            if (err) reject(err);
-                            else resolve();
-                        }
+                        [guildId, language]
                     );
-                });
+                    await run('INSERT OR IGNORE INTO guild_configs (guild_id) VALUES (?)', [guildId]);
+                    await run(
+                        'UPDATE guild_configs SET language = ?, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?',
+                        [language, guildId]
+                    );
+                    await run('COMMIT');
+                } catch (error) {
+                    await run('ROLLBACK').catch(() => {});
+                    throw error;
+                }
             } catch (e) {
                 this.bot.logger?.error('[Language] Failed to save language:', e);
                 return { success: false, error: 'Database error' };
             }
         }
 
-        // Update cache IMMEDIATELY
+        return this.applyPersistedLanguage(guildId, language, userId);
+    }
+
+    async applyPersistedLanguage(guildId, language, userId = 'System') {
+        if (!isSupportedLocale(language)) {
+            return {
+                success: false,
+                error: `Language '${language}' is not supported. Available: ${this.supportedLanguages.join(', ')}`
+            };
+        }
+
+        language = normalizeLocale(language);
         this.cache.set(guildId, language);
 
         if (typeof this.bot.emitSettingChange === 'function') {
-            await this.bot.emitSettingChange(guildId, userId, 'guild_language', language, null, 'configuration').catch(() => {});
+            try {
+                await Promise.resolve(
+                    this.bot.emitSettingChange(
+                        guildId,
+                        userId,
+                        'guild_language',
+                        language,
+                        null,
+                        'configuration'
+                    )
+                );
+            } catch (error) {
+                this.bot.logger?.warn?.(`[Language] Setting-change notification failed: ${error.message}`);
+            }
         }
 
         if (this.bot.dashboard?.broadcastToGuild) {
-            this.bot.dashboard.broadcastToGuild(guildId, {
-                type: 'dashboard_setting_update',
-                guildId,
-                setting: 'guild_language',
-                after: language,
-                changedBy: userId
-            });
+            try {
+                await Promise.resolve(this.bot.dashboard.broadcastToGuild(guildId, {
+                    type: 'dashboard_setting_update',
+                    guildId,
+                    setting: 'guild_language',
+                    after: language,
+                    changedBy: userId
+                }));
+            } catch (error) {
+                this.bot.logger?.warn?.(`[Language] Dashboard broadcast failed: ${error.message}`);
+            }
         }
 
         this.bot.logger?.info(`[Language] Guild ${guildId} language set to ${language}`);
@@ -239,6 +368,7 @@ class LanguageSystem {
      * TRANSLATE with explicit language
      */
     translate(lang, key, vars = {}) {
+        lang = normalizeLocale(lang);
         // Get translation from target language
         let text = this.resolveKey(this.translations[lang], key);
         
@@ -300,14 +430,30 @@ class LanguageSystem {
      * Get language display info
      */
     getLanguageInfo(code) {
-        const info = {
-            en: { name: 'English', flag: '🇬🇧', native: 'English' },
-            es: { name: 'Spanish', flag: '🇪🇸', native: 'Español' },
-            de: { name: 'German', flag: '🇩🇪', native: 'Deutsch' },
-            fr: { name: 'French', flag: '🇫🇷', native: 'Français' },
-            pt: { name: 'Portuguese', flag: '🇧🇷', native: 'Português' }
-        };
-        return info[code] || { name: code, flag: '🌐', native: code };
+        return getLocaleInfo(code);
+    }
+
+    getLanguageName(code) {
+        return this.getLanguageInfo(code).native;
+    }
+
+    getLanguageFlag(code) {
+        return this.getLanguageInfo(code).flag;
+    }
+
+    async createTranslator(guildId) {
+        await this.getLanguage(guildId);
+        return (key, vars = {}) => this.t(guildId, key, vars);
+    }
+
+    async bindInteraction(interaction) {
+        const guildId = interaction?.guildId || interaction?.guild?.id || null;
+        const language = await this.getLanguage(guildId);
+        const translator = (key, vars = {}) => this.translate(language, key, vars);
+
+        interaction.darklockLocale = language;
+        interaction.t = translator;
+        return translator;
     }
 
     /**

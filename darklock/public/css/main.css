@@ -63,6 +63,23 @@ a { color: var(--accent-light); text-decoration: none; transition: color var(--t
 a:hover { color: #a5b4fc; }
 img { max-width: 100%; display: block; }
 
+:focus-visible {
+    outline: 2px solid var(--accent-light);
+    outline-offset: 3px;
+}
+
+.sr-only {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    padding: 0 !important;
+    margin: -1px !important;
+    overflow: hidden !important;
+    clip: rect(0, 0, 0, 0) !important;
+    white-space: nowrap !important;
+    border: 0 !important;
+}
+
 .skip-link {
     position: fixed;
     z-index: 500;
@@ -421,24 +438,6 @@ body.nav-open { overflow: hidden; }
     position: relative;
     max-width: 1080px;
     margin: 0 auto 72px;
-    padding: 34px;
-    background: linear-gradient(155deg, rgba(18, 18, 31, 0.95), rgba(10, 10, 18, 0.93));
-    border: 1px solid rgba(129, 140, 248, 0.2);
-    border-radius: 20px;
-    box-shadow:
-        0 24px 52px rgba(6, 6, 11, 0.5),
-        inset 0 1px 0 rgba(255, 255, 255, 0.05);
-    overflow: hidden;
-}
-
-.sect-head::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background:
-        radial-gradient(circle at 100% 0%, rgba(99, 102, 241, 0.16), transparent 48%),
-        radial-gradient(circle at 0% 100%, rgba(139, 92, 246, 0.12), transparent 46%);
 }
 
 .sect-header-grid {
@@ -545,11 +544,8 @@ body.nav-open { overflow: hidden; }
 }
 
 .sect-ops {
-    border-radius: 14px;
-    border: 1px solid rgba(129, 140, 248, 0.22);
-    background: rgba(255, 255, 255, 0.03);
-    padding: 16px;
-    backdrop-filter: blur(8px);
+    padding: 0;
+    border-top: 1px solid var(--border);
 }
 
 .sect-ops-title {
@@ -897,6 +893,7 @@ body.nav-open { overflow: hidden; }
     font-size: 0.875rem; color: var(--text-secondary);
     line-height: 1.65; max-width: 280px;
 }
+.footer-col h3,
 .footer-col h4 {
     font-size: 0.75rem; font-weight: 700; text-transform: uppercase;
     letter-spacing: 0.06em; margin-bottom: 16px; color: var(--text);
@@ -954,11 +951,10 @@ body.nav-open { overflow: hidden; }
     .hero-stats { gap: 32px; flex-wrap: wrap; }
     .hero-sub { font-size: 1rem; }
     .features { padding: 80px 0; }
-    .sect-head { margin-bottom: 46px; padding: 24px 16px; }
+    .sect-head { margin-bottom: 46px; }
     .sect-sub { font-size: 0.95rem; }
     .sect-points { gap: 8px; }
     .sect-points span { width: auto; justify-content: flex-start; }
-    .sect-ops { padding: 14px; }
     .sect-ops-title { margin-bottom: 6px; }
     .feat-card { min-height: 0; padding: 24px; }
     .feat-foot { padding-top: 12px; margin-top: 12px; }

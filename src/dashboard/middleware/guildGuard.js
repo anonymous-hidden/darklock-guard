@@ -22,6 +22,27 @@ function isValidSnowflake(id) {
     return typeof id === 'string' && /^\d{17,20}$/.test(id);
 }
 
+function resolveRequestGuildId(req) {
+    const candidates = [
+        ['params.guildId', req.params?.guildId],
+        ['params.serverId', req.params?.serverId],
+        ['query.guildId', req.query?.guildId],
+        ['query.serverId', req.query?.serverId],
+        ['body.guildId', req.body?.guildId],
+        ['body.serverId', req.body?.serverId],
+        ['header.x-guild-id', req.headers?.['x-guild-id']],
+        ['header.x-server-id', req.headers?.['x-server-id']]
+    ].filter(([, value]) => value !== undefined && value !== null && value !== '');
+
+    const normalized = candidates.map(([source, value]) => [source, String(value).trim()]);
+    const uniqueIds = [...new Set(normalized.map(([, value]) => value))];
+    if (uniqueIds.length > 1) {
+        return { guildId: null, conflict: true, sources: normalized.map(([source]) => source) };
+    }
+
+    return { guildId: uniqueIds[0] || null, conflict: false, sources: normalized.map(([source]) => source) };
+}
+
 /**
  * Extract guildId from request (params > query > body), validate it,
  * and attach it to req.guildId. Falls back to dashboard.getDefaultGuildId()
@@ -31,22 +52,34 @@ function isValidSnowflake(id) {
  * @param {object} [opts]
  * @param {boolean} [opts.ownerOnly=false] - Require server owner (not just admin/manage perms)
  * @param {boolean} [opts.adminOnly=false] - Require Discord Administrator permission
+ * @param {boolean} [opts.readOnly=false] - Allow viewer-level shared access
  * @returns {Function} Express middleware
  */
 function requireGuildAccess(dashboard, opts = {}) {
-    const { ownerOnly = false, adminOnly = false } = opts;
+    const { ownerOnly = false, adminOnly = false, readOnly = false } = opts;
 
     return async function _guildGuard(req, res, next) {
         try {
             // 1. Ensure user is authenticated (should already be by authenticateToken)
-            if (!req.user || !req.user.userId) {
+            // Authorization identity comes only from the authenticated request.
+            // A dashboard helper may format actor labels, but must not be able to
+            // substitute a different principal for guild access decisions.
+            const requestUserId = req.user?.discordId || req.user?.userId || req.user?.id || req.user?.sub;
+            if (!req.user || !requestUserId) {
                 return res.status(401).json({ error: 'Authentication required' });
             }
 
-            const userId = String(req.user.userId);
+            const userId = String(requestUserId);
 
-            // 2. Resolve guildId from multiple sources
-            let guildId = req.params.guildId || req.query.guildId || req.body?.guildId;
+            // 2. Resolve every supported guild selector and reject ambiguity.
+            const resolved = resolveRequestGuildId(req);
+            if (resolved.conflict) {
+                return res.status(400).json({
+                    error: 'Conflicting guild IDs were provided',
+                    code: 'GUILD_ID_CONFLICT'
+                });
+            }
+            let guildId = resolved.guildId;
 
             // Allow admin users to fall back to default guild
             if (!guildId && userId === 'admin' && typeof dashboard.getDefaultGuildId === 'function') {
@@ -70,9 +103,10 @@ function requireGuildAccess(dashboard, opts = {}) {
             }
 
             // 4. Full guild access check (owner → DB grant → Discord perms → role grant)
-            const access = await dashboard.checkGuildAccess(userId, guildId);
+            const access = await dashboard.checkGuildAccess(userId, guildId, !readOnly);
 
-            if (!access || !access.authorized) {
+            const authorized = access === true || access?.authorized === true;
+            if (!authorized) {
                 return res.status(403).json({
                     error: access?.error || 'You do not have access to this server'
                 });
@@ -214,4 +248,4 @@ class BoundedMap {
     }
 }
 
-module.exports = { requireGuildAccess, isValidSnowflake, BoundedMap };
+module.exports = { requireGuildAccess, resolveRequestGuildId, isValidSnowflake, BoundedMap };

@@ -32,8 +32,14 @@ describe('Security Patch Verification', () => {
             for (const pat of dangerousPatterns) {
                 expect(dashboard).not.toMatch(pat);
             }
-            // Should contain the parameterized version
-            expect(dashboard).toContain("CAST(? AS INTEGER)");
+            const start = dashboard.indexOf('async generateProCode');
+            const end = dashboard.indexOf('async listGeneratedCodes', start);
+            const generateCode = dashboard.slice(start, end);
+
+            expect(generateCode).toContain('VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)');
+            expect(generateCode).toContain('Number.isSafeInteger(requestedDurationDays)');
+            expect(generateCode).toContain('Math.min(Math.max(requestedDurationDays, 1), 3650)');
+            expect(generateCode).not.toMatch(/VALUES\s*\([^)]*\$\{/);
         });
 
         test('CRITICAL 4: createOrUpdateUserRecord has column allowlist', () => {
@@ -261,14 +267,13 @@ describe('Security Patch Verification', () => {
     // HIGH 8: Platform Metrics Auth
     // ----------------------------------------------------------
     describe('Platform Security', () => {
-        test('Metrics endpoint requires auth', () => {
+        test('Platform API endpoints require auth', () => {
             const platform = fs.readFileSync(
-                path.join(__dirname, '..', 'darklock', 'routes', 'platform', 'index.js'), 'utf8'
+                path.join(__dirname, '..', 'darklock', 'routes', 'platform', 'security.js'), 'utf8'
             );
-            const metricsLines = platform.split('\n').filter(l => l.includes('/api/metrics'));
-            const routeLine = metricsLines.find(l => l.includes('router.get'));
-            expect(routeLine).toBeTruthy();
-            expect(routeLine).toContain('requireAuth');
+            const apiRoutes = platform.split('\n').filter(line => /router\.(get|post|put|patch|delete)\('\/api\//.test(line));
+            expect(apiRoutes.length).toBeGreaterThan(0);
+            for (const routeLine of apiRoutes) expect(routeLine).toContain('requireAuth');
         });
     });
 

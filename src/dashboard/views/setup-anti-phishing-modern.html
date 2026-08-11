@@ -382,6 +382,7 @@
             color: var(--ds-danger);
         }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="setup-page" data-premium-page="anti-phishing">
     <!-- Navigation -->
@@ -411,10 +412,10 @@
         </div>
 
         <!-- Info Box -->
-        <div class="info-box">
+        <div class="info-box" id="runtimeStatus" role="status">
             <i class="fas fa-info-circle"></i>
             <div class="info-box-content">
-                <p><strong>How it works:</strong> Anti-phishing scans all messages for suspicious links and automatically takes action based on your settings. Our AI-powered system checks against known phishing databases and analyzes URL patterns in real-time.</p>
+                <p id="runtimeStatusText"><strong>How it works:</strong> DarkLock checks links against known threats, custom domain lists, and suspicious URL patterns, then applies the action you choose.</p>
             </div>
         </div>
 
@@ -442,23 +443,20 @@
                     <label class="setup-form-label">Action on Detection</label>
                     <p class="setup-form-desc">What happens when a phishing link is detected</p>
                     <select class="setup-form-select" id="actionType">
-                        <option value="delete">🗑️ Delete Message</option>
-                        <option value="delete_warn">⚠️ Delete & Warn User</option>
-                        <option value="delete_timeout">⏱️ Delete & Timeout (1 hour)</option>
-                        <option value="delete_kick">👢 Delete & Kick User</option>
-                        <option value="delete_ban">🔨 Delete & Ban User</option>
+                        <option value="delete">Delete message</option>
+                        <option value="warn">Delete and warn user</option>
+                        <option value="timeout">Delete and timeout for 24 hours</option>
+                        <option value="kick">Delete and kick user</option>
+                        <option value="ban">Delete and ban user</option>
                     </select>
                 </div>
 
                 <div class="setup-toggle-row">
                     <div class="setup-toggle-info">
-                        <h4>Log to Moderation Channel</h4>
-                        <p>Send alerts when phishing links are detected</p>
+                        <h4>Security audit record</h4>
+                        <p>Detections are retained in the security log for review.</p>
                     </div>
-                    <label class="ds-toggle">
-                        <input type="checkbox" id="logDetections">
-                        <span class="ds-toggle-slider"></span>
-                    </label>
+                    <span class="ds-badge ds-badge-enabled">Always on</span>
                 </div>
             </div>
         </div>
@@ -475,12 +473,9 @@
                 <div class="setup-toggle-row">
                     <div class="setup-toggle-info">
                         <h4>Scam Link Database</h4>
-                        <p>Check against known phishing databases</p>
+                        <p>Check against DarkLock's maintained threat data.</p>
                     </div>
-                    <label class="ds-toggle">
-                        <input type="checkbox" id="useDatabase" checked>
-                        <span class="ds-toggle-slider"></span>
-                    </label>
+                    <span class="ds-badge ds-badge-enabled">Active</span>
                 </div>
 
                 <div class="setup-toggle-row">
@@ -488,10 +483,7 @@
                         <h4>Discord Nitro Scams</h4>
                         <p>Detect fake Discord Nitro gift links</p>
                     </div>
-                    <label class="ds-toggle">
-                        <input type="checkbox" id="detectNitroScams" checked>
-                        <span class="ds-toggle-slider"></span>
-                    </label>
+                    <span class="ds-badge ds-badge-enabled">Active</span>
                 </div>
 
                 <div class="setup-toggle-row">
@@ -562,6 +554,22 @@
                         </button>
                     </div>
                 </div>
+
+                <div class="setup-form-group">
+                    <label class="setup-form-label">Whitelisted Channels</label>
+                    <p class="setup-form-desc">Messages in trusted channels are not scanned by Anti-Phishing.</p>
+                    <div class="domain-list" id="whitelistChannels">
+                        <div style="text-align: center; padding: 20px; color: var(--ds-text-muted); font-size: 14px;">
+                            No whitelisted channels yet
+                        </div>
+                    </div>
+                    <div class="add-domain-row" style="margin-top: var(--ds-space-md);">
+                        <select class="setup-form-select" id="whitelistChannelInput" style="flex: 1;"></select>
+                        <button class="ds-btn ds-btn-secondary" type="button" onclick="addWhitelistChannel()">
+                            <i class="fas fa-plus"></i> Add
+                        </button>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -591,6 +599,8 @@
         let currentGuildId = null;
         let whitelistedDomains = [];
         let blacklistedDomains = [];
+        let whitelistedChannels = [];
+        let availableChannels = [];
 
         document.addEventListener('DOMContentLoaded', async () => {
             await SecureAuth.init();
@@ -601,6 +611,7 @@
             }
 
             await loadSettings();
+            await loadChannels();
         });
 
         async function loadSettings() {
@@ -609,24 +620,49 @@
                     credentials: 'include'
                 });
 
-                if (response.ok) {
-                    const settings = await response.json();
-                    
-                    document.getElementById('antiphishingEnabled').checked = settings.enabled || false;
-                    document.getElementById('actionType').value = settings.actionType || 'delete';
-                    document.getElementById('logDetections').checked = settings.logDetections !== false;
-                    document.getElementById('useDatabase').checked = settings.useDatabase !== false;
-                    document.getElementById('detectNitroScams').checked = settings.detectNitroScams !== false;
-                    document.getElementById('blockShorteners').checked = settings.blockShorteners || false;
-                    document.getElementById('blockIpLinks').checked = settings.blockIpLinks || false;
+                if (!response.ok) {
+                    const error = await response.json().catch(() => ({}));
+                    throw new Error(error.error || 'Unable to load anti-phishing settings');
+                }
 
-                    whitelistedDomains = settings.whitelistedDomains || [];
-                    blacklistedDomains = settings.blacklistedDomains || [];
-                    
-                    renderDomainLists();
+                const settings = await response.json();
+                document.getElementById('antiphishingEnabled').checked = settings.enabled || false;
+                document.getElementById('actionType').value = settings.actionType || 'delete';
+                document.getElementById('blockShorteners').checked = settings.blockShorteners || false;
+                document.getElementById('blockIpLinks').checked = settings.blockIpLinks || false;
+
+                whitelistedDomains = settings.whitelistedDomains || [];
+                blacklistedDomains = settings.blacklistedDomains || [];
+                whitelistedChannels = settings.whitelistedChannels || [];
+                renderDomainLists();
+
+                const status = document.getElementById('runtimeStatus');
+                const statusText = document.getElementById('runtimeStatusText');
+                if (settings.entitlement && !settings.entitlement.active) {
+                    status.className = 'warning-box';
+                    statusText.textContent = 'Anti-Phishing is saved but inactive at runtime because this server does not currently have an active Pro or Enterprise plan.';
+                } else if (settings.runtimeEnabled) {
+                    status.className = 'info-box';
+                    statusText.textContent = 'Protection is active. Custom blocklists, known threats, and suspicious URL patterns are checked on new and edited messages.';
                 }
             } catch (error) {
                 console.error('Error loading settings:', error);
+                showStatus('error', error.message || 'Unable to load anti-phishing settings');
+            }
+        }
+
+        async function loadChannels() {
+            const select = document.getElementById('whitelistChannelInput');
+            try {
+                const response = await fetch(`/api/guild/${currentGuildId}/channels`, { credentials: 'include' });
+                if (!response.ok) throw new Error('Unable to load server channels');
+                availableChannels = (await response.json()).filter(channel =>
+                    channel.botCanView && [0, 5].includes(channel.type)
+                );
+                renderChannelList();
+            } catch (error) {
+                console.error('Error loading channels:', error);
+                select.innerHTML = '<option value="">Unable to load channels</option>';
             }
         }
 
@@ -640,7 +676,7 @@
             } else {
                 whitelistContainer.innerHTML = whitelistedDomains.map((domain, index) => `
                     <div class="domain-item">
-                        <code>${domain}</code>
+                        <code>${escapeHtml(domain)}</code>
                         <button onclick="removeWhitelistDomain(${index})">
                             <i class="fas fa-times"></i> Remove
                         </button>
@@ -654,13 +690,56 @@
             } else {
                 blacklistContainer.innerHTML = blacklistedDomains.map((domain, index) => `
                     <div class="domain-item">
-                        <code>${domain}</code>
+                        <code>${escapeHtml(domain)}</code>
                         <button onclick="removeBlacklistDomain(${index})">
                             <i class="fas fa-times"></i> Remove
                         </button>
                     </div>
                 `).join('');
             }
+
+            renderChannelList();
+        }
+
+        function renderChannelList() {
+            const container = document.getElementById('whitelistChannels');
+            const select = document.getElementById('whitelistChannelInput');
+            const selected = new Set(whitelistedChannels);
+            const labelFor = id => availableChannels.find(channel => channel.id === id)?.name || `Unknown channel (${id})`;
+
+            container.innerHTML = whitelistedChannels.length === 0
+                ? '<div style="text-align: center; padding: 20px; color: var(--ds-text-muted); font-size: 14px;">No whitelisted channels yet</div>'
+                : whitelistedChannels.map((id, index) => `
+                    <div class="domain-item">
+                        <code>#${escapeHtml(labelFor(id))}</code>
+                        <button type="button" onclick="removeWhitelistChannel(${index})"><i class="fas fa-times"></i> Remove</button>
+                    </div>
+                `).join('');
+
+            const choices = availableChannels.filter(channel => !selected.has(channel.id));
+            select.innerHTML = choices.length
+                ? '<option value="">Choose a channel</option>' + choices.map(channel =>
+                    `<option value="${escapeHtml(channel.id)}">#${escapeHtml(channel.name)}</option>`
+                ).join('')
+                : '<option value="">No eligible channels available</option>';
+        }
+
+        function addWhitelistChannel() {
+            const channelId = document.getElementById('whitelistChannelInput').value;
+            if (!channelId || whitelistedChannels.includes(channelId)) return;
+            whitelistedChannels.push(channelId);
+            renderChannelList();
+        }
+
+        function removeWhitelistChannel(index) {
+            whitelistedChannels.splice(index, 1);
+            renderChannelList();
+        }
+
+        function escapeHtml(value) {
+            return String(value).replace(/[&<>"']/g, character => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            })[character]);
         }
 
         function addWhitelistDomain() {
@@ -713,17 +792,15 @@
             const settings = {
                 enabled: document.getElementById('antiphishingEnabled').checked,
                 actionType: document.getElementById('actionType').value,
-                logDetections: document.getElementById('logDetections').checked,
-                useDatabase: document.getElementById('useDatabase').checked,
-                detectNitroScams: document.getElementById('detectNitroScams').checked,
                 blockShorteners: document.getElementById('blockShorteners').checked,
                 blockIpLinks: document.getElementById('blockIpLinks').checked,
                 whitelistedDomains: whitelistedDomains,
-                blacklistedDomains: blacklistedDomains
+                blacklistedDomains: blacklistedDomains,
+                whitelistedChannels: whitelistedChannels
             };
 
             try {
-                const response = await fetch(`/api/settings/antiphishing?guildId=${currentGuildId}`, {
+                const response = await SecureAuth.fetch(`/api/settings/antiphishing?guildId=${currentGuildId}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     credentials: 'include',
@@ -731,10 +808,13 @@
                 });
 
                 if (response.ok) {
-                    showStatus('success', 'Settings saved successfully!');
+                    const result = await response.json();
+                    showStatus('success', result.logDispatched
+                        ? 'Settings saved and a server audit log was sent.'
+                        : 'Settings saved. The audit record was stored; configure dashboard logs to post it in Discord.');
                 } else {
                     const error = await response.json();
-                    showStatus('error', error.message || 'Failed to save settings');
+                    showStatus('error', error.error || 'Failed to save settings');
                 }
             } catch (error) {
                 showStatus('error', 'An error occurred while saving settings');

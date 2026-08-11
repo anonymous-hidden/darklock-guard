@@ -54,6 +54,7 @@
             display: flex;
             align-items: center;
             gap: var(--ds-space-lg);
+            min-width: 0;
         }
 
         .console-title {
@@ -116,6 +117,7 @@
             display: flex;
             align-items: center;
             gap: var(--ds-space-sm);
+            min-width: 0;
         }
 
         .console-main {
@@ -135,19 +137,11 @@
             min-height: 0;
         }
 
-        @media (max-width: 1024px) {
-            .console-panels {
-                grid-template-columns: 1fr;
-            }
-            .console-sidebar {
-                display: none;
-            }
-        }
-
         /* Main Console Window */
         .console-window {
             display: flex;
             flex-direction: column;
+            min-width: 0;
             background: #0d1117;
             border: 1px solid var(--ds-border);
             border-radius: var(--ds-radius-lg);
@@ -196,6 +190,7 @@
             font-size: 13px;
             line-height: 1.7;
             overflow-y: auto;
+            overflow-x: hidden;
             min-height: 400px;
         }
 
@@ -245,42 +240,14 @@
         .console-message {
             color: #e6edf3;
             flex: 1;
+            min-width: 0;
+            overflow-wrap: anywhere;
             word-break: break-word;
         }
 
         .console-message.error { color: var(--ds-danger); }
         .console-message.warn { color: var(--ds-warning); }
         .console-message.success { color: var(--ds-success); }
-
-        /* Console Input */
-        .console-input-wrapper {
-            display: flex;
-            align-items: center;
-            padding: var(--ds-space-sm) var(--ds-space-md);
-            background: rgba(255, 255, 255, 0.03);
-            border-top: 1px solid var(--ds-border);
-        }
-
-        .console-prompt {
-            color: var(--ds-success);
-            font-family: var(--ds-font-mono);
-            font-size: 13px;
-            margin-right: var(--ds-space-sm);
-        }
-
-        .console-input {
-            flex: 1;
-            background: transparent;
-            border: none;
-            color: var(--ds-text-primary);
-            font-family: var(--ds-font-mono);
-            font-size: 13px;
-            outline: none;
-        }
-
-        .console-input::placeholder {
-            color: var(--ds-text-muted);
-        }
 
         /* Sidebar */
         .console-sidebar {
@@ -338,40 +305,6 @@
             letter-spacing: 0.5px;
         }
 
-        /* Quick Commands */
-        .quick-commands {
-            display: flex;
-            flex-direction: column;
-            gap: var(--ds-space-xs);
-        }
-
-        .quick-command {
-            display: flex;
-            align-items: center;
-            gap: var(--ds-space-sm);
-            padding: var(--ds-space-sm) var(--ds-space-md);
-            background: var(--ds-surface-2);
-            border: none;
-            border-radius: var(--ds-radius-md);
-            color: var(--ds-text-secondary);
-            font-size: 12px;
-            font-family: var(--ds-font-mono);
-            cursor: pointer;
-            transition: all var(--ds-transition-fast);
-            text-align: left;
-        }
-
-        .quick-command:hover {
-            background: var(--ds-primary-bg);
-            color: var(--ds-primary);
-        }
-
-        .quick-command i {
-            width: 16px;
-            text-align: center;
-            font-size: 11px;
-        }
-
         /* Filter Tags */
         .filter-tags {
             display: flex;
@@ -415,7 +348,92 @@
         .filter-tag.active {
             box-shadow: 0 0 0 2px currentColor;
         }
+
+        @media (max-width: 1024px) {
+            .console-main {
+                overflow: visible;
+            }
+
+            .console-panels {
+                grid-template-columns: minmax(0, 1fr);
+                flex: none;
+            }
+
+            .console-sidebar {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                align-items: start;
+            }
+        }
+
+        @media (max-width: 720px) {
+            .console-header {
+                flex-wrap: wrap;
+                align-items: flex-start;
+                gap: var(--ds-space-sm);
+                padding: var(--ds-space-md);
+            }
+
+            .console-header-left {
+                width: 100%;
+                flex-wrap: wrap;
+                gap: var(--ds-space-sm);
+            }
+
+            .console-controls {
+                width: 100%;
+                flex-wrap: wrap;
+            }
+
+            .console-controls .ds-btn {
+                flex: 1 1 7rem;
+                justify-content: center;
+            }
+
+            .console-main {
+                min-width: 0;
+                padding: var(--ds-space-md);
+                gap: var(--ds-space-md);
+            }
+
+            .console-sidebar {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .console-window-header {
+                gap: var(--ds-space-sm);
+            }
+
+            .console-window-title {
+                min-width: 0;
+                text-align: center;
+                overflow-wrap: anywhere;
+            }
+
+            .console-output {
+                min-height: 360px;
+                max-height: 65vh;
+                padding: var(--ds-space-sm);
+            }
+
+            .console-line {
+                display: grid;
+                grid-template-columns: auto minmax(0, 1fr);
+                column-gap: var(--ds-space-sm);
+                align-items: start;
+            }
+
+            .console-time,
+            .console-level {
+                min-width: 0;
+            }
+
+            .console-message {
+                grid-column: 1 / -1;
+            }
+        }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="console-page">
     <!-- Header -->
@@ -472,12 +490,6 @@
                         <span class="console-message">Connecting to bot console...</span>
                     </div>
                 </div>
-                <div class="console-input-wrapper">
-                    <span class="console-prompt">$</span>
-                    <input type="text" class="console-input" id="consoleInput" 
-                           placeholder="Type a command (help for available commands)"
-                           onkeypress="handleInput(event)">
-                </div>
             </div>
 
             <!-- Sidebar -->
@@ -522,31 +534,6 @@
                     </div>
                 </div>
 
-                <!-- Quick Commands -->
-                <div class="sidebar-card">
-                    <div class="sidebar-card-title">
-                        <i class="fas fa-bolt"></i>
-                        Quick Commands
-                    </div>
-                    <div class="quick-commands">
-                        <button class="quick-command" onclick="runCommand('status')">
-                            <i class="fas fa-heartbeat"></i> status
-                        </button>
-                        <button class="quick-command" onclick="runCommand('stats')">
-                            <i class="fas fa-chart-line"></i> stats
-                        </button>
-                        <button class="quick-command" onclick="runCommand('guilds')">
-                            <i class="fas fa-server"></i> guilds
-                        </button>
-                        <button class="quick-command" onclick="runCommand('memory')">
-                            <i class="fas fa-memory"></i> memory
-                        </button>
-                        <button class="quick-command" onclick="runCommand('help')">
-                            <i class="fas fa-question-circle"></i> help
-                        </button>
-                    </div>
-                </div>
-
                 <!-- System Info -->
                 <div class="sidebar-card">
                     <div class="sidebar-card-title">
@@ -583,6 +570,8 @@
         let ws = null;
         let pollingStarted = false;
         let reconnectAttempts = 0;
+        let reconnectResetTimer = null;
+        let polledLogKeys = new Set();
         const maxReconnectAttempts = 10;
 
         // Storage keys
@@ -590,13 +579,40 @@
         const STORAGE_TIMESTAMP_KEY = 'darklock_console_timestamp';
         const MAX_STORAGE_AGE = 24 * 60 * 60 * 1000; // 24 hours
 
+        function getSelectedGuildId() {
+            const params = new URLSearchParams(window.location.search);
+            const candidates = [
+                params.get('guildId'),
+                params.get('guild'),
+                window.selectedGuildId
+            ];
+
+            try {
+                candidates.push(
+                    localStorage.getItem('selectedGuildId'),
+                    localStorage.getItem('selectedGuild')
+                );
+            } catch (e) {
+                // Storage may be unavailable in privacy-restricted contexts.
+            }
+
+            const guildId = candidates.find(value => typeof value === 'string' && value.trim());
+            return guildId ? guildId.trim() : null;
+        }
+
         // Initialize
         document.addEventListener('DOMContentLoaded', () => {
             loadFromStorage();
-            connectWebSocket();
             updateUptime();
             setInterval(updateUptime, 1000);
             setInterval(saveToStorage, 10000); // Auto-save every 10 seconds
+
+            if (getSelectedGuildId()) {
+                connectWebSocket();
+            } else {
+                updateStatus('disconnected');
+                addLine('error', 'Select a server before opening the bot console.');
+            }
         });
 
         function connectWebSocket() {
@@ -604,14 +620,22 @@
             
             // Try WebSocket connection
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            const wsUrl = `${protocol}//${window.location.host}/ws`;
+            const guildId = getSelectedGuildId();
+            if (!guildId) {
+                updateStatus('disconnected');
+                return;
+            }
+            const wsUrl = `${protocol}//${window.location.host}/ws?guildId=${encodeURIComponent(guildId)}`;
             
             try {
                 ws = new WebSocket(wsUrl);
                 
                 ws.onopen = () => {
                     updateStatus('live');
-                    reconnectAttempts = 0;
+                    clearTimeout(reconnectResetTimer);
+                    reconnectResetTimer = setTimeout(() => {
+                        reconnectAttempts = 0;
+                    }, 10000);
                     addLine('info', 'Connected to bot console');
                 };
                 
@@ -619,14 +643,24 @@
                     if (isPaused) return;
                     try {
                         const data = JSON.parse(event.data);
-                        addLine(data.level || 'info', data.message || event.data);
+                        const level = normalizeLogLevel(data.level);
+                        const message = data.message || event.data;
+                        reconnectAttempts = 0;
+                        markLogSeen(data, level, message);
+                        addLine(level, message, data.timestamp);
                     } catch {
                         addLine('info', event.data);
                     }
                 };
                 
-                ws.onclose = () => {
+                ws.onclose = (event) => {
+                    clearTimeout(reconnectResetTimer);
                     updateStatus('disconnected');
+                    if (event.code === 4401 || event.code === 4403) {
+                        addLine('warn', 'Live connection unavailable. Switching to polling mode.');
+                        startPolling();
+                        return;
+                    }
                     if (reconnectAttempts < maxReconnectAttempts) {
                         reconnectAttempts++;
                         const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
@@ -658,18 +692,79 @@
             // Fallback to polling if WebSocket fails — guard against multiple calls
             if (pollingStarted) return;
             pollingStarted = true;
-            setInterval(async () => {
+            updateStatus('polling');
+
+            const poll = async () => {
                 if (isPaused) return;
-                try {
-                    const res = await fetch('/api/console/logs?limit=10', { credentials: 'include' });
-                    if (res.ok) {
-                        const data = await res.json();
-                        // Handle polled logs
-                    }
-                } catch (e) {
-                    // Silent fail for polling
+                const guildId = getSelectedGuildId();
+                if (!guildId) {
+                    updateStatus('disconnected');
+                    return;
                 }
-            }, 5000);
+
+                try {
+                    const res = await fetch(`/api/logs/${encodeURIComponent(guildId)}?limit=10`, {
+                        credentials: 'include'
+                    });
+                    if (!res.ok) {
+                        updateStatus('disconnected');
+                        return;
+                    }
+                    renderFetchedLogs(await res.json());
+                    updateStatus('polling');
+                } catch (e) {
+                    updateStatus('disconnected');
+                }
+            };
+
+            poll();
+            setInterval(poll, 5000);
+        }
+
+        function normalizeLogLevel(level) {
+            const normalized = String(level || 'info').toLowerCase();
+            if (normalized === 'warning') return 'warn';
+            return ['info', 'warn', 'error', 'debug', 'success'].includes(normalized)
+                ? normalized
+                : 'info';
+        }
+
+        function markLogSeen(entry, level, message) {
+            const timestamp = entry && typeof entry === 'object'
+                ? entry.timestamp || entry.time || entry.createdAt || entry.created_at
+                : null;
+            if (!timestamp) return false;
+
+            const parsedTimestamp = new Date(timestamp).getTime();
+            const timestampKey = Number.isNaN(parsedTimestamp) ? String(timestamp) : parsedTimestamp;
+            const key = `${timestampKey}|${level}|${message}`;
+            if (polledLogKeys.has(key)) return true;
+            polledLogKeys.add(key);
+
+            if (polledLogKeys.size > 2000) {
+                polledLogKeys = new Set(Array.from(polledLogKeys).slice(-1000));
+            }
+            return false;
+        }
+
+        function renderFetchedLogs(data) {
+            const logs = Array.isArray(data)
+                ? data
+                : data?.logs || data?.messages || data?.entries || [];
+
+            if (!Array.isArray(logs)) return;
+
+            logs.slice(-10).forEach(entry => {
+                const message = typeof entry === 'string'
+                    ? entry
+                    : entry?.message ?? entry?.text ?? entry?.output;
+                if (message == null) return;
+
+                const level = normalizeLogLevel(typeof entry === 'object' ? entry.level : 'info');
+                if (markLogSeen(entry, level, message)) return;
+                const timestamp = typeof entry === 'object' ? entry.timestamp || entry.time : null;
+                addLine(level, String(message), timestamp);
+            });
         }
 
         function saveToStorage() {
@@ -709,6 +804,7 @@
                         // Restore lines to DOM
                         const output = document.getElementById('consoleOutput');
                         consoleLines.forEach(line => {
+                            markLogSeen(line, normalizeLogLevel(line.level), line.message);
                             const lineEl = document.createElement('div');
                             lineEl.className = 'console-line';
                             lineEl.dataset.level = line.level;
@@ -758,6 +854,10 @@
                     statusEl.classList.add('paused');
                     statusText.textContent = 'Paused';
                     break;
+                case 'polling':
+                    statusEl.classList.add('paused');
+                    statusText.textContent = 'Polling';
+                    break;
                 case 'connecting':
                     statusEl.classList.add('disconnected');
                     statusText.textContent = 'Connecting...';
@@ -769,16 +869,19 @@
             }
         }
 
-        function addLine(level, message) {
+        function addLine(level, message, timestamp) {
             const output = document.getElementById('consoleOutput');
-            const now = new Date();
+            const parsedDate = timestamp ? new Date(timestamp) : new Date();
+            const now = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
             const time = now.toTimeString().split(' ')[0];
+            level = normalizeLogLevel(level);
+            message = String(message);
             
             lineCount++;
             if (level === 'error') errorCount++;
             if (level === 'warn') warningCount++;
             
-            const line = { time, level, message };
+            const line = { time, level, message, timestamp: now.getTime() };
             consoleLines.push(line);
             
             // Keep only last 1000 lines
@@ -811,7 +914,7 @@
         }
 
         function escapeHtml(str) {
-            return str.replace(/&/g, '&amp;')
+            return String(str).replace(/&/g, '&amp;')
                       .replace(/</g, '&lt;')
                       .replace(/>/g, '&gt;');
         }
@@ -849,7 +952,11 @@
             } else {
                 icon.className = 'fas fa-pause';
                 text.textContent = 'Pause';
-                updateStatus('live');
+                updateStatus(
+                    pollingStarted
+                        ? 'polling'
+                        : ws?.readyState === WebSocket.OPEN ? 'live' : 'disconnected'
+                );
             }
         }
 
@@ -898,69 +1005,12 @@
             // Apply filter to existing lines
             document.querySelectorAll('.console-line').forEach(line => {
                 if (filter === 'all') {
-                    line.style.display = 'flex';
+                    line.style.display = '';
                 } else {
-                    line.style.display = line.dataset.level === filter ? 'flex' : 'none';
+                    line.style.display = line.dataset.level === filter ? '' : 'none';
                 }
             });
         }
-
-        function handleInput(event) {
-            if (event.key === 'Enter') {
-                const input = document.getElementById('consoleInput');
-                const command = input.value.trim();
-                
-                if (command) {
-                    runCommand(command);
-                    input.value = '';
-                }
-            }
-        }
-
-        function runCommand(command) {
-            addLine('info', `$ ${command}`);
-            
-            // Handle local commands
-            switch(command.toLowerCase()) {
-                case 'help':
-                    addLine('info', 'Available commands: status, stats, guilds, memory, clear, help');
-                    break;
-                case 'clear':
-                    clearConsole();
-                    break;
-                default:
-                    // Send to server
-                    fetch('/api/console/command', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        credentials: 'include',
-                        body: JSON.stringify({ command })
-                    }).then(res => res.json())
-                      .then(data => {
-                          if (data.output) {
-                              data.output.split('\n').forEach(line => {
-                                  addLine('info', line);
-                              });
-                          }
-                      })
-                      .catch(err => {
-                          addLine('error', 'Command failed: ' + err.message);
-                      });
-            }
-        }
-
-        // Demo data for visual preview
-        setTimeout(() => {
-            addLine('success', 'DarkLock v2.5.0 initialized');
-            addLine('info', 'Loaded 47 commands across 8 categories');
-            addLine('info', 'Connected to 5 guilds, serving 2,847 members');
-            addLine('debug', 'WebSocket heartbeat: 45ms latency');
-        }, 500);
-
-        setTimeout(() => {
-            addLine('info', '[Command] /help executed by user#1234 in General');
-            addLine('warn', '[AntiSpam] Rate limit warning for user#5678');
-        }, 2000);
     </script>
 </body>
 </html>

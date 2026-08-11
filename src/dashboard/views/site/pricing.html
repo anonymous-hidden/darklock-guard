@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Pricing — Darklock</title>
-    <meta name="description" content="Darklock pricing. Core protection is free. Pro billing launches soon — Pro features are currently free for everyone. Enterprise unlocks multi-server moderation.">
+    <meta name="description" content="Darklock pricing. Core protection is free forever. Pro adds advanced protection for one server. Enterprise covers every server you manage, with first access to new features.">
     <meta name="theme-color" content="#0b0d12">
     <link rel="canonical" href="https://darklock.net/site/pricing">
     <link rel="icon" type="image/png" href="/site/images/darklock-logo.png">
@@ -41,18 +41,20 @@
     <main id="main">
         <section class="page-head">
             <div class="container">
-                <span class="kicker">Pricing</span>
-                <h1>Start free. Upgrade when it matters.</h1>
-                <p>Core protection costs nothing. Pro billing hasn't launched yet, so Pro features are currently free for everyone. Enterprise unlocks the full multi-server network.</p>
+                <span class="kicker" data-i18n="publicContent.siteSecondary.pages.pricing.kicker">Pricing</span>
+                <h1 data-i18n="publicContent.siteSecondary.pages.pricing.title">Start free. Upgrade when it matters.</h1>
+                <p data-i18n="publicContent.siteSecondary.pages.pricing.lead">Core protection costs nothing, forever. Pro hardens a single server with anti-nuke, backups and advanced tooling. Enterprise covers every server you own or manage — and gets new features first.</p>
             </div>
         </section>
 
-        <section class="section" style="padding-top:0.5rem">
+        <section class="section pricing-plans-section" aria-labelledby="pricingPlansHeading">
             <div class="container">
-                <div class="notice-banner" id="freeNotice" hidden>
-                    Pro billing is not live yet — every Pro feature is currently free. Add Darklock and use them today.
+                <h2 class="sr-only" id="pricingPlansHeading">Darklock plans</h2>
+                <div class="pricing-status" id="pricingStatus" role="status" aria-live="polite">Loading verified prices from the billing service.</div>
+                <div class="pricing-interval reveal" role="group" aria-label="Billing interval">
+                    <button type="button" data-pricing-interval="monthly" aria-pressed="true">Monthly</button>
+                    <button type="button" data-pricing-interval="yearly" aria-pressed="false">Yearly</button>
                 </div>
-
                 <div class="plans reveal">
                     <div class="plan">
                         <h3>Free</h3>
@@ -70,35 +72,86 @@
                     </div>
 
                     <div class="plan featured">
-                        <span class="plan-tag">Currently free for everyone</span>
+                        <span class="plan-tag">Most popular</span>
                         <h3>Pro</h3>
-                        <div class="plan-price">$5 <small>/mo when billing launches</small></div>
-                        <p class="plan-desc">Advanced protection for growing servers. Billing isn't live yet — use it free today.</p>
+                        <div class="plan-price"><span data-public-price="pro">Loading price</span> <small data-public-period="pro"></small></div>
+                        <p class="pricing-plan-saving" data-public-saving="pro"></p>
+                        <p class="pricing-plan-availability" data-public-availability="pro"></p>
+                        <p class="plan-desc">Advanced protection for one server of your choice. You pick the server at checkout.</p>
                         <ul class="plan-list">
                             <li>Everything in Free</li>
-                            <li>Anti-nuke and webhook protection</li>
-                            <li>Advanced automod (<code>/automod</code>)</li>
-                            <li>Ticket and appeal systems</li>
-                            <li>Server backups and analytics</li>
-                            <li>Modmail, schedules and trust scores</li>
+                            <li>Anti-nuke with quarantine &amp; restore</li>
+                            <li>Server backups (10 slots)</li>
+                            <li>Setup wizard, onboarding &amp; reaction roles</li>
+                            <li>Analytics exports and reports</li>
+                            <li>XP system and AI ticket summaries</li>
+                            <li>25 protected roles, 50 custom filters</li>
                         </ul>
-                        <a href="/invite" class="btn btn-primary btn-full js-invite">Use Pro free today</a>
+                        <a href="https://admin.darklock.net/payment.html?plan=pro" class="btn btn-primary btn-full" data-pricing-cta="pro" data-default-label="Get Pro">Get Pro</a>
                     </div>
 
                     <div class="plan">
                         <h3>Enterprise</h3>
-                        <div class="plan-price">$50 <small>/mo</small></div>
-                        <p class="plan-desc">Full multi-server moderation for networks and large communities.</p>
+                        <div class="plan-price"><span data-public-price="enterprise">Loading price</span> <small data-public-period="enterprise"></small></div>
+                        <p class="pricing-plan-saving" data-public-saving="enterprise"></p>
+                        <p class="pricing-plan-availability" data-public-availability="enterprise"></p>
+                        <p class="plan-desc">Covers every server you own or manage. New features land here first.</p>
                         <ul class="plan-list">
-                            <li>Everything in Pro</li>
-                            <li>Multi-server moderation and sync</li>
-                            <li>Shared threat intelligence</li>
-                            <li>Network watchlist and audit log</li>
-                            <li>Role-based dashboard access</li>
+                            <li>Everything in Pro — on all your servers</li>
+                            <li>Voice monitoring &amp; channel access control</li>
+                            <li>Trust scores and scheduled announcements</li>
+                            <li>Unlimited protected roles, filters &amp; backups</li>
+                            <li>Early access to new features</li>
                             <li>Priority support</li>
                         </ul>
-                        <a href="/payment" class="btn btn-ghost btn-full">Get Enterprise</a>
+                        <a href="https://admin.darklock.net/payment.html?plan=enterprise" class="btn btn-ghost btn-full" data-pricing-cta="enterprise" data-default-label="Get Enterprise">Get Enterprise</a>
                     </div>
+                </div>
+
+                <p class="plans-note reveal" style="color:var(--text-dim);font-size:0.9rem;margin-top:1rem;text-align:center">
+                    Prices shown at checkout are authoritative and processed securely by Stripe. Cancel anytime from the billing portal — access continues until the end of the paid period.
+                </p>
+            </div>
+        </section>
+
+        <section class="section">
+            <div class="container">
+                <div class="section-head center reveal">
+                    <span class="kicker">Compare</span>
+                    <h2>What each plan includes</h2>
+                </div>
+                <div class="pricing-comparison reveal" tabindex="0" role="region" aria-label="Scrollable plan comparison">
+                    <table class="cmp">
+                        <caption class="sr-only">Darklock Free, Pro and Enterprise capability comparison</caption>
+                        <thead>
+                            <tr><th scope="col">Feature</th><th scope="col">Free</th><th scope="col">Pro</th><th scope="col">Enterprise</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr class="grp"><td colspan="4">Core protection</td></tr>
+                            <tr><td>Anti-raid &amp; anti-spam</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Anti-phishing filtering</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Verification gate</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Moderation commands &amp; logs</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Web dashboard</td><td class="yes">✓</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr class="grp"><td colspan="4">Advanced protection</td></tr>
+                            <tr><td>Anti-nuke (whitelist, quarantine, restore)</td><td class="no">—</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Advanced anti-raid &amp; emoji-spam settings</td><td class="no">—</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Server backups</td><td class="lim">1 slot</td><td class="lim">10 slots</td><td class="yes">Unlimited</td></tr>
+                            <tr><td>Protected roles</td><td class="lim">3</td><td class="lim">25</td><td class="yes">Unlimited</td></tr>
+                            <tr><td>Custom filters</td><td class="lim">5</td><td class="lim">50</td><td class="yes">Unlimited</td></tr>
+                            <tr class="grp"><td colspan="4">Server management</td></tr>
+                            <tr><td>Setup wizard &amp; onboarding</td><td class="no">—</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Reaction roles &amp; XP system</td><td class="no">—</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>Analytics exports &amp; reports</td><td class="no">—</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr><td>AI ticket summaries</td><td class="no">—</td><td class="yes">✓</td><td class="yes">✓</td></tr>
+                            <tr class="grp"><td colspan="4">Enterprise</td></tr>
+                            <tr><td>Covers all servers you own or manage</td><td class="no">—</td><td class="no">—</td><td class="yes">✓</td></tr>
+                            <tr><td>Voice monitoring &amp; channel access control</td><td class="no">—</td><td class="no">—</td><td class="yes">✓</td></tr>
+                            <tr><td>Trust scores &amp; scheduled announcements</td><td class="no">—</td><td class="no">—</td><td class="yes">✓</td></tr>
+                            <tr><td>Early access to new features</td><td class="no">—</td><td class="no">—</td><td class="yes">✓</td></tr>
+                            <tr><td>Priority support</td><td class="no">—</td><td class="no">—</td><td class="yes">✓</td></tr>
+                        </tbody>
+                    </table>
                 </div>
             </div>
         </section>
@@ -111,24 +164,28 @@
                 </div>
                 <div class="faq reveal">
                     <details>
-                        <summary>Is Pro really free right now?</summary>
-                        <div class="faq-body">Yes. Pro billing hasn't launched, so every Pro-level feature is unlocked for all servers. When billing goes live, we'll give clear notice before anything changes.</div>
+                        <summary>How does Pro's one-server rule work?</summary>
+                        <div class="faq-body">Each Pro subscription covers exactly one Discord server. You choose the server during checkout (you must own it or have Manage Server permission). You can move Pro to a different server from the dashboard — freely within 7 days of purchase, then once every 30 days.</div>
                     </details>
                     <details>
-                        <summary>What happens when Pro billing launches?</summary>
-                        <div class="faq-body">You'll be able to subscribe from the dashboard. Until then there's nothing to set up, cancel or pay for.</div>
+                        <summary>Which servers does Enterprise cover?</summary>
+                        <div class="faq-body">Enterprise follows your account, not a single server. It automatically covers every server where you're the owner or hold Administrator / Manage Server permission and Darklock is installed — including servers you add later. It never applies to servers you merely joined.</div>
                     </details>
                     <details>
-                        <summary>How does Enterprise billing work?</summary>
-                        <div class="faq-body">Enterprise is billed monthly through Stripe checkout. You can manage or cancel the subscription at any time from the billing portal.</div>
+                        <summary>How do new features roll out?</summary>
+                        <div class="faq-body">New features ship to Enterprise first, then Pro, then Free on a published schedule. Your dashboard shows exactly when an upcoming feature unlocks for your plan.</div>
                     </details>
                     <details>
-                        <summary>Do I need Enterprise for one server?</summary>
-                        <div class="faq-body">No. Enterprise exists for people running multiple servers who want synchronized moderation. A single community is fully covered by Free and Pro features.</div>
+                        <summary>How do I cancel or manage billing?</summary>
+                        <div class="faq-body">Subscriptions are managed through the Stripe billing portal, available from the dashboard. Cancel anytime — paid features stay active until the end of the current billing period, then the server returns to the Free plan automatically.</div>
+                    </details>
+                    <details>
+                        <summary>What happens if a payment fails?</summary>
+                        <div class="faq-body">Stripe retries the charge automatically. If payment can't be collected, the subscription is marked past due and paid features are suspended until billing is fixed — your settings and data are kept and everything resumes when payment succeeds.</div>
                     </details>
                     <details>
                         <summary>What payment methods are accepted?</summary>
-                        <div class="faq-body">Payments are processed by Stripe, which supports major credit and debit cards.</div>
+                        <div class="faq-body">Payments are processed by Stripe, which supports major credit and debit cards. Darklock never sees or stores your card details.</div>
                     </details>
                 </div>
             </div>
@@ -137,10 +194,10 @@
         <section class="cta">
             <div class="container reveal">
                 <h2>Protect your server today</h2>
-                <p>Add Darklock free — every current feature included while Pro billing is in pre-launch.</p>
+                <p>Start free, upgrade in minutes. Checkout is secured by Stripe and your plan activates automatically.</p>
                 <div class="hero-actions">
                     <a href="/invite" class="btn btn-primary btn-lg js-invite">Add Darklock</a>
-                    <a href="/site/features" class="btn btn-ghost btn-lg">See all features</a>
+                    <a href="https://admin.darklock.net/payment.html" class="btn btn-ghost btn-lg">Upgrade a server</a>
                 </div>
             </div>
         </section>
@@ -154,60 +211,51 @@
                         <img src="/site/images/darklock-logo.png" alt="" width="26" height="26">
                         Darklock
                     </a>
-                    <p class="footer-tagline">Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals — from one dashboard.</p>
+                    <p class="footer-tagline" data-i18n="publicContent.siteSecondary.footer.tagline">Discord security and multi-server moderation. Anti-raid, anti-nuke, anti-phishing, verification, tickets and appeals — from one dashboard.</p>
                 </div>
                 <div class="footer-col">
-                    <h4>Product</h4>
+                    <h3 data-i18n="publicContent.siteSecondary.footer.productHeading">Product</h3>
                     <ul>
-                        <li><a href="/site/features">Features</a></li>
-                        <li><a href="/site/pricing">Pricing</a></li>
-                        <li><a href="/site/add-bot">Add Bot</a></li>
-                        <li><a href="/dashboard">Dashboard</a></li>
+                        <li><a href="/site/features" data-i18n="publicContent.siteSecondary.footer.features">Features</a></li>
+                        <li><a href="/site/pricing" data-i18n="publicContent.siteSecondary.footer.pricing">Pricing</a></li>
+                        <li><a href="/site/add-bot" data-i18n="publicContent.siteSecondary.footer.addBot">Add Bot</a></li>
+                        <li><a href="/dashboard" data-i18n="publicNav.dashboard">Dashboard</a></li>
                     </ul>
                 </div>
                 <div class="footer-col">
-                    <h4>Resources</h4>
+                    <h3 data-i18n="publicContent.siteSecondary.footer.resourcesHeading">Resources</h3>
                     <ul>
-                        <li><a href="/site/docs">Documentation</a></li>
-                        <li><a href="/platform/status">Status</a></li>
-                        <li><a href="/site/bug-reports">Bug Reports</a></li>
-                        <li><a href="/site/sitemap">Sitemap</a></li>
+                        <li><a href="/site/docs" data-i18n="publicContent.siteSecondary.footer.documentation">Documentation</a></li>
+                        <li><a href="/platform/status" data-i18n="publicNav.status">Status</a></li>
+                        <li><a href="/site/bug-reports" data-i18n="publicContent.siteSecondary.footer.bugReports">Bug Reports</a></li>
+                        <li><a href="/site/sitemap" data-i18n="publicContent.siteSecondary.footer.sitemap">Sitemap</a></li>
                     </ul>
                 </div>
                 <div class="footer-col">
-                    <h4>Community</h4>
+                    <h3 data-i18n="publicContent.siteSecondary.footer.communityHeading">Community</h3>
                     <ul>
-                        <li><a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener">Support Server</a></li>
-                        <li><a href="/site/support">Support</a></li>
-                        <li><a href="/invite" class="js-invite">Add to Discord</a></li>
+                        <li><a href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener noreferrer" data-i18n="publicContent.siteSecondary.footer.supportServer">Support Server</a></li>
+                        <li><a href="/site/support" data-i18n="publicNav.support">Support</a></li>
+                        <li><a href="/invite" class="js-invite" data-i18n="publicContent.siteSecondary.footer.addToDiscord">Add to Discord</a></li>
                     </ul>
                 </div>
                 <div class="footer-col">
-                    <h4>Legal</h4>
+                    <h3 data-i18n="publicContent.siteSecondary.footer.legalHeading">Legal</h3>
                     <ul>
-                        <li><a href="/site/privacy">Privacy</a></li>
-                        <li><a href="/site/terms">Terms</a></li>
-                        <li><a href="/site/security">Security</a></li>
+                        <li><a href="/site/privacy" data-i18n="publicContent.siteSecondary.footer.privacy">Privacy</a></li>
+                        <li><a href="/site/terms" data-i18n="publicContent.siteSecondary.footer.terms">Terms</a></li>
+                        <li><a href="/site/security" data-i18n="publicNav.security">Security</a></li>
                     </ul>
                 </div>
             </div>
             <div class="footer-bottom">
                 <span>&copy; <span id="siteYear">2026</span> Darklock. All rights reserved.</span>
-                <span>Not affiliated with Discord Inc.</span>
+                <span data-i18n="publicContent.siteSecondary.footer.notAffiliated">Not affiliated with Discord Inc.</span>
             </div>
         </div>
     </footer>
 
-    <script src="/site/js/site.js?v=20260705"></script>
-    <script>
-        // Show the free-period banner when redirected from /site/payment (?notice=free)
-        (function () {
-            'use strict';
-            if (new URLSearchParams(window.location.search).get('notice') === 'free') {
-                var el = document.getElementById('freeNotice');
-                if (el) el.hidden = false;
-            }
-        })();
-    </script>
+    <script src="/site/js/site.js?v=20260810"></script>
+    <script src="/site/js/pricing.js?v=20260810"></script>
 </body>
 </html>

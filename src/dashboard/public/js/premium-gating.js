@@ -150,7 +150,13 @@ async function refreshPremiumState() {
 
 async function checkPremiumStatus() {
     try {
-        const response = await fetch('/api/premium/status', {
+        const params = new URLSearchParams(window.location.search);
+        const guildId = params.get('guildId') || params.get('guild') ||
+            localStorage.getItem('selectedGuildId') || localStorage.getItem('selectedGuild');
+        const endpoint = guildId
+            ? `/api/premium/status?guildId=${encodeURIComponent(guildId)}`
+            : '/api/premium/status';
+        const response = await fetch(endpoint, {
             credentials: 'include'
         });
 

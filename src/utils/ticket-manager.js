@@ -12,7 +12,7 @@ class TicketManager {
      */
     async handleSetup(interaction, options) {
         const { channel, staffRole, adminRole, category } = options;
-        
+
         await interaction.deferReply({ ephemeral: true });
 
         try {
@@ -31,9 +31,9 @@ class TicketManager {
 
                 if (existing) {
                     await this.client.database.run(
-                        `UPDATE ticket_config SET 
-                            category_id = ?, 
-                            staff_role_id = ?, 
+                        `UPDATE ticket_config SET
+                            category_id = ?,
+                            staff_role_id = ?,
                             panel_channel_id = ?,
                             updated_at = ?
                         WHERE guild_id = ?`,
@@ -47,7 +47,7 @@ class TicketManager {
                     );
                 } else {
                     await this.client.database.run(
-                        `INSERT INTO ticket_config 
+                        `INSERT INTO ticket_config
                             (guild_id, category_id, staff_role_id, panel_channel_id, created_at)
                         VALUES (?, ?, ?, ?, ?)`,
                         [
@@ -66,7 +66,7 @@ class TicketManager {
                     'SELECT guild_id FROM guild_configs WHERE guild_id = ?',
                     [guild.id]
                 );
-                
+
                 if (!guildConfigExists) {
                     await this.client.database.run(
                         `INSERT INTO guild_configs (guild_id, tickets_enabled, ticket_category_id, ticket_channel_id, ticket_staff_role, ticket_manage_role, ticket_support_roles)
@@ -82,7 +82,7 @@ class TicketManager {
                     );
                 } else {
                     await this.client.database.run(
-                        `UPDATE guild_configs SET 
+                        `UPDATE guild_configs SET
                             tickets_enabled = 1,
                             ticket_category_id = ?,
                             ticket_channel_id = ?,
@@ -180,11 +180,11 @@ The ticket panel has been posted in ${channel}.
      */
     async handleClose(interaction, reason = '') {
         const channel = interaction.channel;
-        
+
         if (!channel.name.startsWith('ticket-')) {
-            return interaction.reply({ 
-                content: '❌ This command can only be used in ticket channels.', 
-                ephemeral: true 
+            return interaction.reply({
+                content: '❌ This command can only be used in ticket channels.',
+                ephemeral: true
             });
         }
 
@@ -200,9 +200,9 @@ The ticket panel has been posted in ${channel}.
         const ticketInfo = this.activeTickets.get(channel.id);
 
         if (ticketInfo?.claimed) {
-            return interaction.reply({ 
-                content: `❌ This ticket is already claimed by <@${ticketInfo.claimedBy}>.`, 
-                ephemeral: true 
+            return interaction.reply({
+                content: `❌ This ticket is already claimed by <@${ticketInfo.claimedBy}>.`,
+                ephemeral: true
             });
         }
 
@@ -314,22 +314,25 @@ The ticket panel has been posted in ${channel}.
                 // Parse support roles from JSON if stored as string
                 let supportRoles = [];
                 try {
-                    supportRoles = guildConfig.ticket_support_roles 
-                        ? (typeof guildConfig.ticket_support_roles === 'string' 
-                            ? JSON.parse(guildConfig.ticket_support_roles) 
+                    supportRoles = guildConfig.ticket_support_roles
+                        ? (typeof guildConfig.ticket_support_roles === 'string'
+                            ? JSON.parse(guildConfig.ticket_support_roles)
                             : guildConfig.ticket_support_roles)
                         : [];
                 } catch (e) { supportRoles = []; }
 
                 ticketConfig = {
-                    category_id: guildConfig.ticket_category || null,
-                    staff_role_id: supportRoles[0] || null, // Primary support role
-                    support_roles: supportRoles,
+                    category_id: guildConfig.ticket_category_id || guildConfig.ticket_category || null,
+                    staff_role_id: guildConfig.ticket_staff_role || supportRoles[0] || null,
+                    support_roles: [...new Set([
+                        guildConfig.ticket_staff_role,
+                        guildConfig.ticket_manage_role,
+                        ...supportRoles
+                    ].filter(Boolean))],
                     transcript_channel: guildConfig.ticket_transcript_channel || null,
-                    panel_channel: guildConfig.ticket_panel_channel || null,
+                    panel_channel: guildConfig.ticket_channel_id || guildConfig.ticket_panel_channel || null,
                     welcome_message: guildConfig.ticket_welcome_message || 'Thank you for creating a ticket! A support team member will be with you shortly.',
-                    autoclose_enabled: !!guildConfig.ticket_autoclose,
-                    autoclose_hours: guildConfig.ticket_autoclose_hours || 48
+                    max_open: Math.min(Math.max(Number(guildConfig.ticket_max_open) || 1, 1), 10)
                 };
             }
 
@@ -357,15 +360,17 @@ The ticket panel has been posted in ${channel}.
                 return await interaction.editReply({ embeds: [errorEmbed] });
             }
 
-            // Check if user already has an open ticket
-            const existingTicket = guild.channels.cache.find(
-                c => c.name === `ticket-${user.username.toLowerCase().replace(/[^a-z0-9]/g, '')}-${user.discriminator}`
-            );
-
-            if (existingTicket) {
+            const openTickets = await this.client.database.all(
+                `SELECT channel_id FROM active_tickets
+                 WHERE guild_id = ? AND user_id = ? AND status = 'open'
+                 ORDER BY created_at ASC`,
+                [guild.id, user.id]
+            ).catch(() => []);
+            if (openTickets.length >= (ticketConfig.max_open || 1)) {
+                const existingTicket = guild.channels.cache.get(openTickets[0]?.channel_id);
                 const errorEmbed = StandardEmbedBuilder.warning(
-                    'Ticket Already Exists',
-                    `You already have an open ticket: ${existingTicket}`
+                    'Open Ticket Limit Reached',
+                    `You already have ${openTickets.length} open ticket${openTickets.length === 1 ? '' : 's'} (limit: ${ticketConfig.max_open || 1}).${existingTicket ? ` Oldest: ${existingTicket}` : ''}`
                 );
                 return await interaction.editReply({ embeds: [errorEmbed] });
             }
@@ -425,11 +430,11 @@ The ticket panel has been posted in ${channel}.
             if (this.client.database) {
                 try {
                     await this.client.database.run(`
-                        INSERT INTO tickets 
+                        INSERT INTO tickets
                         (guild_id, channel_id, user_id, status, subject, description, created_at, last_message_at)
                         VALUES (?, ?, ?, 'open', ?, ?, ?, ?)
                     `, [guild.id, ticketChannel.id, user.id, subject, description, new Date().toISOString(), new Date().toISOString()]);
-                    
+
                     console.log(`✅ Ticket saved to database: ${ticketChannel.name}`);
                 } catch (error) {
                     console.error('Error saving ticket to database:', error);
@@ -504,7 +509,7 @@ The ticket panel has been posted in ${channel}.
 **When using tickets:**
 
 📝 **Be descriptive** - Clearly explain your issue with details
-⏰ **Be patient** - Staff will respond as soon as possible  
+⏰ **Be patient** - Staff will respond as soon as possible
 🤝 **Be respectful** - Maintain a friendly and professional tone
 📸 **Include evidence** - Screenshots or logs help us understand better
 
@@ -526,13 +531,13 @@ For urgent security issues, mention @Staff in your ticket.
 
     async closeTicket(interaction) {
         const channel = interaction.channel;
-        
+
         if (!channel.name.startsWith('ticket-')) {
             const errorEmbed = new EmbedBuilder()
                 .setTitle('❌ Invalid Channel')
                 .setDescription('This is not a ticket channel.')
                 .setColor('#ff4757');
-            
+
             return await interaction.reply({ embeds: [errorEmbed], ephemeral: true });
         }
 
@@ -577,7 +582,7 @@ The channel will be deleted in 10 seconds...
             if (this.client.database) {
                 try {
                     await this.client.database.run(`
-                        INSERT INTO ticket_transcripts 
+                        INSERT INTO ticket_transcripts
                         (guild_id, channel_id, channel_name, user_id, closer_id, transcript, closed_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                     `, [
@@ -592,7 +597,7 @@ The channel will be deleted in 10 seconds...
 
                     // Remove from active tickets
                     await this.client.database.run(`
-                        UPDATE active_tickets SET status = 'closed', closed_at = ? 
+                        UPDATE active_tickets SET status = 'closed', closed_at = ?
                         WHERE channel_id = ?
                     `, [new Date().toISOString(), channel.id]);
 
@@ -619,23 +624,52 @@ The channel will be deleted in 10 seconds...
     }
 
     // Get ticket statistics for dashboard
-    getTicketStats(guildId) {
-        if (!this.client.database) {
-            return {
-                active: this.activeTickets.size,
-                total: 0,
-                closed_today: 0,
-                avg_response_time: '0m'
-            };
-        }
-
-        // This would query the database for real stats
-        return {
-            active: this.activeTickets.size,
-            total: Math.floor(Math.random() * 500) + 50,
-            closed_today: Math.floor(Math.random() * 15),
-            avg_response_time: Math.floor(Math.random() * 30) + 5 + 'm'
+    async getTicketStats(guildId) {
+        const unavailable = {
+            available: false,
+            active: null,
+            total: null,
+            closed_today: null,
+            avg_response_time: null
         };
+        if (!guildId || !this.client.database?.get) return unavailable;
+
+        try {
+            const row = await this.client.database.get(`
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS active,
+                    SUM(CASE
+                        WHEN status = 'closed' AND date(closed_at) = date('now') THEN 1
+                        ELSE 0
+                    END) AS closed_today,
+                    AVG(CASE
+                        WHEN last_message_at IS NOT NULL
+                        THEN (julianday(last_message_at) - julianday(created_at)) * 24 * 60
+                    END) AS avg_response_minutes
+                FROM active_tickets
+                WHERE guild_id = ?
+            `, [guildId]);
+            const average = row?.avg_response_minutes == null
+                ? null
+                : Number(row.avg_response_minutes);
+
+            return {
+                available: true,
+                active: Number(row?.active) || 0,
+                total: Number(row?.total) || 0,
+                closed_today: Number(row?.closed_today) || 0,
+                avg_response_time: Number.isFinite(average)
+                    ? `${Math.max(0, Math.round(average))}m`
+                    : null
+            };
+        } catch (error) {
+            this.client.logger?.warn?.('[TicketManager] Ticket statistics unavailable', {
+                guildId,
+                error: error?.message || String(error)
+            });
+            return unavailable;
+        }
     }
 }
 

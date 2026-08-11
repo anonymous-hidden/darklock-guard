@@ -1,4 +1,12 @@
-const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
+const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ChannelType } = require('discord.js');
+const { applySetupTemplate, TEMPLATE_CHOICES, ROLE_MODE_CHOICES } = require('../utils/setupTemplates');
+const { getDiscordLocaleChoices } = require('../i18n/locale-registry');
+const {
+    autoroleHandlers,
+    onboardingHandlers,
+    permissionHandlers,
+    wizardHandlers
+} = require('./handlers');
 
 /**
  * /setup command - Server configuration and onboarding
@@ -12,40 +20,20 @@ module.exports = {
         
         .addSubcommand(sub => sub
             .setName('start')
-            .setDescription('Start interactive setup wizard'))
+            .setDescription('Compatibility alias: use /setup wizard start'))
         
         .addSubcommand(sub => sub
             .setName('language')
-            .setDescription('Set server language')
+            .setDescription('Compatibility alias: use /language set')
             .addStringOption(opt => opt
                 .setName('lang')
                 .setDescription('Language to use')
                 .setRequired(true)
-                .addChoices(
-                    { name: '🇺🇸 English', value: 'en' },
-                    { name: '🇪🇸 Español', value: 'es' },
-                    { name: '🇫🇷 Français', value: 'fr' },
-                    { name: '🇩🇪 Deutsch', value: 'de' },
-                    { name: '🇯🇵 日本語', value: 'ja' }
-                )))
-        
-        .addSubcommand(sub => sub
-            .setName('verification')
-            .setDescription('Configure member verification')
-            .addBooleanOption(opt => opt
-                .setName('enabled')
-                .setDescription('Enable verification')
-                .setRequired(true))
-            .addChannelOption(opt => opt
-                .setName('channel')
-                .setDescription('Verification channel'))
-            .addRoleOption(opt => opt
-                .setName('verified_role')
-                .setDescription('Role to grant after verification')))
+                .addChoices(...getDiscordLocaleChoices())))
         
         .addSubcommand(sub => sub
             .setName('roles')
-            .setDescription('Configure auto-roles')
+            .setDescription('Compatibility alias: use /autorole add')
             .addRoleOption(opt => opt
                 .setName('role')
                 .setDescription('Role to auto-assign')
@@ -106,17 +94,122 @@ module.exports = {
         
         .addSubcommand(sub => sub
             .setName('view')
-            .setDescription('View current server configuration')),
+            .setDescription('View current server configuration'))
+
+        // Migration: serversetup functionality accessible under /setup template apply
+        .addSubcommandGroup(group => group
+            .setName('template')
+            .setDescription('Apply a full server template (roles, channels, categories)')
+            .addSubcommand(sub => sub
+                .setName('apply')
+                .setDescription('Apply a server template')
+                .addStringOption(option => option.setName('template').setDescription('Template to apply').setRequired(true)
+                    .addChoices(...TEMPLATE_CHOICES))
+                .addStringOption(option => option.setName('roles').setDescription('How to handle roles').setRequired(false)
+                    .addChoices(...ROLE_MODE_CHOICES))
+                .addBooleanOption(option => option.setName('keep_existing').setDescription('Keep existing channels and roles?').setRequired(false))))
+
+        .addSubcommandGroup(group => group
+            .setName('wizard')
+            .setDescription('Interactive setup wizard')
+            .addSubcommand(sub => sub.setName('start').setDescription('Start the interactive setup wizard'))
+            .addSubcommand(sub => sub.setName('restart').setDescription('Restart the setup wizard from scratch'))
+            .addSubcommand(sub => sub.setName('cancel').setDescription('Cancel the current setup wizard'))
+            .addSubcommand(sub => sub.setName('status').setDescription('Check setup completion status')))
+
+        .addSubcommandGroup(group => group
+            .setName('onboarding')
+            .setDescription('Verification and onboarding settings')
+            .addSubcommand(sub => sub.setName('enable').setDescription('Enable verification mode'))
+            .addSubcommand(sub => sub.setName('disable').setDescription('Disable verification mode'))
+            .addSubcommand(sub => sub.setName('status').setDescription('View verification status'))
+            .addSubcommand(sub => sub
+                .setName('channel')
+                .setDescription('Set the verification channel')
+                .addChannelOption(opt => opt
+                    .setName('channel')
+                    .setDescription('Channel for verification')
+                    .addChannelTypes(ChannelType.GuildText)
+                    .setRequired(true)))
+            .addSubcommand(sub => sub
+                .setName('message')
+                .setDescription('Set the post-verification message')
+                .addStringOption(opt => opt
+                    .setName('content')
+                    .setDescription('Message to send after verification')
+                    .setRequired(true)))
+            .addSubcommand(sub => sub.setName('test').setDescription('Preview the verification message')))
+
+        .addSubcommandGroup(group => group
+            .setName('permissions')
+            .setDescription('Command permission management')
+            .addSubcommand(sub => sub
+                .setName('set-group')
+                .setDescription('Set roles allowed to use a command group')
+                .addStringOption(opt => opt
+                    .setName('group')
+                    .setDescription('Command group')
+                    .setRequired(true)
+                    .addChoices(
+                        { name: 'admin', value: 'admin' },
+                        { name: 'security', value: 'security' },
+                        { name: 'moderation', value: 'moderation' },
+                        { name: 'utility', value: 'utility' },
+                        { name: 'analytics', value: 'analytics' },
+                        { name: 'tickets', value: 'tickets' }
+                    ))
+                .addRoleOption(opt => opt.setName('role1').setDescription('Allowed role 1').setRequired(true))
+                .addRoleOption(opt => opt.setName('role2').setDescription('Allowed role 2'))
+                .addRoleOption(opt => opt.setName('role3').setDescription('Allowed role 3'))
+                .addRoleOption(opt => opt.setName('role4').setDescription('Allowed role 4'))
+                .addRoleOption(opt => opt.setName('role5').setDescription('Allowed role 5')))
+            .addSubcommand(sub => sub
+                .setName('set-command')
+                .setDescription('Set roles allowed to use a command')
+                .addStringOption(opt => opt.setName('command').setDescription('Command name').setRequired(true))
+                .addRoleOption(opt => opt.setName('role1').setDescription('Allowed role 1').setRequired(true))
+                .addRoleOption(opt => opt.setName('role2').setDescription('Allowed role 2'))
+                .addRoleOption(opt => opt.setName('role3').setDescription('Allowed role 3'))
+                .addRoleOption(opt => opt.setName('role4').setDescription('Allowed role 4'))
+                .addRoleOption(opt => opt.setName('role5').setDescription('Allowed role 5')))
+            .addSubcommand(sub => sub.setName('list').setDescription('View all permission rules'))
+            .addSubcommand(sub => sub
+                .setName('clear')
+                .setDescription('Clear permission rules')
+                .addStringOption(opt => opt
+                    .setName('scope')
+                    .setDescription('What to clear')
+                    .addChoices(
+                        { name: 'all', value: 'all' },
+                        { name: 'group', value: 'group' },
+                        { name: 'command', value: 'command' }
+                    ))
+                .addStringOption(opt => opt
+                    .setName('name')
+                    .setDescription('Group or command name when clearing one rule')))),
 
     async execute(interaction, bot) {
+        const t = interaction.t || ((key) => key);
         if (!interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
             return interaction.reply({
-                content: '❌ You need **Administrator** permission to use setup commands.',
+                content: t('errors.adminOnly'),
                 ephemeral: true
             });
         }
 
         const subcommand = interaction.options.getSubcommand();
+        const group = interaction.options.getSubcommandGroup(false);
+
+        // Handle shared template setup directly under /setup template apply
+        if (group === 'template') {
+            if (subcommand === 'apply') {
+                return await applySetupTemplate(interaction);
+            }
+        }
+
+        if (group === 'wizard') return this.handleWizard(interaction, bot, subcommand);
+        if (group === 'onboarding') return this.handleOnboarding(interaction, bot, subcommand);
+        if (group === 'permissions') return this.handlePermissions(interaction, bot, subcommand);
 
         try {
             // Ensure guild config row exists before any setup operation
@@ -131,8 +224,6 @@ module.exports = {
                     return await this.handleStart(interaction, bot);
                 case 'language':
                     return await this.handleLanguage(interaction, bot);
-                case 'verification':
-                    return await this.handleVerification(interaction, bot);
                 case 'roles':
                     return await this.handleRoles(interaction, bot);
                 case 'welcome':
@@ -146,11 +237,11 @@ module.exports = {
                 case 'view':
                     return await this.handleView(interaction, bot);
                 default:
-                    return interaction.reply({ content: '❌ Unknown subcommand.', ephemeral: true });
+                    return interaction.reply({ content: t('errors.unknownCategory'), ephemeral: true });
             }
         } catch (error) {
             bot.logger.error('[Setup Command] Error:', error);
-            const errorMsg = { content: '❌ An error occurred during setup.', ephemeral: true };
+            const errorMsg = { content: t('errors.operationFailed'), ephemeral: true };
             
             if (interaction.replied) {
                 return interaction.followUp(errorMsg);
@@ -162,111 +253,103 @@ module.exports = {
         }
     },
 
+    async handleWizard(interaction, bot, subcommand) {
+        if (subcommand === 'start') return wizardHandlers.start(interaction, bot, false);
+        if (subcommand === 'restart') return wizardHandlers.start(interaction, bot, true);
+        if (subcommand === 'cancel') return wizardHandlers.cancel(interaction, bot);
+        if (subcommand === 'status') return wizardHandlers.status(interaction, bot);
+    },
+
+    async handleOnboarding(interaction, bot, subcommand) {
+        if (subcommand === 'enable') return onboardingHandlers.setMode(interaction, bot, 'verify');
+        if (subcommand === 'disable') return onboardingHandlers.setMode(interaction, bot, 'disable');
+        if (subcommand === 'status') return onboardingHandlers.setMode(interaction, bot, 'view');
+        if (subcommand === 'channel') {
+            return onboardingHandlers.setChannel(interaction, bot, interaction.options.getChannel('channel'));
+        }
+        if (subcommand === 'message') {
+            return onboardingHandlers.setMessage(interaction, bot, interaction.options.getString('content'));
+        }
+        if (subcommand === 'test') return onboardingHandlers.testMessage(interaction, bot);
+    },
+
+    async handlePermissions(interaction, bot, subcommand) {
+        await interaction.deferReply({ ephemeral: true });
+        const roles = ['role1', 'role2', 'role3', 'role4', 'role5']
+            .map((name) => interaction.options.getRole(name))
+            .filter(Boolean);
+
+        if (subcommand === 'set-group') {
+            return permissionHandlers.setGroup(interaction, bot, interaction.options.getString('group'), roles);
+        }
+        if (subcommand === 'set-command') {
+            return permissionHandlers.setCommand(interaction, bot, interaction.options.getString('command'), roles);
+        }
+        if (subcommand === 'list') return permissionHandlers.list(interaction, bot);
+        if (subcommand === 'clear') {
+            return permissionHandlers.clear(
+                interaction,
+                bot,
+                interaction.options.getString('scope') || 'all',
+                interaction.options.getString('name')
+            );
+        }
+    },
+
     async handleStart(interaction, bot) {
-        return interaction.reply({
-            embeds: [new EmbedBuilder()
-                .setColor('#0099ff')
-                .setTitle('🚀 Setup Wizard')
-                .setDescription('Welcome to the server setup wizard!')
-                .addFields(
-                    { name: '1️⃣ Set Language', value: '`/setup language`' },
-                    { name: '2️⃣ Configure Verification', value: '`/setup verification`' },
-                    { name: '3️⃣ Setup Welcome Messages', value: '`/setup welcome`' },
-                    { name: '4️⃣ Configure Auto-Roles', value: '`/setup roles`' },
-                    { name: '5️⃣ Enable Tickets', value: '`/setup tickets`' },
-                    { name: '6️⃣ Setup Logging', value: '`/setup logging`' }
-                )
-                .setFooter({ text: 'Use /setup view to see current configuration' })
-                .setTimestamp()]
-        });
+        return wizardHandlers.start(interaction, bot, false);
     },
 
     async handleLanguage(interaction, bot) {
         const lang = interaction.options.getString('lang');
         const guildId = interaction.guild.id;
+        const langSystem = bot.languageSystem;
+        if (!langSystem) {
+            const message = interaction.t?.('errors.systemNotAvailable') || 'The language service is unavailable.';
+            return interaction.reply({ content: message, ephemeral: true });
+        }
+        const result = await langSystem.setLanguage(guildId, lang, interaction.user.id);
+        const t = typeof langSystem.createTranslator === 'function'
+            ? await langSystem.createTranslator(guildId)
+            : (interaction.t || ((key) => key));
 
-        await bot.database.run(
-            `INSERT INTO guild_configs (guild_id, language) VALUES (?, ?)
-             ON CONFLICT(guild_id) DO UPDATE SET language = ?, updated_at = CURRENT_TIMESTAMP`,
-            [guildId, lang, lang]
-        );
+        if (!result.success) {
+            const message = result.error === 'Database error'
+                ? t('errors.operationFailed')
+                : t('language.invalid', {
+                    language: lang,
+                    available: langSystem.supportedLanguages.join(', ')
+                });
+            return interaction.reply({
+                content: `❌ ${message}`,
+                ephemeral: true
+            });
+        }
 
-        const langNames = {
-            'en': '🇺🇸 English',
-            'es': '🇪🇸 Español',
-            'fr': '🇫🇷 Français',
-            'de': '🇩🇪 Deutsch',
-            'ja': '🇯🇵 日本語'
-        };
+        const info = typeof langSystem.getLanguageInfo === 'function'
+            ? langSystem.getLanguageInfo(lang)
+            : { flag: '', native: lang, name: lang };
 
         return interaction.reply({
             embeds: [new EmbedBuilder()
                 .setColor('#00ff00')
-                .setTitle('✅ Language Updated')
-                .setDescription(`Server language set to ${langNames[lang]}`)
+                .setTitle(`✅ ${t('language.updated')}`)
+                .setDescription(t('language.set', {
+                    flag: info.flag,
+                    native: info.native,
+                    language: info.native
+                }))
                 .setTimestamp()]
         });
-    },
-
-    async handleVerification(interaction, bot) {
-        const enabled = interaction.options.getBoolean('enabled');
-        const channel = interaction.options.getChannel('channel');
-        const role = interaction.options.getRole('verified_role');
-        const guildId = interaction.guild.id;
-
-        const updates = ['verification_enabled = ?'];
-        const values = [enabled ? 1 : 0];
-
-        if (channel) {
-            updates.push('verification_channel_id = ?');
-            values.push(channel.id);
-        }
-        if (role) {
-            updates.push('verified_role_id = ?');
-            values.push(role.id);
-        }
-
-        values.push(guildId);
-
-        await bot.database.run(
-            `UPDATE guild_configs SET ${updates.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE guild_id = ?`,
-            values
-        );
-
-        const fields = [
-            channel ? { name: 'Channel', value: `<#${channel.id}>`, inline: true } : null,
-            role ? { name: 'Verified Role', value: `<@&${role.id}>`, inline: true } : null
-        ].filter(Boolean);
-
-        const embed = new EmbedBuilder()
-            .setColor(enabled ? '#00ff00' : '#ff0000')
-            .setTitle(enabled ? '✅ Verification Enabled' : '❌ Verification Disabled')
-            .setTimestamp();
-        if (fields.length > 0) embed.addFields(fields);
-
-        return interaction.reply({ embeds: [embed] });
     },
 
     async handleRoles(interaction, bot) {
         const role = interaction.options.getRole('role');
-        const onJoin = interaction.options.getBoolean('on_join') ?? true;
-        const guildId = interaction.guild.id;
-
-        await bot.database.run(
-            `INSERT INTO auto_roles (guild_id, role_id, on_join) VALUES (?, ?, ?)`,
-            [guildId, role.id, onJoin ? 1 : 0]
-        );
-
-        return interaction.reply({
-            embeds: [new EmbedBuilder()
-                .setColor('#00ff00')
-                .setTitle('✅ Auto-Role Added')
-                .addFields(
-                    { name: 'Role', value: `<@&${role.id}>`, inline: true },
-                    { name: 'Trigger', value: onJoin ? 'On Join' : 'Manual', inline: true }
-                )
-                .setTimestamp()]
-        });
+        const onJoin = interaction.options.getBoolean('on_join');
+        if (onJoin === false) {
+            return autoroleHandlers.remove(interaction, bot, role);
+        }
+        return autoroleHandlers.add(interaction, bot, role);
     },
 
     async handleWelcome(interaction, bot) {

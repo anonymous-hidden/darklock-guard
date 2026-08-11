@@ -8,6 +8,9 @@ const DEFAULT_TTL_SECONDS = Number(process.env.RFID_APPROVAL_TTL_SECONDS || 120)
 const DEFAULT_SECRET = process.env.RFID_HASH_SECRET || '';
 const DEFAULT_DEVICE_ID = process.env.PICO_DEVICE_ID || 'pico2w-rfid-01';
 const FAILED_COOLDOWN_MS = Number(process.env.RFID_FAILED_COOLDOWN_MS || 4000);
+const MIN_TTL_SECONDS = 15;
+const MAX_TTL_SECONDS = 300;
+const ALLOWED_PURPOSES = new Set(['admin-login', 'baseline-generation']);
 
 function nowIso() {
     return new Date().toISOString();
@@ -17,6 +20,25 @@ function randomId() {
     return crypto.randomUUID();
 }
 
+function hashChallengeToken(value) {
+    return crypto.createHash('sha256').update(String(value || ''), 'utf8').digest('hex');
+}
+
+function safeTokenHashEqual(left, right) {
+    if (!left || !right) return false;
+    const leftBuffer = Buffer.from(String(left), 'hex');
+    const rightBuffer = Buffer.from(String(right), 'hex');
+    return leftBuffer.length === 32 && rightBuffer.length === 32 && crypto.timingSafeEqual(leftBuffer, rightBuffer);
+}
+
+function clampTtlSeconds(value, fallback = 120) {
+    const fallbackNumber = Number(fallback);
+    const safeFallback = Number.isFinite(fallbackNumber) ? fallbackNumber : 120;
+    const numeric = Number(value);
+    const selected = Number.isFinite(numeric) ? numeric : safeFallback;
+    return Math.max(MIN_TTL_SECONDS, Math.min(MAX_TTL_SECONDS, Math.floor(selected)));
+}
+
 class RfidApprovalService extends EventEmitter {
     constructor(options = {}) {
         super();
@@ -24,7 +46,7 @@ class RfidApprovalService extends EventEmitter {
         this.logger = options.logger || console;
         this.defaultDeviceId = String(options.deviceId || DEFAULT_DEVICE_ID);
         this.secret = String(options.secret || DEFAULT_SECRET);
-        this.ttlSeconds = Number(options.ttlSeconds || DEFAULT_TTL_SECONDS);
+        this.ttlSeconds = clampTtlSeconds(options.ttlSeconds, DEFAULT_TTL_SECONDS);
         this.failedCooldownMs = Number(options.failedCooldownMs || FAILED_COOLDOWN_MS);
 
         this._schemaReady = false;
@@ -56,6 +78,8 @@ class RfidApprovalService extends EventEmitter {
                 purpose TEXT NOT NULL,
                 admin_user_id TEXT,
                 challenge_token TEXT NOT NULL,
+                challenge_token_hash TEXT,
+                device_nonce_hash TEXT,
                 expires_at TEXT NOT NULL,
                 approved_at TEXT,
                 consumed_at TEXT,
@@ -64,6 +88,19 @@ class RfidApprovalService extends EventEmitter {
                 created_at TEXT NOT NULL
             )
         `);
+
+        for (const migration of [
+            `ALTER TABLE rfid_challenges ADD COLUMN challenge_token_hash TEXT`,
+            `ALTER TABLE rfid_challenges ADD COLUMN device_nonce_hash TEXT`,
+            `ALTER TABLE rfid_challenges ADD COLUMN approved_card_id TEXT`,
+            `ALTER TABLE rfid_challenges ADD COLUMN approved_card_label TEXT`,
+        ]) {
+            try {
+                await db.run(migration);
+            } catch (_) {
+                // Column already exists.
+            }
+        }
 
         await db.run(`
             CREATE TABLE IF NOT EXISTS rfid_events (
@@ -98,9 +135,44 @@ class RfidApprovalService extends EventEmitter {
             )
         `);
 
+        await db.run(`
+            CREATE TRIGGER IF NOT EXISTS trg_rfid_baseline_approved
+            AFTER UPDATE OF status ON rfid_challenges
+            WHEN NEW.purpose = 'baseline-generation'
+             AND OLD.status = 'pending'
+             AND NEW.status = 'approved'
+            BEGIN
+                INSERT INTO baseline_approvals (
+                    id, challenge_id, approved_at, expires_at, consumed_at, created_at
+                )
+                SELECT
+                    lower(hex(randomblob(16))), NEW.id, NEW.approved_at,
+                    NEW.expires_at, NULL, NEW.approved_at
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM baseline_approvals WHERE challenge_id = NEW.id
+                );
+            END
+        `);
+
+        await db.run(`
+            CREATE TRIGGER IF NOT EXISTS trg_rfid_baseline_consumed
+            AFTER UPDATE OF status ON rfid_challenges
+            WHEN NEW.purpose = 'baseline-generation'
+             AND OLD.status = 'approved'
+             AND NEW.status = 'consumed'
+            BEGIN
+                UPDATE baseline_approvals
+                SET consumed_at = NEW.consumed_at
+                WHERE challenge_id = NEW.id
+                  AND consumed_at IS NULL
+                  AND expires_at > NEW.consumed_at;
+            END
+        `);
+
         await db.run(`CREATE INDEX IF NOT EXISTS idx_rfid_cards_hash ON rfid_cards(uid_hash)`);
         await db.run(`CREATE INDEX IF NOT EXISTS idx_rfid_challenges_status ON rfid_challenges(status)`);
         await db.run(`CREATE INDEX IF NOT EXISTS idx_rfid_challenges_expiry ON rfid_challenges(expires_at)`);
+        await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_rfid_challenges_token_hash ON rfid_challenges(challenge_token_hash) WHERE challenge_token_hash IS NOT NULL`);
         await db.run(`CREATE INDEX IF NOT EXISTS idx_rfid_events_created ON rfid_events(created_at)`);
         await db.run(`CREATE INDEX IF NOT EXISTS idx_baseline_approvals_expires ON baseline_approvals(expires_at)`);
 
@@ -125,32 +197,43 @@ class RfidApprovalService extends EventEmitter {
         await this.initSchema();
         await this.expirePendingChallenges();
 
+        const normalizedPurpose = String(purpose || '').trim();
+        if (!ALLOWED_PURPOSES.has(normalizedPurpose)) {
+            throw new Error('Unsupported RFID challenge purpose');
+        }
+
         const now = Date.now();
-        const expiresAt = new Date(now + (Number(ttlSeconds) * 1000)).toISOString();
+        const expiresAt = new Date(now + (clampTtlSeconds(ttlSeconds, this.ttlSeconds) * 1000)).toISOString();
         const id = randomId();
-        const challengeToken = crypto.randomBytes(24).toString('hex');
+        const challengeToken = crypto.randomBytes(32).toString('base64url');
+        const challengeTokenHash = hashChallengeToken(challengeToken);
+        const deviceNonce = crypto.randomBytes(32).toString('base64url');
+        const deviceNonceHash = hashChallengeToken(deviceNonce);
 
         await db.run(
             `INSERT INTO rfid_challenges (
-                id, purpose, admin_user_id, challenge_token,
+                id, purpose, admin_user_id, challenge_token, challenge_token_hash, device_nonce_hash,
                 expires_at, approved_at, consumed_at, status, metadata_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?)` ,
-            [id, String(purpose), adminUserId, challengeToken, expiresAt, JSON.stringify(metadata || {}), nowIso()]
+            ) VALUES (?, ?, ?, 'deprecated', ?, ?, ?, NULL, NULL, 'pending', ?, ?)` ,
+            [id, normalizedPurpose, adminUserId, challengeTokenHash, deviceNonceHash, expiresAt, JSON.stringify(metadata || {}), nowIso()]
         );
 
         return {
             id,
-            purpose: String(purpose),
+            purpose: normalizedPurpose,
             adminUserId,
             challengeToken,
+            deviceNonce,
             expiresAt,
             status: 'pending',
         };
     }
 
-    async getChallengeStatus({ challengeId, challengeToken = null }) {
+    async getChallengeStatus({ challengeId, challengeToken }) {
         await this.initSchema();
         await this.expirePendingChallenges();
+
+        if (!challengeId || !challengeToken) return null;
 
         const row = await db.get(
             `SELECT * FROM rfid_challenges WHERE id = ?`,
@@ -158,7 +241,8 @@ class RfidApprovalService extends EventEmitter {
         );
 
         if (!row) return null;
-        if (challengeToken && row.challenge_token !== String(challengeToken)) return null;
+        const submittedHash = hashChallengeToken(challengeToken);
+        if (!safeTokenHashEqual(row.challenge_token_hash, submittedHash)) return null;
 
         return {
             id: row.id,
@@ -168,6 +252,8 @@ class RfidApprovalService extends EventEmitter {
             expiresAt: row.expires_at,
             approvedAt: row.approved_at,
             consumedAt: row.consumed_at,
+            approvedCardId: row.approved_card_id || null,
+            approvedCardLabel: row.approved_card_label || null,
             metadata: this._safeJson(row.metadata_json),
         };
     }
@@ -179,12 +265,19 @@ class RfidApprovalService extends EventEmitter {
         if (status.status !== 'approved') return null;
 
         const consumedAt = nowIso();
-        await db.run(
+        const submittedHash = hashChallengeToken(challengeToken);
+        const result = await db.run(
             `UPDATE rfid_challenges
              SET status = 'consumed', consumed_at = ?
-             WHERE id = ? AND status = 'approved'`,
-            [consumedAt, status.id]
+             WHERE id = ?
+               AND purpose = 'admin-login'
+               AND status = 'approved'
+               AND consumed_at IS NULL
+               AND expires_at > ?
+               AND challenge_token_hash = ?`,
+            [consumedAt, status.id, consumedAt, submittedHash]
         );
+        if (!result || result.changes !== 1) return null;
 
         return {
             ...status,
@@ -193,46 +286,52 @@ class RfidApprovalService extends EventEmitter {
         };
     }
 
-    async consumeBaselineApproval({ challengeId = null } = {}) {
+    async consumeBaselineApproval({ challengeId, challengeToken } = {}) {
         await this.initSchema();
+        if (!challengeId || !challengeToken) return null;
+
+        const status = await this.getChallengeStatus({ challengeId, challengeToken });
+        if (!status || status.purpose !== 'baseline-generation' || status.status !== 'approved') return null;
+
         const now = nowIso();
-
-        const row = challengeId
-            ? await db.get(
-                `SELECT * FROM baseline_approvals
-                 WHERE challenge_id = ?
-                   AND consumed_at IS NULL
-                   AND expires_at > ?
-                 ORDER BY approved_at DESC
-                 LIMIT 1`,
-                [String(challengeId), now]
-            )
-            : await db.get(
-                `SELECT * FROM baseline_approvals
-                 WHERE consumed_at IS NULL
-                   AND expires_at > ?
-                 ORDER BY approved_at DESC
-                 LIMIT 1`,
-                [now]
-            );
-
-        if (!row) return null;
-
-        await db.run(`UPDATE baseline_approvals SET consumed_at = ? WHERE id = ?`, [now, row.id]);
-        await db.run(
+        const submittedHash = hashChallengeToken(challengeToken);
+        const challengeResult = await db.run(
             `UPDATE rfid_challenges
              SET status = 'consumed', consumed_at = ?
-             WHERE id = ? AND status = 'approved'`,
-            [now, row.challenge_id]
+             WHERE id = ?
+               AND purpose = 'baseline-generation'
+               AND status = 'approved'
+               AND consumed_at IS NULL
+               AND expires_at > ?
+               AND challenge_token_hash = ?
+               AND EXISTS (
+                   SELECT 1
+                   FROM baseline_approvals
+                   WHERE challenge_id = rfid_challenges.id
+                     AND consumed_at IS NULL
+                     AND expires_at > ?
+               )`,
+            [now, String(challengeId), now, submittedHash, now]
         );
+        if (!challengeResult || challengeResult.changes !== 1) return null;
 
         return {
-            id: row.id,
-            challengeId: row.challenge_id,
-            approvedAt: row.approved_at,
-            expiresAt: row.expires_at,
+            challengeId: status.id,
+            approvedAt: status.approvedAt,
+            expiresAt: status.expiresAt,
             consumedAt: now,
         };
+    }
+
+    async cancelChallenge(challengeId, status = 'unavailable') {
+        await this.initSchema();
+        const result = await db.run(
+            `UPDATE rfid_challenges
+             SET status = ?
+             WHERE id = ? AND status = 'pending' AND consumed_at IS NULL`,
+            [String(status), String(challengeId)]
+        );
+        return result?.changes === 1;
     }
 
     async registerCardHash({ label, uidHash, allowedPurposes, enabled = true }) {
@@ -240,8 +339,9 @@ class RfidApprovalService extends EventEmitter {
 
         const cardId = randomId();
         const purposes = Array.isArray(allowedPurposes) && allowedPurposes.length
-            ? allowedPurposes.map((p) => String(p).trim()).filter(Boolean)
+            ? allowedPurposes.map((p) => String(p).trim()).filter((purpose) => ALLOWED_PURPOSES.has(purpose))
             : ['admin-login'];
+        if (!purposes.length) throw new Error('At least one supported RFID purpose is required');
 
         await db.run(
             `INSERT INTO rfid_cards (
@@ -433,78 +533,77 @@ class RfidApprovalService extends EventEmitter {
             };
         }
 
-        const challenge = await db.get(
-            `SELECT * FROM rfid_challenges
-             WHERE status = 'pending' AND expires_at > ?
-             ORDER BY created_at ASC
-             LIMIT 1`,
-            [nowIso()]
-        );
+        const allowedPurposes = this._safeJson(card.allowed_purposes_json) || [];
+        if (!Array.isArray(allowedPurposes) || allowedPurposes.length === 0) {
+            return {
+                accepted: false,
+                reason: 'purpose_not_allowed',
+                ledState: 'rejected',
+            };
+        }
 
-        if (!challenge) {
+        const supportedPurposes = allowedPurposes.filter((purpose) => ALLOWED_PURPOSES.has(purpose));
+        const challengeId = String(scanEvent.challengeId || '');
+        const scanNonce = String(scanEvent.nonce || '');
+        const challenge = challengeId && scanNonce
+            ? await db.get(
+                `SELECT * FROM rfid_challenges
+                 WHERE id = ? AND status = 'pending' AND consumed_at IS NULL AND expires_at > ?
+                 LIMIT 1`,
+                [challengeId, nowIso()]
+            )
+            : null;
+        const challengeMetadata = challenge ? (this._safeJson(challenge.metadata_json) || {}) : {};
+        const nonceMatches = challenge
+            ? safeTokenHashEqual(challenge.device_nonce_hash, hashChallengeToken(scanNonce))
+            : false;
+        const challengeMatchesCard = !challengeMetadata.expectedCardId || challengeMetadata.expectedCardId === card.id;
+        const challengeMatchesDevice = !challengeMetadata.expectedDeviceId || challengeMetadata.expectedDeviceId === deviceId;
+        const purposeAllowed = challenge && supportedPurposes.includes(challenge.purpose);
+
+        if (!challenge || !nonceMatches || !challengeMatchesCard || !challengeMatchesDevice || !purposeAllowed) {
             await this._logEvent({
                 deviceId,
                 eventType: 'rfid_scan',
                 accepted: false,
                 purpose: null,
-                reason: 'no_pending_challenge',
+                reason: 'challenge_binding_invalid',
             });
 
             this._lastScanSummary = {
                 at: nowIso(),
                 accepted: false,
-                reason: 'no_pending_challenge',
+                reason: 'challenge_binding_invalid',
             };
 
             return {
                 accepted: false,
-                reason: 'no_pending_challenge',
-                ledState: 'rejected',
-            };
-        }
-
-        const allowedPurposes = this._safeJson(card.allowed_purposes_json) || [];
-        if (!Array.isArray(allowedPurposes) || !allowedPurposes.includes(challenge.purpose)) {
-            await this._logEvent({
-                deviceId,
-                eventType: 'rfid_scan',
-                accepted: false,
-                purpose: challenge.purpose,
-                reason: 'purpose_not_allowed',
-            });
-
-            this._lastScanSummary = {
-                at: nowIso(),
-                accepted: false,
-                purpose: challenge.purpose,
-                reason: 'purpose_not_allowed',
-            };
-
-            return {
-                accepted: false,
-                reason: 'purpose_not_allowed',
+                reason: 'challenge_binding_invalid',
                 ledState: 'rejected',
             };
         }
 
         const approvedAt = nowIso();
 
-        await db.run(
-            `UPDATE rfid_challenges
-             SET status = 'approved', approved_at = ?
-             WHERE id = ? AND status = 'pending'`,
-            [approvedAt, challenge.id]
+        const approvalResult = await db.run(
+             `UPDATE rfid_challenges
+              SET status = 'approved', approved_at = ?, approved_card_id = ?, approved_card_label = ?
+              WHERE id = ?
+                AND status = 'pending'
+                AND consumed_at IS NULL
+                AND expires_at > ?
+                AND device_nonce_hash = ?`,
+            [approvedAt, card.id, card.label, challenge.id, approvedAt, hashChallengeToken(scanNonce)]
         );
+        if (!approvalResult || approvalResult.changes !== 1) {
+            return {
+                accepted: false,
+                reason: 'challenge_already_resolved',
+                ledState: 'rejected',
+            };
+        }
 
         await db.run(`UPDATE rfid_cards SET last_used_at = ? WHERE id = ?`, [approvedAt, card.id]);
-
-        if (challenge.purpose === 'baseline-generation') {
-            await db.run(
-                `INSERT INTO baseline_approvals (id, challenge_id, approved_at, expires_at, consumed_at, created_at)
-                 VALUES (?, ?, ?, ?, NULL, ?)`,
-                [randomId(), challenge.id, approvedAt, challenge.expires_at, approvedAt]
-            );
-        }
 
         await this._logEvent({
             deviceId,
@@ -547,7 +646,9 @@ class RfidApprovalService extends EventEmitter {
         await db.run(
             `UPDATE rfid_challenges
              SET status = 'expired'
-             WHERE status = 'pending' AND expires_at <= ?`,
+             WHERE status IN ('pending', 'approved')
+               AND consumed_at IS NULL
+               AND expires_at <= ?`,
             [now]
         );
     }

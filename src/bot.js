@@ -72,8 +72,10 @@ const validationResult = envValidator.validate();
 
 const reportOk = envValidator.printReport();
 
-// Allow skipping strict validation via explicit env var or when running on common CI/host platforms
-const hostAutoSkip = !!(
+// Test and CI processes may bypass service credentials, but production must
+// always fail closed on missing security configuration.
+const isProductionRuntime = process.env.NODE_ENV === 'production';
+const hostAutoSkip = !isProductionRuntime && !!(
     process.env.CI === 'true' ||
     process.env.RENDER ||
     process.env.HEROKU ||
@@ -82,7 +84,7 @@ const hostAutoSkip = !!(
     process.env.NETLIFY
 );
 
-const SKIP_VALIDATION = (
+const SKIP_VALIDATION = !isProductionRuntime && (
     process.env.SKIP_ENV_VALIDATION === '1' ||
     process.env.SKIP_ENV_VALIDATION === 'true' ||
     hostAutoSkip
@@ -134,8 +136,8 @@ const HelpTicketSystem = require('./utils/HelpTicketSystem');
 const TrustScore = require('./utils/TrustScore');
 
 // Import new enhanced modules
-const SecurityManager = require('./utils/SecurityManager');
 const AnalyticsManager = require('./utils/AnalyticsManager');
+
 const EnhancedTicketManager = require('./utils/EnhancedTicketManager');
 const SettingsManager = require('./utils/SettingsManager');
 const PermissionManager = require('./utils/PermissionManager');
@@ -152,6 +154,9 @@ const ServerBackupSystem = require('./systems/serverbackup');
 const AuditLogViewer = require('./systems/auditlogviewer');
 const InviteTracker = require('./systems/invitetracker');
 const LanguageSystem = require('./systems/language');
+const ModMail = require('./systems/modmail');
+const LEGACY_COMMAND_MIGRATIONS = require('./commands/legacy-migrations');
+const loadActiveCommands = require('./commands/load-active-commands');
 const { handleHelpInteraction, PREFIX: HELP_PREFIX } = require('./core/interactions/helpV2Handler');
 
 // Import rank system modules
@@ -181,6 +186,12 @@ const SecurityMiddleware = require('./services/SecurityMiddleware');
 const ModerationQueue = require('./services/ModerationQueue');
 const ConfigService = require('./services/ConfigService');
 const VerificationService = require('./services/VerificationService');
+const { GlobalAnnouncementService } = require('./services/GlobalAnnouncementService');
+const { getRuntimeGuildConfig } = require('./services/runtime-guild-config');
+const {
+    COMMAND_PLAN_REQUIREMENTS,
+    SUBCOMMAND_PLAN_REQUIREMENTS
+} = require('./services/plan-catalog');
 
 class SecurityBot {
     constructor() {
@@ -222,12 +233,12 @@ class SecurityBot {
 
         this.commands = new Collection();
         this.cooldowns = new Collection();
-        
+
         // Initialize core systems
         this.database = null;
         this.logger = null;
         this.config = null;
-        
+
         // Initialize security modules
         this.antiRaid = null;
         this.antiSpam = null;
@@ -242,13 +253,13 @@ class SecurityBot {
         this.dmQueue = null;
         this.toxicityFilter = null;
         this.behaviorDetection = null;
-        
+
         // Initialize utility modules
         this.backupManager = null;
         this.dashboard = null;
         this.ticketManager = null;
         this.trustScore = null;
-        
+
         // Initialize new enhanced systems
         this.securityManager = null;
         this.analyticsManager = null;
@@ -264,7 +275,7 @@ class SecurityBot {
         this.auditLogViewer = null;
         this.inviteTracker = null;
         this.languageSystem = null;
-        
+
         // Initialize rank system
         this.rankSystem = null;
         this.rankCardGenerator = null;
@@ -284,85 +295,24 @@ class SecurityBot {
         // Whole-command plan gates. Basic security/tickets/analytics/XP stay FREE;
         // only advanced config / chart-building / admin tooling is gated. Finer-grained
         // per-subcommand gating lives in this.subcommandPlanRequirements below.
-        this.planRequirements = {
-            backup: 'pro',
-            ticket_ai_summarize: 'pro',
-            // High-level configuration/admin commands behind Pro
-            setup: 'pro',
-            settings: 'pro',
-            admin: 'pro',
-            serversetup: 'pro',
-            serverbackup: 'pro',
-            permissions: 'pro',
-            language: 'pro',
-            wizard: 'pro',
-            onboarding: 'pro',
-            reactionroles: 'pro',
-            // Enterprise-only control plane commands
-            channelaccess: 'enterprise',
-            xp: 'pro',
-            // Highest-tier (Enterprise) commands
-            voicemonitor: 'enterprise',
-            trustscore: 'enterprise',
-            schedule: 'enterprise',
-            announce: 'enterprise',
-            announcements: 'enterprise'
-        };
+        this.planRequirements = { ...COMMAND_PLAN_REQUIREMENTS };
 
         // Fine-grained subcommand gating. Basic/view subcommands stay FREE; only the
         // advanced "config" / chart / export actions require an upgrade.
         // Keys may be a plain subcommand name ('config'), 'group.sub', 'group.*', or '*'.
-        this.subcommandPlanRequirements = {
-            // /antinuke advanced controls → Pro (enable/disable/status stay Free)
-            antinuke: {
-                whitelist: 'pro',
-                unwhitelist: 'pro',
-                quarantine: 'pro',
-                restore: 'pro',
-                settings: 'pro',
-                config: 'pro'
-            },
-            // /anti-raid settings tuning is Pro (on/off remain Free)
-            'anti-raid': { settings: 'pro' },
-            // /emojispam advanced setup/config and whitelist tooling is Pro
-            emojispam: {
-                setup: 'pro',
-                config: 'pro',
-                whitelist: 'pro'
-            },
-            // /analytics chart building / exports → Pro (basic views stay Free)
-            analytics: { export: 'pro', report: 'pro' }
-        };
+        this.subcommandPlanRequirements = Object.fromEntries(
+            Object.entries(SUBCOMMAND_PLAN_REQUIREMENTS).map(([command, requirements]) => [
+                command,
+                { ...requirements }
+            ])
+        );
 
         // Per-guild console buffer: guildId -> entries (max 5000 per guild)
         this.consoleBuffer = new Map();
 
-        // Legacy slash commands kept for backward compatibility while users migrate.
-        this.legacyCommandMigrations = {
-            ban: '/mod ban',
-            kick: '/mod kick',
-            timeout: '/mod timeout',
-            warn: '/mod warn',
-            strike: '/mod strike',
-            purge: '/mod purge',
-            slowmode: '/mod slowmode',
-            lock: '/mod lock',
-            unlock: '/mod unlock',
-            unban: '/mod unban',
-            quarantine: '/security quarantine',
-            automod: '/security automod',
-            antinuke: '/security antinuke',
-            verification: '/setup verification',
-            welcome: '/setup welcome',
-            reactionroles: '/setup roles',
-            selfrole: '/setup roles',
-            wordfilter: '/security automod wordfilter',
-            webhookprotect: '/security webhookprotect',
-            'ticket-manage': '/ticket',
-            wizard: '/setup',
-            lockdown: '/admin lockdown',
-            unlockdown: '/admin unlock'
-        };
+        // One-release compatibility aliases that still execute their legacy
+        // command before directing users to a registered canonical path.
+        this.legacyCommandMigrations = { ...LEGACY_COMMAND_MIGRATIONS };
     }
 
     getLegacyCommandTarget(commandName) {
@@ -416,11 +366,32 @@ class SecurityBot {
         }
     }
 
+    async bindInteractionLocale(interaction) {
+        if (!this.languageSystem) {
+            const fallback = (key) => key;
+            interaction.darklockLocale = 'en';
+            interaction.t = fallback;
+            return fallback;
+        }
+
+        try {
+            return await this.languageSystem.bindInteraction(interaction);
+        } catch (error) {
+            this.logger?.warn?.(`[Language] Failed to resolve interaction locale: ${error.message}`);
+            const fallback = (key, vars = {}) => this.languageSystem.translate('en', key, vars);
+            interaction.darklockLocale = 'en';
+            interaction.t = fallback;
+            return fallback;
+        }
+    }
+
     async sendLegacyDeprecationNotice(interaction, commandName) {
         const movedTo = this.getLegacyCommandTarget(commandName);
         if (!movedTo) return;
 
-        const message = `⚠️ This command has moved to ${movedTo}. I ran it for you this time, but please use ${movedTo} going forward.`;
+        const message = interaction.t
+            ? `⚠️ ${interaction.t('commands.aliasNotice', { replacement: movedTo })}`
+            : `⚠️ This command has moved to ${movedTo}. I ran it for you this time, but please use ${movedTo} going forward.`;
 
         try {
             await this.safeInteractionResponse(interaction, {
@@ -438,23 +409,23 @@ class SecurityBot {
             this.database = new Database();
             await this.database.initialize();
             this.database.attachBot(this);
-            
+
             // Initialize logger with database reference
             this.logger = new Logger(this);
             await this.logger.initialize();
-            
+
             // Start log rotation / auto-cleanup
             const LogRotation = require('./utils/log-rotation');
             this.logRotation = new LogRotation(this);
             this.logRotation.start();
-            
+
             console.log('🤖 Initializing Discord Security Bot...');
             await this.logger.logInternal({
                 eventType: 'bot_startup',
                 message: 'Bot initialization started',
                 details: { version: require('../package.json').version }
             });
-            
+
             this.config = new ConfigManager();
             await this.config.loadConfig();
 
@@ -462,12 +433,12 @@ class SecurityBot {
             await this.trustScore.initialize();
             this.client.trustScore = this.trustScore;
             this.logger.info('   ✅ Trust Score system initialized');
-            
+
             // Load commands
             await this.loadCommands();
 
             console.log('🔧 Core modules loaded, initializing security modules...');
-            
+
             // Initialize security modules
             this.antiRaid = new AntiRaid(this);
             this.antiSpam = new AntiSpam(this);
@@ -479,10 +450,10 @@ class SecurityBot {
             this.channelProtection = new ChannelProtection(this);
             this.userVerification = new UserVerification(this);
             this.logger.info(`[DEBUG] UserVerification type: ${typeof this.userVerification}, verifyNewMember: ${typeof this.userVerification?.verifyNewMember}`);
-            
+
             const JoinQueue = require('./utils/joinQueue');
             this.joinQueue = new JoinQueue(this);
-            
+
             const DMQueue = require('./utils/dmQueue');
             this.dmQueue = new DMQueue(this);
             this.toxicityFilter = new ToxicityFilter(this);
@@ -491,7 +462,7 @@ class SecurityBot {
             // Multi-server moderation (Enterprise): linked moderation networks
             this.multiServerModeration = new MultiServerModeration(this);
             this.logger.info('   ✅ Multi-server moderation module loaded');
-            
+
             // Initialize Word Filter Engine
             this.wordFilter = new WordFilterEngine(this);
             await this.wordFilter.initialize();
@@ -499,7 +470,7 @@ class SecurityBot {
             console.log('[DEBUG] Word Filter attached to client:', !!this.client.wordFilter);
             console.log('[DEBUG] Client has wordFilter method:', typeof this.client.wordFilter?.checkMessage);
             this.logger.info('   ✅ Word Filter Engine initialized');
-            
+
             // Initialize Link Analyzer for phishing/malicious link detection
             this.linkAnalyzer = new LinkAnalyzer(this);
             await this.linkAnalyzer.initialize();
@@ -512,7 +483,7 @@ class SecurityBot {
             } catch (err) {
                 this.logger.warn('   ⚠️ Failed to initialize AuditWatcher:', err?.message || err);
             }
-            
+
             // Initialize utility modules
             this.backupManager = new BackupManager(this);
 
@@ -527,39 +498,35 @@ class SecurityBot {
                 this.serverBackup = null;
                 this.client.serverBackup = null;
             }
-            
+
             // Initialize dashboard (but don't start it here)
             this.dashboard = new SecurityDashboard(this);
-            
+
             // Set logger reference in dashboard for WebSocket broadcasting
             if (this.logger) {
                 this.logger.setDashboard(this.dashboard);
             }
-            
+
             // Initialize DM-based ticket manager (new system)
             this.dmTicketManager = new DMTicketManager(this);
             await this.dmTicketManager.initialize();
             console.log('   ✅ DM Ticket Manager initialized');
-            
+
             // Initialize old ticket manager (for backwards compatibility)
             this.ticketManager = new TicketManager(this.client);
-            
+
             // Initialize new enhanced systems
             this.logger.info('🚀 Initializing enhanced systems...');
-            
-            // Security Manager for comprehensive threat detection
-            this.securityManager = new SecurityManager(this);
-            this.logger.info('   ✅ Security Manager initialized');
-            
+
             // Analytics Manager for detailed data tracking
             this.analyticsManager = new AnalyticsManager(this);
             this.logger.info('   ✅ Analytics Manager initialized');
-            
+
             // Enhanced Ticket Manager for advanced support system
             this.enhancedTicketManager = new EnhancedTicketManager(this);
             await this.enhancedTicketManager.initialize();
             this.logger.info('   ✅ Enhanced Ticket Manager initialized');
-            
+
             // Settings Manager for configuration
             this.settingsManager = new SettingsManager(this);
             this.logger.info('   ✅ Settings Manager initialized');
@@ -567,19 +534,19 @@ class SecurityBot {
             // Permission Manager for role-based access
             this.permissionManager = new PermissionManager(this);
             this.logger.info('   ✅ Permission Manager initialized');
-            
+
             // Setup Wizard for initial configuration
             this.setupWizard = new SetupWizard(this);
             this.logger.info('   ✅ Setup Wizard initialized');
-            
+
             // Security Scanner for proactive threat detection
             this.securityScanner = new SecurityScanner(this);
             this.logger.info('   ✅ Security Scanner initialized');
-            
+
             // Dashboard Logger for comprehensive command tracking
             this.dashboardLogger = new DashboardLogger(this);
             this.logger.info('   ✅ Dashboard Logger initialized');
-            
+
             // Confirmation Manager for setting change notifications
             this.confirmationManager = new ConfirmationManager(this);
             this.logger.info('   ✅ Confirmation Manager initialized');
@@ -607,6 +574,11 @@ class SecurityBot {
             this.t = (guildId, key, vars) => this.languageSystem.t(guildId, key, vars);
             this.logger.info('   ✅ Language System initialized');
 
+            this.modmail = new ModMail(this);
+            await this.modmail.initialize();
+            this.client.modmail = this.modmail;
+            this.logger.info('   ModMail System initialized');
+
             // Lockdown Manager for server lockdowns
             this.lockdownManager = new LockdownManager(this);
             await this.lockdownManager.initialize();
@@ -614,6 +586,7 @@ class SecurityBot {
 
             // Help Ticket System
             this.helpTicketSystem = new HelpTicketSystem(this.database, this.logger);
+            await this.helpTicketSystem.initialize();
             this.logger.info('   ✅ Help Ticket System initialized');
 
             // Appeal System
@@ -642,34 +615,43 @@ class SecurityBot {
             this.xpDatabase = new XPDatabase('./data/xp.db');
             await this.xpDatabase.initialize();
             this.logger.info('   ✅ XP Database initialized');
-            
-            this.xpTracker = new XPTracker(this.client, this.xpDatabase);
-            this.client.xpTracker = this.xpTracker;
+
+            // Keep one XP pipeline: RankSystem below owns XP and card notifications.
+            // The legacy tracker uses a second database and sends plain-text notices.
+            this.xpTracker = null;
             this.client.xpDatabase = this.xpDatabase;
             this.logger.info('   ✅ XP Tracker initialized');
-            
-            this.webDashboard = new WebDashboard(this.xpDatabase, this.client, parseInt(process.env.XP_DASHBOARD_PORT || '3007'));
+
+            this.webDashboard = new WebDashboard(
+                this.xpDatabase,
+                this.client,
+                parseInt(process.env.XP_DASHBOARD_PORT || '3007')
+            );
             this.logger.info('   ✅ Web Dashboard initialized');
 
             // Initialize new enterprise services
             this.logger.info('🛡️ Initializing enterprise security services...');
-            
+
             this.securityMiddleware = new SecurityMiddleware(this);
             this.logger.info('   ✅ Security Middleware initialized');
-            
+
             this.moderationQueue = new ModerationQueue(this);
             this.logger.info('   ✅ Moderation Queue initialized');
-            
+
             this.configService = new ConfigService(this);
             await this.configService.initialize();
             this.logger.info('   ✅ Config Service initialized');
+
+            this.globalAnnouncementService = new GlobalAnnouncementService(this);
+            await this.globalAnnouncementService.initialize();
+            this.logger.info('   Global announcement delivery initialized');
 
             // Bind config change events to security modules
             const ConfigSubscriber = require('./services/config-subscriber');
             this.configSubscriber = new ConfigSubscriber(this);
             this.configSubscriber.bind();
             this.logger.info('   ✅ Config Subscriber bound');
-            
+
             this.verificationService = new VerificationService(this);
             await this.verificationService.initialize();
             this.logger.info('   ✅ Verification Service initialized');
@@ -730,49 +712,8 @@ class SecurityBot {
                 } catch (_) {}
             };
 
-            // Wrap console.* so dashboard receives all console outputs as well
-            try {
-                const _log = console.log.bind(console);
-                const _info = console.info.bind(console);
-                const _warn = console.warn.bind(console);
-                const _error = console.error.bind(console);
-
-                const serialize = (args) => args.map(a => { try { return typeof a === 'string' ? a : JSON.stringify(a); } catch { return String(a); } }).join(' ');
-                const broadcastAllGuilds = (entryBase) => {
-                    const guildIds = new Set();
-                    if (this.client && this.client.guilds && this.client.guilds.cache) {
-                        this.client.guilds.cache.forEach(g => guildIds.add(g.id));
-                    }
-                    if (guildIds.size === 0 && this.lastKnownGuildId) guildIds.add(this.lastKnownGuildId);
-                    guildIds.forEach(gid => this.appendConsoleLog(gid, { ...entryBase, guildId: gid }));
-                };
-
-                console.log = (...args) => {
-                    try { _log(...args); } catch (_) {}
-                    const msg = serialize(args);
-                    broadcastAllGuilds({ level: 'info', message: msg, timestamp: Date.now() });
-                };
-
-                console.info = (...args) => {
-                    try { _info(...args); } catch (_) {}
-                    const msg = serialize(args);
-                    broadcastAllGuilds({ level: 'info', message: msg, timestamp: Date.now() });
-                };
-
-                console.warn = (...args) => {
-                    try { _warn(...args); } catch (_) {}
-                    const msg = serialize(args);
-                    broadcastAllGuilds({ level: 'warn', message: msg, timestamp: Date.now() });
-                };
-
-                console.error = (...args) => {
-                    try { _error(...args); } catch (_) {}
-                    const msg = serialize(args);
-                    broadcastAllGuilds({ level: 'error', message: msg, timestamp: Date.now() });
-                };
-            } catch (e) {
-                this.logger?.warn && this.logger.warn('Failed to wrap console methods:', e?.message || e);
-            }
+            // Generic process output is intentionally not copied into guild consoles.
+            // Only callers with an explicit guild ID may use appendConsoleLog/logEvent.
 
             // Humanize helper for setting keys (e.g. anti_spam_enabled -> Anti Spam Enabled)
             this.humanizeSettingKey = (key) => {
@@ -781,10 +722,18 @@ class SecurityBot {
             };
 
             // Lightweight helper: emit a universal setting change event
-            this.emitSettingChange = (guildId, userId, settingKey, newValue, before = null, category = 'configuration') => {
+            this.emitSettingChange = (guildId, userId, settingKey, newValue, before = null, category = 'configuration', metadata = {}) => {
                 if (!this.eventEmitter || typeof this.eventEmitter.emit !== 'function') return;
                 try {
-                    this.eventEmitter.emit('settingChanged', { guildId, userId, settingKey, newValue, before, category });
+                    return this.eventEmitter.emit('settingChanged', {
+                        guildId,
+                        userId,
+                        settingKey,
+                        newValue,
+                        before,
+                        category,
+                        ...metadata
+                    });
                 } catch (e) {
                     this.logger?.warn && this.logger.warn('emitSettingChange emit failed:', e?.message || e);
                 }
@@ -890,13 +839,34 @@ class SecurityBot {
                             const guild = this.client.guilds.cache.get(String(guildId));
                             if (!guild) return;
 
+                            const sensitiveSetting = /(token|secret|password|credential|api[_-]?key|authorization|cookie|notification_settings|webhook.*(?:url|token|secret))/i.test(String(settingKey));
+                            const safeChange = this.discordLogger?.sanitizeAuditData
+                                ? this.discordLogger.sanitizeAuditData({ [settingKey]: newValue })
+                                : { [settingKey]: sensitiveSetting ? '[redacted]' : newValue };
+                            const safeBeforeChange = this.discordLogger?.sanitizeAuditData
+                                ? this.discordLogger.sanitizeAuditData({ [settingKey]: data.before })
+                                : { [settingKey]: sensitiveSetting ? '[redacted]' : data.before };
+                            const safeNewValue = safeChange[settingKey];
+                            const safeBefore = safeBeforeChange[settingKey];
+
                             const user = await guild.members.fetch(String(userId)).catch(() => null);
 
                             const prettyName = (settingKey || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-                            const status = (typeof newValue === 'boolean') ? (newValue ? 'enabled' : 'disabled') : String(newValue);
+                            const status = (typeof safeNewValue === 'boolean') ? (safeNewValue ? 'enabled' : 'disabled') : String(safeNewValue);
 
                             // ---------- Send log message to Discord ----------
                             try {
+                                if (this.discordLogger && settingKey !== 'notification_settings') {
+                                    this.discordLogger.queueDashboardChange(guild, {
+                                        event: 'setting_changed',
+                                        title: 'Configuration Changed',
+                                        admin: user?.user || (userId ? { id: String(userId) } : null),
+                                        setting: settingKey,
+                                        before: safeBefore,
+                                        after: safeNewValue,
+                                        source: data.source || (data.category === 'command' ? 'Bot Command' : 'Dashboard')
+                                    });
+                                } else if (!this.discordLogger) {
                                 let cfg = null;
                                 if (this.database && typeof this.database.getGuildConfig === 'function') {
                                     try { cfg = await this.database.getGuildConfig(String(guildId)); } catch (_) { cfg = null; }
@@ -923,6 +893,7 @@ class SecurityBot {
                                         this.logger?.warn && this.logger.warn('Failed to send confirmation to guild log channel:', e?.message || e);
                                     }
                                 }
+                                }
                             } catch (e) {
                                 this.logger?.warn && this.logger.warn('settingChanged -> Discord logging error:', e?.message || e);
                             }
@@ -933,7 +904,7 @@ class SecurityBot {
                                     this.dashboard.broadcastToGuild(String(guildId), {
                                         type: 'settingUpdate',
                                         key: settingKey,
-                                        value: newValue,
+                                        value: safeNewValue,
                                         userId: userId,
                                         userTag: user?.user?.username || 'Unknown',
                                         timestamp: Date.now()
@@ -944,7 +915,7 @@ class SecurityBot {
                             }
 
                             // ---------- Log to Bot Console ----------
-                            this.logEvent('settingChanged', { guildId: String(guildId), userId, key: settingKey, newValue, message: `Setting changed: ${settingKey} -> ${newValue}` });
+                            this.logEvent('settingChanged', { guildId: String(guildId), userId, key: settingKey, newValue: safeNewValue, message: `Setting changed: ${settingKey} -> ${status}` });
 
                             // ---------- External Webhook Notification ----------
                             try {
@@ -955,7 +926,7 @@ class SecurityBot {
                                         userId: userId ? String(userId) : null,
                                         userTag: user?.user?.username || 'Unknown',
                                         setting: settingKey,
-                                        value: newValue,
+                                        value: safeNewValue,
                                         timestamp: Date.now()
                                     };
                                     const controller = new (global.AbortController || require('abort-controller'))();
@@ -1006,7 +977,7 @@ class SecurityBot {
                                 const afterVal = newValue;
                                 const beforeStr = beforeVal === null || typeof beforeVal === 'undefined' ? null : String(beforeVal);
                                 const afterStr = afterVal === null || typeof afterVal === 'undefined' ? null : String(afterVal);
-                                if (beforeStr !== afterStr) {
+                                if (!sensitiveSetting && data.category !== 'config_service' && beforeStr !== afterStr) {
                                     try {
                                         if (typeof this.saveSettingHistory === 'function') {
                                             await this.saveSettingHistory(String(guildId), userId || 'System', String(settingKey), beforeVal, afterVal);
@@ -1027,7 +998,7 @@ class SecurityBot {
                             try {
                                 this.logger?.info && this.logger.info(`[SETTING] ${prettyName} ${status} by ${userId}`);
                                 if (this.forensicsManager && typeof this.forensicsManager.record === 'function') {
-                                    await this.forensicsManager.record({ type: 'settingChanged', guildId: guildId, userId: userId, key: settingKey, before: data.before || null, after: newValue, category: data.category || null, timestamp: Date.now() });
+                                    await this.forensicsManager.record({ type: 'settingChanged', guildId: guildId, userId: userId, key: settingKey, before: safeBefore ?? null, after: safeNewValue, category: data.category || null, timestamp: Date.now() });
                                 }
                             } catch (e) {
                                 this.logger?.warn && this.logger.warn('settingChanged -> local logging/forensics error:', e?.message || e);
@@ -1052,10 +1023,10 @@ class SecurityBot {
 
             // Feature gate helper: uses the class method isFeatureEnabledForGuild() below.
             // (Arrow function override removed — consolidated into class method)
-            
+
             // Setup event handlers
             await this.setupEventHandlers();
-            
+
             // Start web dashboard if enabled
             if (process.env.ENABLE_WEB_DASHBOARD === 'true') {
                 // Prefer platform-assigned PORT, then DASHBOARD_PORT, then WEB_PORT, then fallback to 3001
@@ -1072,7 +1043,7 @@ class SecurityBot {
                     }
                 }
             }
-            
+
             // Start XP Web Dashboard
             if (this.webDashboard) {
                 try {
@@ -1082,7 +1053,7 @@ class SecurityBot {
                     this.logger.warn('⚠️ Failed to start XP dashboard:', error.message);
                 }
             }
-            
+
             this.logger.info('✅ Bot initialization complete!');
         } catch (error) {
             this.logger.error('❌ Failed to initialize bot:', error);
@@ -1091,100 +1062,7 @@ class SecurityBot {
     }
 
     async loadCommands() {
-        this.logger.info('📂 Loading commands...');
-        
-        const commandsPath = path.join(__dirname, 'commands');
-        if (!fs.existsSync(commandsPath)) {
-            fs.mkdirSync(commandsPath, { recursive: true });
-            return;
-        }
-
-        // Phase 1: Load new top-level commands (refactored structure)
-        const topLevelFiles = fs.readdirSync(commandsPath)
-            .filter(file => file.endsWith('.js') && !file.includes('.old'));
-        
-        for (const file of topLevelFiles) {
-            try {
-                const filePath = path.join(commandsPath, file);
-                const command = require(filePath);
-                
-                // Skip deprecated commands
-                if (command.deprecated) {
-                    this.logger.warn(`   ⚠️  Deprecated: ${file} → Use ${command.newCommand}`);
-                    continue;
-                }
-                
-                // Validate command structure
-                if (!command.data || !command.execute) {
-                    this.logger.warn(`   ⚠️  Invalid structure: ${file}`);
-                    continue;
-                }
-                
-                const commandName = command.data.name;
-                
-                // Prevent duplicates
-                if (this.commands.has(commandName)) {
-                    this.logger.warn(`   ⚠️  Duplicate: ${commandName} (skipped)`);
-                    continue;
-                }
-
-                const movedTo = this.getLegacyCommandTarget(commandName);
-                if (movedTo) {
-                    command.legacyAliasOf = movedTo;
-                    command.isLegacyStandalone = true;
-                }
-                
-                this.commands.set(commandName, command);
-                this.logger.info(`   ✅ ${commandName}`);
-                
-            } catch (error) {
-                this.logger.error(`   ❌ Failed to load ${file}:`, error);
-            }
-        }
-        
-        // Phase 2: Load legacy commands from subfolders (temporary during migration)
-        const commandFolders = ['admin', 'moderation', 'security', 'utility'];
-        
-        for (const folder of commandFolders) {
-            const folderPath = path.join(commandsPath, folder);
-            if (!fs.existsSync(folderPath)) continue;
-            
-            const commandFiles = fs.readdirSync(folderPath)
-                .filter(file => file.endsWith('.js') && !file.includes('.old') && !file.includes('-old'));
-            
-            for (const file of commandFiles) {
-                try {
-                    const command = require(path.join(folderPath, file));
-                    
-                    // Skip deprecated legacy commands
-                    if (command.deprecated) {
-                        continue;
-                    }
-                    
-                    if (command.data && command.execute) {
-                        const commandName = command.data.name;
-                        
-                        // Skip if already loaded from top-level (prioritize new structure)
-                        if (this.commands.has(commandName)) {
-                            continue;
-                        }
-
-                        const movedTo = this.getLegacyCommandTarget(commandName);
-                        if (movedTo) {
-                            command.legacyAliasOf = movedTo;
-                            command.isLegacyStandalone = true;
-                        }
-                        
-                        this.commands.set(commandName, command);
-                        this.logger.info(`   ✅ ${commandName} (legacy)`);
-                    }
-                } catch (error) {
-                    this.logger.error(`   ❌ Failed to load ${folder}/${file}:`, error);
-                }
-            }
-        }
-        
-        this.logger.info(`📋 Loaded ${this.commands.size} commands total`);
+        return loadActiveCommands(this);
     }
 
     async setupEventHandlers() {
@@ -1192,7 +1070,15 @@ class SecurityBot {
         this.client.once('clientReady', async () => {
             this.logger.info(`🚀 Bot is online as ${this.client.user.username}`);
             this.logger.info(`📊 Serving ${this.client.guilds.cache.size} guilds`);
-            
+
+            // Plan gating mode — loud so ops can immediately see the live policy.
+            const allFeaturesFree = String(process.env.DARKLOCK_ALL_FEATURES_FREE || 'false').toLowerCase() === 'true';
+            if (allFeaturesFree) {
+                this.logger.warn('💳 Plan gating: DISABLED (DARKLOCK_ALL_FEATURES_FREE=true) — all Pro/Enterprise commands are open to everyone');
+            } else {
+                this.logger.info('💳 Plan gating: ENFORCED — Pro/Enterprise commands require an active subscription or admin grant');
+            }
+
             // Set bot presence
             this.client.user.setActivity('🛡️ guardianbot.xyz | Protecting servers', { type: 'WATCHING' });
 
@@ -1201,7 +1087,7 @@ class SecurityBot {
                 this._statusWriter = new HardwareStatusWriter(this);
                 this._statusWriter.start();
             }
-            
+
             // Register slash commands (global + per-guild for immediacy)
             await this.registerSlashCommands();
 
@@ -1214,12 +1100,29 @@ class SecurityBot {
 
         // Interaction handling
         this.client.on('interactionCreate', async (interaction) => {
+            const t = await this.bindInteractionLocale(interaction);
+
+            if (interaction.isAutocomplete?.()) {
+                const command = this.commands.get(interaction.commandName);
+                if (!command || typeof command.autocomplete !== 'function') {
+                    return interaction.respond([]).catch(() => {});
+                }
+
+                try {
+                    await command.autocomplete(interaction, this);
+                } catch (error) {
+                    this.logger?.warn?.(`[Autocomplete] /${interaction.commandName} failed: ${error.message}`);
+                    if (!interaction.responded) await interaction.respond([]).catch(() => {});
+                }
+                return;
+            }
+
             if (interaction.isChatInputCommand()) {
                 const command = this.commands.get(interaction.commandName);
-                
+
                 if (!command) {
                     return await interaction.reply({
-                        content: '❌ Command not found.',
+                        content: t('errors.commandNotFound', { command: interaction.commandName }),
                         flags: MessageFlags.Ephemeral
                     });
                 }
@@ -1239,7 +1142,7 @@ class SecurityBot {
                     if (now < expirationTime) {
                         const timeLeft = (expirationTime - now) / 1000;
                         return await interaction.reply({
-                            content: `⏰ Please wait ${timeLeft.toFixed(1)} seconds before using this command again.`,
+                            content: `⏰ ${t('commands.cooldown', { seconds: timeLeft.toFixed(1) })}`,
                             flags: MessageFlags.Ephemeral
                         });
                     }
@@ -1258,7 +1161,9 @@ class SecurityBot {
                         const securityCheck = await this.securityMiddleware.checkCommand(interaction, command);
                         if (!securityCheck.passed) {
                             return await interaction.reply({
-                                content: securityCheck.error || '❌ Security check failed.',
+                                content: securityCheck.errorKey
+                                    ? `❌ ${t(securityCheck.errorKey)}`
+                                    : (securityCheck.error || t('errors.permissionDenied')),
                                 flags: MessageFlags.Ephemeral
                             });
                         }
@@ -1267,7 +1172,7 @@ class SecurityBot {
                     // Feature gating
                     const blocked = await this.isFeatureBlocked(interaction);
                     if (blocked) {
-                        return await interaction.reply({ content: '❌ This feature is disabled in this server.', flags: MessageFlags.Ephemeral });
+                        return await interaction.reply({ content: `❌ ${t('commands.featureDisabled')}`, flags: MessageFlags.Ephemeral });
                     }
 
                     // Plan-based gating (Free / Pro / Enterprise) — single authority
@@ -1283,7 +1188,7 @@ class SecurityBot {
                         const allowed = await this.permissionManager.isAllowed(interaction);
                         if (!allowed) {
                             return await interaction.reply({
-                                content: '🚫 You do not have permission to use this command. Ask a server admin to grant access via `/permissions`.',
+                                content: `🚫 ${t('commands.permissionDenied')}`,
                                 flags: MessageFlags.Ephemeral
                             });
                         }
@@ -1295,7 +1200,7 @@ class SecurityBot {
                             const enabled = await this.isFeatureEnabledForGuild(interaction.guild.id, command.feature);
                             if (!enabled) {
                                 return await interaction.reply({
-                                    content: `⚠️ The feature required for this command (${command.feature}) is currently disabled in this server. Ask an admin to enable it in the dashboard.`,
+                                    content: `⚠️ ${t('commands.requiredFeatureDisabled', { feature: command.feature })}`,
                                     flags: MessageFlags.Ephemeral
                                 });
                             }
@@ -1325,7 +1230,7 @@ class SecurityBot {
                     await command.execute(interaction, this);
 
                     await this.sendLegacyDeprecationNotice(interaction, interaction.commandName);
-                    
+
                     // Broadcast command execution to console
                     try {
                         const guildId = interaction.guild ? interaction.guild.id : null;
@@ -1335,7 +1240,7 @@ class SecurityBot {
                     } catch (e) {
                         /* ignore */
                     }
-                    
+
                     // NEW: Track command usage in analytics
                     if (this.analyticsManager) {
                         await this.analyticsManager.trackCommand(interaction);
@@ -1343,7 +1248,7 @@ class SecurityBot {
                 } catch (error) {
                     commandSuccess = false;
                     commandError = error.message || String(error);
-                    
+
                     await this.logger.logError({
                         error,
                         context: `command_${interaction.commandName}`,
@@ -1352,15 +1257,15 @@ class SecurityBot {
                         guildId: interaction.guild?.id,
                         channelId: interaction.channel?.id
                     });
-                    
+
                     // Broadcast error to console
                     try {
                         const guildId = interaction.guild ? interaction.guild.id : null;
                         this.broadcastConsole(guildId, `[CMD ERROR] /${interaction.commandName} failed: ${error.message || error}`);
                     } catch (_) {}
-                    
+
                     const errorMessage = {
-                        content: '❌ An error occurred while executing this command.',
+                        content: t('errors.operationFailed'),
                         flags: MessageFlags.Ephemeral
                     };
 
@@ -1389,7 +1294,7 @@ class SecurityBot {
 
                 if (!command) {
                     return await interaction.reply({
-                        content: '❌ Command not found.',
+                        content: t('errors.commandNotFound', { command: interaction.commandName }),
                         flags: MessageFlags.Ephemeral
                     });
                 }
@@ -1403,7 +1308,7 @@ class SecurityBot {
                         const allowed = await this.permissionManager.isAllowed(interaction);
                         if (!allowed) {
                             return await interaction.reply({
-                                content: '🚫 You do not have permission to use this command. Ask a server admin to grant access via `/permissions`.',
+                                content: `🚫 ${t('commands.permissionDenied')}`,
                                 flags: MessageFlags.Ephemeral
                             });
                         }
@@ -1425,7 +1330,7 @@ class SecurityBot {
                     });
 
                     const errorMessage = {
-                        content: '❌ An error occurred while executing this command.',
+                        content: t('errors.operationFailed'),
                         flags: MessageFlags.Ephemeral
                     };
 
@@ -1450,6 +1355,15 @@ class SecurityBot {
 
             // Handle button interactions
             if (interaction.isButton()) {
+                // Backup confirm/cancel buttons are handled by the awaitMessageComponent
+                // collector set up in the /serverbackup restore command itself — do NOT
+                // process them here, or we'll consume the interaction before the
+                // collector sees it and the user gets "Unknown button interaction".
+                if (interaction.customId?.startsWith('backup_confirm_') ||
+                    interaction.customId === 'backup_cancel') {
+                    return;
+                }
+
                 const buttonSuccess = await (async () => {
                     try {
                         if (interaction.customId?.startsWith(HELP_PREFIX)) {
@@ -1475,7 +1389,7 @@ class SecurityBot {
                         }
 
                         // Handle verification through enterprise VerificationService
-                        if ((interaction.customId === 'verify_button' || interaction.customId.startsWith('verify_method_')) && this.verificationService) {
+                        if ((interaction.customId === 'darklock_verify_start' || interaction.customId === 'darklock_verify_channel' || interaction.customId === 'verify_button' || interaction.customId.startsWith('verify_method_')) && this.verificationService) {
                             await this.verificationService.handleVerifyButton(interaction);
                             return true;
                         }
@@ -1491,46 +1405,32 @@ class SecurityBot {
                             return true;
                         }
 
-                        // Verification skip/deny
-                        if (interaction.customId.startsWith('verify_allow_') || interaction.customId.startsWith('verify_deny_')) {
-                            const targetId = interaction.customId.split('_')[2];
-                            const approve = interaction.customId.startsWith('verify_allow_');
-                            if (!interaction.member.permissions.has(PermissionFlagsBits.ManageGuild) &&
-                                !interaction.member.permissions.has(PermissionFlagsBits.Administrator)) {
-                                return interaction.reply({ content: 'Staff only.', flags: MessageFlags.Ephemeral });
-                            }
-                            await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-                            const member = await interaction.guild.members.fetch(targetId).catch(() => null);
-                            if (!member) return interaction.editReply({ content: 'User not found.' });
-                            const cfg = await this.database.getGuildConfig(interaction.guild.id);
-                            const unverifiedRole = cfg.unverified_role_id ? interaction.guild.roles.cache.get(cfg.unverified_role_id) : null;
-                            const verifiedRole = cfg.verified_role_id ? interaction.guild.roles.cache.get(cfg.verified_role_id) : null;
-                            if (approve) {
-                                if (unverifiedRole) await member.roles.remove(unverifiedRole).catch(() => {});
-                                if (verifiedRole) await member.roles.add(verifiedRole).catch(() => {});
-                                const welcomeChannel = cfg.verified_welcome_channel_id ? interaction.guild.channels.cache.get(cfg.verified_welcome_channel_id) : interaction.guild.systemChannel;
-                                if (welcomeChannel?.isTextBased()) {
-                                    const msg = (cfg.verified_welcome_message || 'Welcome {user} to {server}!').replace('{user}', member).replace('{server}', interaction.guild.name);
-                                    await welcomeChannel.send({ content: msg });
-                                }
-                                await interaction.message.edit({ components: [] });
-                                await interaction.editReply({ content: `Approved ${member.user.username}.` });
-                            } else {
-                                await member.kick(`Verification denied by ${interaction.user.username}`);
-                                await interaction.message.edit({ components: [] });
-                                await interaction.editReply({ content: `Denied and kicked ${member.user.username}.` });
-                            }
+                        if ((interaction.customId.startsWith('darklock_verify_rules_') || interaction.customId.startsWith('verify_rules_')) && this.verificationService) {
+                            await this.verificationService.handleRulesAction(interaction);
+                            return true;
+                        }
+
+                        // Verification staff decisions are authorized and applied by
+                        // the verification service so role hierarchy and policy are
+                        // enforced consistently.
+                        if ((interaction.customId.startsWith('darklock_verify_staff_') || interaction.customId.startsWith('verify_allow_') || interaction.customId.startsWith('verify_deny_')) && this.verificationService) {
+                            await this.verificationService.handleStaffButton(interaction);
                             return true;
                         }
                         // Handle enhanced ticket system buttons
-                        if (interaction.customId.startsWith('close_ticket_') || 
-                            interaction.customId.startsWith('claim_ticket_') || 
+                        if (interaction.customId.startsWith('close_ticket_') ||
+                            interaction.customId.startsWith('claim_ticket_') ||
                             interaction.customId.startsWith('add_user_') ||
                             interaction.customId.startsWith('confirm_close_') ||
                             interaction.customId.startsWith('cancel_close_') ||
                             interaction.customId.startsWith('rate_ticket_')) {
                             if (this.enhancedTicketManager) {
                                 await this.enhancedTicketManager.handleTicketInteraction(interaction);
+                            } else {
+                                await this.safeInteractionResponse(interaction, {
+                                    content: 'This ticket action is temporarily unavailable. No changes were made.',
+                                    flags: MessageFlags.Ephemeral
+                                }, 'enhanced_ticket_unavailable');
                             }
                             return true;
                         }
@@ -1539,13 +1439,23 @@ class SecurityBot {
                             const leaderboardCommand = this.commands.get('leaderboard');
                             if (leaderboardCommand && leaderboardCommand.handleLeaderboardButton) {
                                 await leaderboardCommand.handleLeaderboardButton(interaction, this);
+                            } else {
+                                await this.safeInteractionResponse(interaction, {
+                                    content: 'This leaderboard control is no longer available. Run `/leaderboard` to refresh it.',
+                                    flags: MessageFlags.Ephemeral
+                                }, 'leaderboard_button_unavailable');
                             }
                             return true;
                         }
                         // Handle setup wizard buttons
-                        else if (interaction.customId.startsWith('setup_')) {
+                        else if (interaction.customId.startsWith('setup_') && interaction.customId !== 'setup_guide') {
                             if (this.setupWizard) {
                                 await this.setupWizard.handleSetupInteraction(interaction);
+                            } else {
+                                await this.safeInteractionResponse(interaction, {
+                                    content: 'The setup session is unavailable. Run `/setup start` to begin again.',
+                                    flags: MessageFlags.Ephemeral
+                                }, 'setup_wizard_unavailable');
                             }
                             return true;
                         }
@@ -1558,12 +1468,65 @@ class SecurityBot {
                         }
                         // NOTE: verify_allow_ and verify_deny_ already handled above - removed duplicate
                         // Handle settings buttons
-                        else if (interaction.customId.startsWith('toggle_') || 
+                        else if (interaction.customId.startsWith('toggle_') ||
                                  interaction.customId.startsWith('configure_') ||
                                  interaction.customId === 'settings_back') {
                             if (this.settingsManager) {
                                 await this.settingsManager.handleSettingsInteraction(interaction);
+                            } else {
+                                await this.safeInteractionResponse(interaction, {
+                                    content: 'This settings control is no longer active. Open a fresh settings panel.',
+                                    flags: MessageFlags.Ephemeral
+                                }, 'settings_button_unavailable');
                             }
+                            return true;
+                        }
+                        // Handle self-role buttons created by /selfrole panel
+                        else if (interaction.customId.startsWith('selfrole_')) {
+                            const roleId = interaction.customId.slice('selfrole_'.length);
+                            const role = interaction.guild?.roles.cache.get(roleId);
+
+                            if (!role) {
+                                await interaction.reply({ content: '❌ This role no longer exists.', flags: MessageFlags.Ephemeral });
+                                return true;
+                            }
+
+                            const allowedSelfRole = await this.database.get(
+                                'SELECT 1 AS ok FROM self_roles WHERE guild_id = ? AND role_id = ? LIMIT 1',
+                                [interaction.guild.id, roleId]
+                            );
+
+                            if (!allowedSelfRole) {
+                                await interaction.reply({ content: '❌ This role is no longer self-assignable.', flags: MessageFlags.Ephemeral });
+                                return true;
+                            }
+
+                            const botMember = interaction.guild.members.me;
+                            if (!botMember?.permissions.has(PermissionFlagsBits.ManageRoles)) {
+                                await interaction.reply({ content: '❌ I need Manage Roles permission to do that.', flags: MessageFlags.Ephemeral });
+                                return true;
+                            }
+
+                            if (role.managed || role.position >= botMember.roles.highest.position) {
+                                await interaction.reply({ content: '❌ I cannot manage that role due to role hierarchy or integration restrictions.', flags: MessageFlags.Ephemeral });
+                                return true;
+                            }
+
+                            const member = await interaction.guild.members.fetch(interaction.user.id).catch(() => null);
+                            if (!member || !member.manageable) {
+                                await interaction.reply({ content: '❌ I cannot update your roles due to hierarchy restrictions.', flags: MessageFlags.Ephemeral });
+                                return true;
+                            }
+
+                            const hasRole = member.roles.cache.has(roleId);
+                            if (hasRole) {
+                                await member.roles.remove(role, 'Self-role button toggle');
+                                await interaction.reply({ content: `✅ Removed the **${role.name}** role.`, flags: MessageFlags.Ephemeral });
+                            } else {
+                                await member.roles.add(role, 'Self-role button toggle');
+                                await interaction.reply({ content: `✅ Added the **${role.name}** role.`, flags: MessageFlags.Ephemeral });
+                            }
+
                             return true;
                         }
                         // Handle reaction-role buttons (panels created via /reactionroles)
@@ -1592,6 +1555,10 @@ class SecurityBot {
                             guildId: interaction.guild?.id,
                             channelId: interaction.channel?.id
                         });
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'This action could not be completed. No changes were made. Refresh the panel and try again.',
+                            flags: MessageFlags.Ephemeral
+                        }, `button_${interaction.customId}_error`);
                         return false;
                     }
                 })();
@@ -1643,7 +1610,7 @@ class SecurityBot {
                 // Handle help category selection
                 else if (interaction.customId === 'help-category-select') {
                     const category = interaction.values[0];
-                    
+
                     if (!this.helpTicketSystem) {
                         return await interaction.reply({ content: '❌ Help ticket system not available', flags: MessageFlags.Ephemeral });
                     }
@@ -1710,7 +1677,7 @@ class SecurityBot {
                 }
 
                 // Handle verification captcha modal through enterprise VerificationService
-                if ((interaction.customId.startsWith('verify_captcha_') || interaction.customId.startsWith('verify_code_modal_')) && this.verificationService) {
+                if ((interaction.customId.startsWith('darklock_verify_code_') || interaction.customId.startsWith('verify_captcha_') || interaction.customId.startsWith('verify_code_modal_')) && this.verificationService) {
                     await this.verificationService.handleCodeModalSubmit(interaction);
                     return;
                 }
@@ -1764,10 +1731,15 @@ class SecurityBot {
 
             try {
                 // Get guild config once for all checks
-                const guildConfig = await this.database.getGuildConfig(message.guild.id).catch(() => ({}));
+                const guildConfig = await getRuntimeGuildConfig(this, message.guild.id).catch(() => ({}));
 
-                // Anti-spam check
-                if (this.antiSpam && guildConfig.anti_spam_enabled !== 0) {
+                // Anti-spam check (support both legacy and canonical config columns)
+                const antiSpamEnabledRaw = (guildConfig.anti_spam_enabled ?? guildConfig.antispam_enabled ?? 1);
+                const antiSpamEnabled = this.antiSpam && this.antiSpam.isEnabledFlag
+                    ? this.antiSpam.isEnabledFlag(antiSpamEnabledRaw)
+                    : antiSpamEnabledRaw !== 0;
+
+                if (this.antiSpam && antiSpamEnabled) {
                     const spamResult = await this.antiSpam.checkMessage(message);
                     // checkMessage returns true if spam detected
                     if (spamResult === true) {
@@ -1776,8 +1748,18 @@ class SecurityBot {
                     }
                 }
 
-                // Anti-malicious links check
-                if (this.antiMaliciousLinks && guildConfig.anti_phishing_enabled !== 0) {
+                // Anti-phishing / malicious link check.
+                // NOTE: LinkAnalyzer is the feature-complete engine (custom per-guild
+                // domain lists, subdomain matching, preset bad-domain DB, log-channel
+                // routing) and is what the messageUpdate (edit) pipeline already uses
+                // via src/events/messageUpdate.js — this keeps messageCreate consistent
+                // with that so an edited message and a new message get the same checks.
+                // It performs its own enablement/bypass checks internally.
+                if (this.linkAnalyzer) {
+                    const linkResult = await this.linkAnalyzer.analyzeMessage(message);
+                    if (linkResult?.dominated) return;
+                } else if (this.antiMaliciousLinks && guildConfig.anti_phishing_enabled !== 0) {
+                    // Fallback if LinkAnalyzer failed to initialize
                     const linkResult = await this.antiMaliciousLinks.checkMessage(message);
                     if (linkResult === true || linkResult?.isBlocked || linkResult?.blocked) return;
                 }
@@ -1796,30 +1778,27 @@ class SecurityBot {
                 }
 
                 // Toxicity filter (part of auto-mod)
-                if (this.toxicityFilter && guildConfig.auto_mod_enabled !== 0) {
+                if (this.toxicityFilter && guildConfig.ai_enabled && guildConfig.auto_mod_enabled !== 0) {
                     await this.toxicityFilter.checkMessage(message);
                 }
 
                 // Behavior detection
-                if (this.behaviorDetection) {
+                if (this.behaviorDetection && guildConfig.behavior_analysis_enabled) {
                     await this.behaviorDetection.trackUserBehavior(message);
                 }
-                
-                // NEW: Security Manager comprehensive check
-                if (this.securityManager) {
-                    await this.securityManager.handleMessage(message);
-                }
-                
+
                 // NEW: Analytics tracking
                 if (this.analyticsManager) {
                     await this.analyticsManager.trackMessage(message);
                 }
 
                 // Rank System: Add XP for message
-                if (this.rankSystem) {
+                const xpEnabled = guildConfig.xp_enabled === true ||
+                    guildConfig.xp_enabled === 1 || guildConfig.xp_enabled === '1';
+                if (this.rankSystem && xpEnabled) {
                     // Anti-ghost XP protection
                     const content = message.content.trim();
-                    
+
                     // Check minimum length (5 characters)
                     if (content.length < 5) {
                         this.logger.debug('Message too short for XP');
@@ -1830,24 +1809,24 @@ class SecurityBot {
                     }
                     else {
                         const result = await this.rankSystem.addXP(message.guild.id, message.author.id, message.content);
-                        
+
                         // If user leveled up, send congratulations
                         if (result && result.leveledUp) {
                             // Get guild config for custom level-up message
                             const config = await this.database.getGuildConfig(message.guild.id);
-                            
+
                             // Build custom message with variable replacement
                             const defaultMessage = 'Congratulations {user}! You\'ve reached **Level {level}**!';
                             let customMessage = config?.xp_levelup_message || defaultMessage;
                             const userData = this.rankSystem.getUserData(message.guild.id, message.author.id);
-                            
+
                             // Get role name if role reward exists
                             let roleName = 'None';
                             if (result.roleReward) {
                                 const role = message.guild.roles.cache.get(result.roleReward);
                                 roleName = role ? role.name : result.roleReward;
                             }
-                            
+
                             // Replace variables
                             customMessage = customMessage
                                 .replace(/{user}/g, message.author.toString())
@@ -1856,7 +1835,7 @@ class SecurityBot {
                                 .replace(/{xp}/g, this.rankSystem.formatXP(result.currentXP))
                                 .replace(/{role}/g, roleName)
                                 .replace(/{messages}/g, userData.totalMessages.toString());
-                            
+
                             const embedTitle = config?.xp_levelup_title || '🎉 Level Up!';
                             const embedColor = config?.xp_levelup_embed_color || '#00ff41';
                             const showXP = config?.xp_levelup_show_xp !== 0;
@@ -1893,10 +1872,10 @@ class SecurityBot {
                             try {
                                 // Check for custom level-up channel
                                 const levelUpChannelId = config?.xp_levelup_channel;
-                                const targetChannel = levelUpChannelId 
-                                    ? message.guild.channels.cache.get(levelUpChannelId) 
+                                const targetChannel = levelUpChannelId
+                                    ? message.guild.channels.cache.get(levelUpChannelId)
                                     : message.channel;
-                                    
+
                                 if (targetChannel && targetChannel.isTextBased()) {
                                     await targetChannel.send({ embeds: [levelUpEmbed] });
                                 } else {
@@ -1925,6 +1904,14 @@ class SecurityBot {
                 if (this.discordLogger) await this.discordLogger.logMessageDelete(message);
             } catch (err) {
                 this.logger.debug('Error in messageDelete logger:', err.message);
+            }
+        });
+
+        this.client.on('messageDeleteBulk', async (messages, channel) => {
+            try {
+                if (this.discordLogger) await this.discordLogger.logMessageDeleteBulk(messages, channel);
+            } catch (err) {
+                this.logger.debug('Error in messageDeleteBulk logger:', err.message);
             }
         });
 
@@ -1990,12 +1977,7 @@ class SecurityBot {
                 if (this.multiServerModeration && typeof this.multiServerModeration.handleMemberJoin === 'function') {
                     this.multiServerModeration.handleMemberJoin(member).catch(() => {});
                 }
-                
-                // NEW: Security Manager join check
-                if (this.securityManager) {
-                    await this.securityManager.handleMemberJoin(member);
-                }
-                
+
                 // NEW: Analytics tracking
                 if (this.analyticsManager) {
                     await this.analyticsManager.trackMemberJoin(member);
@@ -2019,13 +2001,29 @@ class SecurityBot {
                         canReplay: false
                     });
                 }
-                
+
                 // Log join to Discord log channel
                 if (this.discordLogger) await this.discordLogger.logMemberJoin(member).catch(() => {});
 
                 // Welcome message
                 if (this.database) {
-                    const config = await this.database.getGuildConfig(member.guild.id);
+                    const config = this.configService
+                        ? await this.configService.resolveEffective(member.guild.id)
+                        : await this.database.getGuildConfig(member.guild.id);
+
+                    if (config?.autorole_enabled && !(member.user.bot && config.autorole_bypass_bots)) {
+                        const delayMs = Math.min(Math.max(Number(config.autorole_delay_seconds) || 0, 0), 300) * 1000;
+                        if (delayMs > 0) {
+                            setTimeout(() => {
+                                this.applyConfiguredAutoroles(member).catch(error => {
+                                    this.logger.warn(`[AUTOROLE] Delayed assignment failed in ${member.guild.id}: ${error.message}`);
+                                });
+                            }, delayMs);
+                        } else {
+                            await this.applyConfiguredAutoroles(member);
+                        }
+                    }
+
                     if (config && config.welcome_enabled && (config.welcome_channel || config.welcome_channel_id)) {
                         try {
                             const channelId = config.welcome_channel_id || config.welcome_channel;
@@ -2147,7 +2145,7 @@ class SecurityBot {
                         timestamp: Date.now()
                     });
                 }
-                
+
                 // NEW: Analytics tracking
                 if (this.analyticsManager) {
                     await this.analyticsManager.trackMemberLeave(member);
@@ -2217,11 +2215,11 @@ class SecurityBot {
 
                 // 2) Timeout notifications
                 const { EmbedBuilder, AuditLogEvent } = require('discord.js');
-                
+
                 // Check if timeout status changed
                 const wasTimedOut = oldMember.communicationDisabledUntil;
                 const isTimedOut = newMember.communicationDisabledUntil;
-                
+
                 // User was just timed out
                 if (!wasTimedOut && isTimedOut) {
                     this.logger.info(`🔇 Timeout detected: ${newMember.user.username} in ${newMember.guild.name}`);
@@ -2246,24 +2244,27 @@ class SecurityBot {
                     const audit = this.discordLogger
                         ? await this.discordLogger._executor(newMember.guild, AuditLogEvent.MemberUpdate, newMember.id).catch(() => null)
                         : null;
-                    
+
+                    // Legacy fallback only. The central DiscordLogger already handled this
+                    // gateway update above and owns category toggles/channel routing.
+                    if (!this.discordLogger) {
                     // Get guild config
                     const config = await this.database.getGuildConfig(newMember.guild.id);
-                    
+
                     // Find log channel
                     let logChannel = null;
                     if (config && config.log_channel_id) {
                         logChannel = newMember.guild.channels.cache.get(config.log_channel_id);
                     }
-                    
+
                     if (!logChannel) {
-                        logChannel = newMember.guild.channels.cache.find(c => 
-                            c.name.toLowerCase().includes('log') || 
+                        logChannel = newMember.guild.channels.cache.find(c =>
+                            c.name.toLowerCase().includes('log') ||
                             c.name.toLowerCase().includes('mod') ||
                             c.name.toLowerCase().includes('security')
                         );
                     }
-                    
+
                     if (logChannel && logChannel.isTextBased()) {
                         const timeoutEmbed = new EmbedBuilder()
                             .setTitle('🔇 Member Timed Out')
@@ -2277,7 +2278,7 @@ class SecurityBot {
                             .setThumbnail(newMember.user.displayAvatarURL({ dynamic: true }))
                             .setColor('#ffa502')
                             .setTimestamp();
-                        
+
                         try {
                             await logChannel.send({ embeds: [timeoutEmbed] });
                             this.logger.info(`✅ Timeout notification sent to #${logChannel.name}`);
@@ -2285,7 +2286,9 @@ class SecurityBot {
                             this.logger.error('Failed to send timeout notification:', error);
                         }
                     }
-                    
+
+                    }
+
                     // Send to dashboard via WebSocket
                     if (this.dashboard && this.dashboard.wss) {
                         this.dashboard.broadcastToGuild(newMember.guild.id, {
@@ -2305,7 +2308,7 @@ class SecurityBot {
                         });
                         this.logger.info('✅ Timeout notification sent to dashboard');
                     }
-                    
+
                     // Log to new Logger system
                     try {
                         await this.logger.logSecurityEvent({
@@ -2327,14 +2330,22 @@ class SecurityBot {
                         this.logger.error('Failed to log timeout to database:', error);
                     }
                 }
-                
+
                 // User timeout was removed
                 if (wasTimedOut && !isTimedOut) {
                     this.logger.info(`✅ Timeout removed: ${newMember.user.username} in ${newMember.guild.name}`);
                 }
-                
+
             } catch (error) {
                 this.logger.error('Error handling member update:', error);
+            }
+        });
+
+        this.client.on('userUpdate', async (oldUser, newUser) => {
+            try {
+                if (this.discordLogger) await this.discordLogger.logUserUpdate(oldUser, newUser).catch(() => {});
+            } catch (error) {
+                this.logger.debug('Error in userUpdate logger:', error.message);
             }
         });
 
@@ -2385,7 +2396,7 @@ class SecurityBot {
                 this.logger.error('Error in reaction remove handler:', error);
             }
         });
-        
+
         // Anti-Nuke Event Handlers
         this.client.on('roleCreate', async (role) => {
             try {
@@ -2395,7 +2406,7 @@ class SecurityBot {
                 this.logger.error('Error handling roleCreate:', error);
             }
         });
-        
+
         this.client.on('roleDelete', async (role) => {
             try {
                 await this.handleRoleDelete(role);
@@ -2404,7 +2415,7 @@ class SecurityBot {
                 this.logger.error('Error handling roleDelete:', error);
             }
         });
-        
+
         this.client.on('channelCreate', async (channel) => {
             try {
                 await this.handleChannelCreate(channel);
@@ -2413,7 +2424,7 @@ class SecurityBot {
                 this.logger.error('Error handling channelCreate:', error);
             }
         });
-        
+
         this.client.on('channelDelete', async (channel) => {
             try {
                 await this.handleChannelDelete(channel);
@@ -2422,7 +2433,7 @@ class SecurityBot {
                 this.logger.error('Error handling channelDelete:', error);
             }
         });
-        
+
         this.client.on('guildBanAdd', async (ban) => {
             try {
                 await this.handleBanAdd(ban);
@@ -2465,7 +2476,7 @@ class SecurityBot {
                 this.logger.error('Error handling guildBanRemove:', error);
             }
         });
-        
+
         this.client.on('webhookUpdate', async (channel) => {
             try {
                 await this.handleWebhookUpdate(channel);
@@ -2545,6 +2556,38 @@ class SecurityBot {
             }
         });
 
+        this.client.on('emojiCreate', async (emoji) => {
+            if (this.discordLogger && emoji.guild) await this.discordLogger.logEmojiEvent(emoji, 'create', 'emoji').catch(() => {});
+        });
+        this.client.on('emojiUpdate', async (oldEmoji, newEmoji) => {
+            if (this.discordLogger && newEmoji.guild) await this.discordLogger.logEmojiEvent(newEmoji, 'update', 'emoji', oldEmoji).catch(() => {});
+        });
+        this.client.on('emojiDelete', async (emoji) => {
+            if (this.discordLogger && emoji.guild) await this.discordLogger.logEmojiEvent(emoji, 'delete', 'emoji').catch(() => {});
+        });
+        this.client.on('stickerCreate', async (sticker) => {
+            if (this.discordLogger && sticker.guild) await this.discordLogger.logEmojiEvent(sticker, 'create', 'sticker').catch(() => {});
+        });
+        this.client.on('stickerUpdate', async (oldSticker, newSticker) => {
+            if (this.discordLogger && newSticker.guild) await this.discordLogger.logEmojiEvent(newSticker, 'update', 'sticker', oldSticker).catch(() => {});
+        });
+        this.client.on('stickerDelete', async (sticker) => {
+            if (this.discordLogger && sticker.guild) await this.discordLogger.logEmojiEvent(sticker, 'delete', 'sticker').catch(() => {});
+        });
+
+        this.client.on('autoModerationRuleCreate', async (rule) => {
+            if (this.discordLogger && rule.guild) await this.discordLogger.logAutoModerationRule(rule, 'create').catch(() => {});
+        });
+        this.client.on('autoModerationRuleUpdate', async (oldRule, newRule) => {
+            if (this.discordLogger && newRule.guild) await this.discordLogger.logAutoModerationRule(newRule, 'update', oldRule).catch(() => {});
+        });
+        this.client.on('autoModerationRuleDelete', async (rule) => {
+            if (this.discordLogger && rule.guild) await this.discordLogger.logAutoModerationRule(rule, 'delete').catch(() => {});
+        });
+        this.client.on('autoModerationActionExecution', async (execution) => {
+            if (this.discordLogger) await this.discordLogger.logAutoModerationAction(execution).catch(() => {});
+        });
+
         // Bot addition detection
         this.client.on('guildMemberAdd', async (member) => {
             try {
@@ -2619,34 +2662,10 @@ class SecurityBot {
         try {
             // Early catch for verification buttons if event handler did not consume
             if (customId.startsWith('verify_user_')) {
-                // Fallback parsing: verify_user_<guildId>_<userId>
-                const parts = customId.split('_');
-                if (parts.length >= 4) {
-                    const guildId = parts[2];
-                    const targetUserId = parts[3];
-                    if (interaction.user.id !== targetUserId) {
-                        return interaction.reply({ content: 'This verification button is not for you.', flags: MessageFlags.Ephemeral });
-                    }
-                    const pending = await this.database.get(
-                        `SELECT * FROM verification_queue WHERE guild_id = ? AND user_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
-                        [guildId, targetUserId]
-                    );
-                    if (!pending) {
-                        return interaction.reply({ content: 'No active verification challenge found.', flags: MessageFlags.Ephemeral });
-                    }
-                    const isExpired = pending.expires_at && new Date(pending.expires_at).getTime() < Date.now();
-                    if (isExpired) {
-                        await this.database.run(`UPDATE verification_queue SET status = 'expired', completed_at = CURRENT_TIMESTAMP WHERE id = ?`, [pending.id]);
-                        return interaction.reply({ content: 'Verification challenge expired. Ask staff to resend.', flags: MessageFlags.Ephemeral });
-                    }
-                    const guild = this.client.guilds.cache.get(guildId);
-                    if (!guild) return interaction.reply({ content: 'Guild not found for verification.', flags: MessageFlags.Ephemeral });
-                    const member = await guild.members.fetch(targetUserId).catch(() => null);
-                    if (!member) return interaction.reply({ content: 'You are no longer in the server.', flags: MessageFlags.Ephemeral });
-                    await this.userVerification.markVerified(member, 'button');
-                    await this.database.run(`UPDATE verification_queue SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ?`, [pending.id]);
-                    return interaction.reply({ content: '✅ You are now verified. Welcome!', flags: MessageFlags.Ephemeral });
-                }
+                return interaction.reply({
+                    content: 'This legacy verification button has expired. Use the current verification panel.',
+                    flags: MessageFlags.Ephemeral
+                });
             }
             switch (customId) {
                 case 'refresh_status':
@@ -2654,19 +2673,24 @@ class SecurityBot {
                     const statusCommand = this.commands.get('status');
                     if (statusCommand) {
                         await statusCommand.execute(interaction);
+                    } else {
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'Security status is temporarily unavailable. Run `/status` again shortly.',
+                            flags: MessageFlags.Ephemeral
+                        }, 'refresh_status_unavailable');
                     }
                     break;
 
                 case 'setup_guide':
                     const setupEmbed = new EmbedBuilder()
-                        .setTitle('📋 GuardianBot Setup Guide')
+                        .setTitle('DarkLock Setup Guide')
                         .setDescription('Follow these steps to secure your server:')
                         .addFields(
-                            { name: '1. Quick Setup', value: 'Use `/setup quick` for recommended settings', inline: false },
-                            { name: '2. Configure Logging', value: 'Use `/setup logs` to set up security logs', inline: false },
-                            { name: '3. Customize Protection', value: 'Fine-tune anti-spam and anti-raid settings', inline: false },
-                            { name: '4. Check Status', value: 'Use `/status` to monitor your security score', inline: false },
-                            { name: '5. Dashboard Access', value: 'Visit the web dashboard for detailed analytics', inline: false }
+                            { name: '1. Start setup', value: 'Run `/setup start` for the guided configuration.', inline: false },
+                            { name: '2. Configure logging', value: 'Run `/setup logging` and select a channel DarkLock can send to.', inline: false },
+                            { name: '3. Review protection', value: 'Use `/security audit summary` to review supported protections and permission readiness.', inline: false },
+                            { name: '4. Check status', value: 'Run `/status` to check the bot connection and Discord permissions.', inline: false },
+                            { name: '5. Continue in the dashboard', value: 'Use the DarkLock dashboard for detailed, guild-scoped settings.', inline: false }
                         )
                         .setColor('#00d4ff');
 
@@ -2675,14 +2699,14 @@ class SecurityBot {
 
                 case 'security_guide':
                     const securityEmbed = new EmbedBuilder()
-                        .setTitle('🛡️ Security Best Practices')
+                        .setTitle('Security Best Practices')
                         .setDescription('Improve your server security:')
                         .addFields(
-                            { name: '✅ Enable 2FA', value: 'Require 2FA for moderators', inline: false },
-                            { name: '✅ Set Verification Level', value: 'Use medium or high verification', inline: false },
-                            { name: '✅ Configure Permissions', value: 'Review and limit role permissions', inline: false },
-                            { name: '✅ Monitor Activity', value: 'Regular check security logs and dashboard', inline: false },
-                            { name: '✅ Stay Updated', value: 'Keep GuardianBot permissions up to date', inline: false }
+                            { name: 'Require moderator 2FA', value: 'Use Discord server safety settings to require 2FA for moderation actions.', inline: false },
+                            { name: 'Set a verification level', value: 'Choose a Discord verification level appropriate for your community.', inline: false },
+                            { name: 'Limit powerful roles', value: 'Review Administrator, Manage Roles, Manage Channels, and Manage Webhooks access.', inline: false },
+                            { name: 'Review security logs', value: 'Check correlated incident logs and investigate unexpected changes.', inline: false },
+                            { name: 'Keep permissions current', value: 'Recheck DarkLock role hierarchy after changing staff or integration roles.', inline: false }
                         )
                         .setColor('#2ed573');
 
@@ -2693,6 +2717,11 @@ class SecurityBot {
                     const statusCmd = this.commands.get('status');
                     if (statusCmd) {
                         await statusCmd.execute(interaction);
+                    } else {
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'Security status is temporarily unavailable. Run `/status` again shortly.',
+                            flags: MessageFlags.Ephemeral
+                        }, 'check_status_unavailable');
                     }
                     break;
 
@@ -2701,24 +2730,44 @@ class SecurityBot {
                 case 'ticket_create':
                     if (this.ticketSystem) {
                         await this.ticketSystem.handleCreateButton(interaction);
+                    } else {
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'Ticket creation is temporarily unavailable. No ticket was created.',
+                            flags: MessageFlags.Ephemeral
+                        }, 'ticket_create_unavailable');
                     }
                     break;
 
                 case 'ticket_create_open_modal':
                     if (this.ticketSystem && typeof this.ticketSystem.handleCreateContinue === 'function') {
                         await this.ticketSystem.handleCreateContinue(interaction);
+                    } else {
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'Ticket creation is temporarily unavailable. No ticket was created.',
+                            flags: MessageFlags.Ephemeral
+                        }, 'ticket_modal_unavailable');
                     }
                     break;
-                
+
                 case 'ticket_claim':
                     if (this.ticketSystem) {
                         await this.ticketSystem.handleClaim(interaction);
+                    } else {
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'Ticket claiming is temporarily unavailable. No changes were made.',
+                            flags: MessageFlags.Ephemeral
+                        }, 'ticket_claim_unavailable');
                     }
                     break;
-                
+
                 case 'ticket_close':
                     if (this.ticketSystem) {
                         await this.ticketSystem.handleClose(interaction);
+                    } else {
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'Ticket closing is temporarily unavailable. No changes were made.',
+                            flags: MessageFlags.Ephemeral
+                        }, 'ticket_close_unavailable');
                     }
                     break;
 
@@ -2809,18 +2858,18 @@ class SecurityBot {
                     if (customId.startsWith('spam_')) {
                         await this.handleSpamAction(interaction);
                     } else {
-                        await interaction.reply({
-                            content: '❌ Unknown button interaction.',
+                        await this.safeInteractionResponse(interaction, {
+                            content: 'This control is no longer active. Refresh the panel or run the command again.',
                             flags: MessageFlags.Ephemeral
-                        });
+                        }, 'inactive_button');
                     }
             }
         } catch (error) {
             this.logger.error('Error handling button interaction:', error);
-            await interaction.reply({
-                content: '❌ An error occurred while processing your request.',
+            await this.safeInteractionResponse(interaction, {
+                content: 'This action could not be completed. No changes were made.',
                 flags: MessageFlags.Ephemeral
-            });
+            }, `legacy_button_${customId}_error`);
         }
     }
 
@@ -2846,7 +2895,7 @@ class SecurityBot {
 
         try {
             const targetMember = await guild.members.fetch(targetUserId).catch(() => null);
-            
+
             if (!targetMember) {
                 return interaction.editReply({
                     content: '❌ User not found. They may have left the server.'
@@ -2860,10 +2909,10 @@ class SecurityBot {
                     // Remove timeout (from spam_remove_timeout_userId)
                     if (targetMember.communicationDisabledUntil) {
                         await targetMember.timeout(null, `Timeout removed by ${member.user.username}`);
-                        
+
                         // Log the action
                         await this.database.run(`
-                            INSERT INTO mod_actions 
+                            INSERT INTO mod_actions
                             (guild_id, action_type, target_user_id, moderator_id, reason)
                             VALUES (?, ?, ?, ?, ?)
                         `, [
@@ -2888,14 +2937,14 @@ class SecurityBot {
                     // Add additional warning
                     const userRecord = await this.database.getUserRecord(guild.id, targetUserId);
                     const newWarningCount = (userRecord?.warning_count || 0) + 1;
-                    
+
                     await this.database.createOrUpdateUserRecord(guild.id, targetUserId, {
                         warning_count: newWarningCount,
                         trust_score: Math.max(0, (userRecord?.trust_score || 50) - 15)
                     });
 
                     await this.database.run(`
-                        INSERT INTO mod_actions 
+                        INSERT INTO mod_actions
                         (guild_id, action_type, target_user_id, moderator_id, reason)
                         VALUES (?, ?, ?, ?, ?)
                     `, [
@@ -2939,7 +2988,7 @@ class SecurityBot {
                     await targetMember.kick(`Kicked by ${member.user.username} after spam detection`);
 
                     await this.database.run(`
-                        INSERT INTO mod_actions 
+                        INSERT INTO mod_actions
                         (guild_id, action_type, target_user_id, moderator_id, reason)
                         VALUES (?, ?, ?, ?, ?)
                     `, [
@@ -2962,13 +3011,13 @@ class SecurityBot {
                         });
                     }
 
-                    await guild.members.ban(targetUserId, { 
+                    await guild.members.ban(targetUserId, {
                         reason: `Banned by ${member.user.username} after spam detection`,
                         deleteMessageSeconds: 86400 // Delete messages from last 24 hours
                     });
 
                     await this.database.run(`
-                        INSERT INTO mod_actions 
+                        INSERT INTO mod_actions
                         (guild_id, action_type, target_user_id, moderator_id, reason)
                         VALUES (?, ?, ?, ?, ?)
                     `, [
@@ -3049,15 +3098,16 @@ class SecurityBot {
 
     async start() {
         await this.initialize();
-        
+
         // Make bot and database accessible from client for command handlers
         this.client.bot = this;
         this.client.database = this.database;
-        
+
         // Prevent attempting Discord login with an obviously invalid token when validation was skipped.
         const token = process.env.DISCORD_TOKEN;
         const tokenLooksValid = token && token.length >= 50 && !token.includes('your_') && !token.includes('paste_');
-        const skipValidationFlag = (process.env.SKIP_ENV_VALIDATION === '1' || process.env.SKIP_ENV_VALIDATION === 'true');
+        const skipValidationFlag = process.env.NODE_ENV !== 'production' &&
+            (process.env.SKIP_ENV_VALIDATION === '1' || process.env.SKIP_ENV_VALIDATION === 'true');
 
         if (!tokenLooksValid) {
             if (skipValidationFlag) {
@@ -3073,7 +3123,7 @@ class SecurityBot {
             console.log('🔐 Attempting Discord login...');
             await this.client.login(process.env.DISCORD_TOKEN);
             console.log('✅ Discord login successful');
-            
+
             // Start tamper protection system
             console.log('🔒 Initializing tamper protection...');
             await tamperProtection.initialize();
@@ -3082,7 +3132,7 @@ class SecurityBot {
             console.log('✅ Tamper protection active - monitoring critical files');
         } catch (e) {
             console.error('❌ Discord login failed:', e?.message || e);
-            // Do not exit hard; allow Render to keep service up for dashboard/debugging
+            if (process.env.NODE_ENV === 'production') throw e;
         }
     }
 
@@ -3129,7 +3179,7 @@ class SecurityBot {
 
     async isFeatureEnabledForGuild(guildId, feature) {
         if (!this.database) return false; // Fail-closed when DB unavailable
-        const cfg = await this.database.getGuildConfig(guildId);
+        const cfg = await getRuntimeGuildConfig(this, guildId);
         if (!cfg) return false;
         const featureMap = {
             ai: 'ai_enabled',
@@ -3161,151 +3211,23 @@ class SecurityBot {
     }
 
     async getGuildPlan(guildId) {
-        const now = Math.floor(Date.now() / 1000);
-        try {
-            let record = await this.database.getGuildSubscription(guildId);
-            // Fallback for environments where guild subscription sync lagged.
-            // getGuildSubscription auto-creates a free/inactive row, so we must
-            // still consult Stripe rows when the current record is not active.
-            const recordStatus = String(record?.status || '').toLowerCase();
-            const needsStripeFallback = !record || !['active', 'trialing'].includes(recordStatus);
-            if (needsStripeFallback) {
-                try {
-                    const stripeRow = await this.database.get(
-                        `SELECT guild_id, plan_type as plan, status, current_period_end,
-                                customer_id as stripe_customer_id, subscription_id as stripe_subscription_id
-                         FROM stripe_subscriptions
-                         WHERE guild_id = ?
-                           AND status IN ('active', 'trialing')
-                           AND (current_period_end IS NULL OR current_period_end > ?)
-                         ORDER BY updated_at DESC, created_at DESC
-                         LIMIT 1`,
-                        [guildId, now]
-                    );
-                    if (stripeRow) record = stripeRow;
-                } catch (_) {}
-            }
-            let status = String(record?.status || 'inactive').toLowerCase();
-            if (['active', 'trialing'].includes(status) && record?.current_period_end && record.current_period_end <= now) {
-                status = 'inactive';
-            }
-            const isActive = ['active', 'trialing'].includes(status);
-            const plan = record?.plan || 'free';
-
-            if (isActive) {
-                return {
-                    guild_id: guildId,
-                    plan,
-                    effectivePlan: plan,
-                    status,
-                    current_period_end: record?.current_period_end || null,
-                    stripe_customer_id: record?.stripe_customer_id || null,
-                    stripe_subscription_id: record?.stripe_subscription_id || null,
-                    is_active: true
-                };
-            }
-
-            // No active subscription for this guild.
-            // IMPORTANT: Pro is per-server and must NEVER be inherited across guilds.
-            // Only Enterprise may apply across all owner guilds.
-            if (this.client) {
-                const guild = this.client.guilds.cache.get(guildId);
-                if (guild?.ownerId) {
-                    // Admin-granted user-wide Enterprise for the guild owner covers every server.
-                    try {
-                        const ownerManual = await this.database.getManualUserPlan?.(guild.ownerId);
-                        if (ownerManual === 'enterprise') {
-                            this.logger?.info(`[Paywall] Guild ${guildId} covered by owner ${guild.ownerId}'s manual Enterprise grant`);
-                            return {
-                                guild_id: guildId,
-                                plan: 'enterprise',
-                                effectivePlan: 'enterprise',
-                                status: 'active',
-                                current_period_end: null,
-                                stripe_customer_id: null,
-                                stripe_subscription_id: null,
-                                is_active: true
-                            };
-                        }
-                    } catch { /* skip */ }
-
-                    const ownerGuilds = this.client.guilds.cache.filter(g => g.ownerId === guild.ownerId && g.id !== guildId);
-                    for (const [, ownerGuild] of ownerGuilds) {
-                        try {
-                            const ownerRecord = await this.database.getGuildSubscription(ownerGuild.id);
-                            const ownerStatus = String(ownerRecord?.status || '').toLowerCase();
-                            if (!ownerRecord || !['active', 'trialing'].includes(ownerStatus)) continue;
-                            if (ownerRecord.current_period_end && ownerRecord.current_period_end <= now) continue;
-                            if (ownerRecord.plan === 'enterprise') {
-                                this.logger?.info(`[Paywall] Guild ${guildId} covered by owner's enterprise guild plan from ${ownerGuild.id}`);
-                                return {
-                                    guild_id: guildId,
-                                    plan: 'enterprise',
-                                    effectivePlan: 'enterprise',
-                                    status: 'active',
-                                    current_period_end: null,
-                                    stripe_customer_id: null,
-                                    stripe_subscription_id: ownerRecord.stripe_subscription_id || null,
-                                    is_active: true
-                                };
-                            }
-                        } catch { /* skip */ }
-                    }
-
-                    // Check for user-wide enterprise subscription owned by the guild owner
-                    // Covers guilds not present at webhook time (joined after purchase)
-                    try {
-                        const ownerEnterprise = await this.database.get(
-                            `SELECT ss.subscription_id
-                             FROM stripe_subscriptions ss
-                             LEFT JOIN users u ON (u.id = ss.user_id OR u.email = ss.customer_email)
-                             WHERE (ss.user_id = ? OR u.discord_id = ? OR u.id = ?)
-                               AND ss.plan_type = 'enterprise'
-                               AND ss.status IN ('active', 'trialing')
-                               AND (ss.current_period_end IS NULL OR ss.current_period_end > ?)
-                             LIMIT 1`,
-                            [guild.ownerId, guild.ownerId, guild.ownerId, now]
-                        );
-                        if (ownerEnterprise) {
-                            this.logger?.info(`[Paywall] Guild ${guildId} covered by owner ${guild.ownerId}'s enterprise subscription`);
-                            return {
-                                guild_id: guildId,
-                                plan: 'enterprise',
-                                effectivePlan: 'enterprise',
-                                status: 'active',
-                                current_period_end: null,
-                                stripe_customer_id: null,
-                                stripe_subscription_id: ownerEnterprise.subscription_id,
-                                is_active: true
-                            };
-                        }
-                    } catch { /* skip */ }
-                }
-            }
-
-            return {
-                guild_id: guildId,
-                plan,
-                effectivePlan: 'free',
-                status,
-                current_period_end: record?.current_period_end || null,
-                stripe_customer_id: record?.stripe_customer_id || null,
-                stripe_subscription_id: record?.stripe_subscription_id || null,
-                is_active: false
-            };
-        } catch (error) {
-            this.logger?.warn('Failed to load guild subscription state:', error.message || error);
-            return {
-                guild_id: guildId,
-                plan: 'free',
-                effectivePlan: 'free',
-                status: 'inactive',
-                current_period_end: null,
-                stripe_customer_id: null,
-                stripe_subscription_id: null,
-                is_active: false
-            };
-        }
+        const { getEntitlementService } = require('./services/entitlements');
+        const entitlement = await getEntitlementService(this).getGuildEntitlement(guildId);
+        return {
+            guild_id: guildId,
+            plan: entitlement.tier,
+            effectivePlan: entitlement.tier,
+            status: entitlement.state === 'unavailable'
+                ? 'unavailable'
+                : (entitlement.allowed ? 'active' : 'inactive'),
+            current_period_end: entitlement.expiresAt,
+            stripe_customer_id: null,
+            stripe_subscription_id: null,
+            is_active: entitlement.state === 'current' && entitlement.allowed,
+            entitlement_state: entitlement.state,
+            entitlement_source: entitlement.source,
+            entitlement_reason: entitlement.reason
+        };
     }
 
     async hasProFeatures(guildId) {
@@ -3319,26 +3241,10 @@ class SecurityBot {
     }
 
     async hasUserEnterpriseSubscription(userId) {
-        if (!userId || !this.database?.get) return false;
-
-        const now = Math.floor(Date.now() / 1000);
-        try {
-            const row = await this.database.get(
-                `SELECT ss.subscription_id
-                 FROM stripe_subscriptions ss
-                 LEFT JOIN users u ON (u.id = ss.user_id OR u.email = ss.customer_email)
-                 WHERE (ss.user_id = ? OR u.discord_id = ? OR u.id = ?)
-                   AND ss.plan_type = 'enterprise'
-                   AND ss.status IN ('active', 'trialing')
-                   AND (ss.current_period_end IS NULL OR ss.current_period_end > ?)
-                 LIMIT 1`,
-                [userId, userId, userId, now]
-            );
-            return Boolean(row);
-        } catch (error) {
-            this.logger?.warn?.('User enterprise lookup failed:', error.message || error);
-            return false;
-        }
+        if (!userId) return false;
+        const { getEntitlementService } = require('./services/entitlements');
+        const result = await getEntitlementService(this).userHasTier(userId, 'enterprise');
+        return result.allowed;
     }
 
     /**
@@ -3371,64 +3277,135 @@ class SecurityBot {
      * Central feature-gate for slash commands. Returns { allowed, message }.
      * Free commands always pass. Paid commands are blocked by the SERVER's plan,
      * with exact upgrade messaging that names the server.
+     *
+     * ENFORCEMENT IS ON BY DEFAULT. Set DARKLOCK_ALL_FEATURES_FREE=true only
+     * for a deliberate free-for-everyone promo window (instant revert switch).
      */
     async checkCommandPlanAccess(interaction, command) {
         const required = this.getRequiredPlanForCommand(interaction, command);
-        if (!required || required === 'free') return { allowed: true };
 
-        // Temporary business policy: keep all command tiers free until Pro launch.
-        const allFeaturesFree = String(process.env.DARKLOCK_ALL_FEATURES_FREE || 'true').toLowerCase() !== 'false';
-        if (allFeaturesFree) {
+        // Feature rollout gate applies even to free-tier commands that declare a rolloutKey.
+        const rolloutKey = command?.rolloutKey || null;
+
+        if ((!required || required === 'free') && !rolloutKey) return { allowed: true };
+
+        // Escape hatch: explicitly open all paid features (promo / rollback).
+        const allFeaturesFree = String(process.env.DARKLOCK_ALL_FEATURES_FREE || 'false').toLowerCase() === 'true';
+        if (allFeaturesFree && required && required !== 'free') {
             return { allowed: true, required, tier: 'free-temporary-open' };
         }
 
-        let tier = 'free';
-        try {
-            const { resolveGuildTier } = require('./services/tier-enforcement');
-            tier = await resolveGuildTier(this, interaction.guild.id);
-        } catch (e) {
-            this.logger?.warn?.('Plan gate tier resolution failed:', e.message || e);
+        const { getEntitlementService } = require('./services/entitlements');
+        const entitlements = getEntitlementService(this);
+
+        const entitlement = await entitlements.getGuildEntitlement(interaction.guild.id);
+        let tier = entitlement?.tier || 'free';
+
+        if (entitlement?.state === 'unavailable') {
+            this.logger?.warn?.(
+                `[Plan gate] Entitlement lookup unavailable for guild ${interaction.guild.id}`
+            );
+            return {
+                allowed: false,
+                required,
+                tier,
+                unavailable: true,
+                message: '⚠️ DarkLock could not verify this server\'s plan right now. No paid action was run. Please try again shortly.'
+            };
         }
 
         const rank = { free: 0, pro: 1, enterprise: 2 };
-        if ((rank[tier] || 0) >= (rank[required] || 0)) return { allowed: true };
+        let tierSatisfied = !required || required === 'free' || (rank[tier] || 0) >= (rank[required] || 0);
 
-        // Enterprise purchased by the invoking user is valid across all servers they use.
-        const invokingUserId = interaction?.user?.id;
-        if (invokingUserId) {
-            const userHasEnterprise = await this.hasUserEnterpriseSubscription(invokingUserId);
-            if (userHasEnterprise) {
-                return { allowed: true, required, tier: 'enterprise', source: 'user_enterprise' };
+        // Enterprise purchased by the invoking user also counts — but only in
+        // servers they genuinely manage (owner / Administrator / ManageGuild).
+        if (!tierSatisfied) {
+            const invokingUserId = interaction?.user?.id;
+            if (invokingUserId) {
+                const userHasEnterprise = await this.hasUserEnterpriseSubscription(invokingUserId);
+                if (userHasEnterprise) {
+                    const manages = await entitlements.userManagesGuild(interaction.guild.id, invokingUserId).catch(() => false);
+                    if (manages) {
+                        tier = 'enterprise';
+                        tierSatisfied = true;
+                    }
+                }
             }
         }
 
-        const serverName = interaction.guild?.name || 'this server';
-        const upgradeUrl = 'https://admin.darklock.net/payment.html';
-        const message = required === 'enterprise'
-            ? `🔒 This command requires **DarkLock Enterprise**.\nUpgrade at ${upgradeUrl}`
-            : `🔒 This command requires **DarkLock Pro** for this server (**${serverName}**).\nUpgrade at ${upgradeUrl}`;
+        if (!tierSatisfied) {
+            const serverName = interaction.guild?.name || 'this server';
+            const upgradeUrl = 'https://admin.darklock.net/payment.html';
+            const reasonNote = entitlement?.source === 'expired'
+                ? `\n⚠️ ${entitlement.reason}`
+                : '';
+            const message = required === 'enterprise'
+                ? `🔒 This command requires **DarkLock Enterprise**.${reasonNote}\nUpgrade at ${upgradeUrl}?plan=enterprise`
+                : `🔒 This command requires **DarkLock Pro** for this server (**${serverName}**).${reasonNote}\nUpgrade at ${upgradeUrl}?plan=pro`;
+            return { allowed: false, message, required, tier };
+        }
 
-        return { allowed: false, message, required, tier };
+        // Tiered feature rollout: a command can declare rolloutKey to follow the
+        // Enterprise -> Pro -> Free release schedule managed in the admin panel.
+        if (rolloutKey) {
+            try {
+                const rollout = await entitlements.checkGuildFeature(interaction.guild.id, rolloutKey);
+                if (!rollout.available) {
+                    if (rollout.state === 'unavailable') {
+                        return {
+                            allowed: false,
+                            required,
+                            tier,
+                            unavailable: true,
+                            message: '⚠️ DarkLock could not verify this feature rollout right now. Please try again shortly.'
+                        };
+                    }
+                    const when = rollout.availableAt
+                        ? ` It unlocks for your plan on <t:${rollout.availableAt}:D>.`
+                        : '';
+                    return {
+                        allowed: false,
+                        required,
+                        tier,
+                        message: `🚧 **${command?.data?.name || interaction.commandName}** is rolling out gradually. ${rollout.reason}.${when}`
+                    };
+                }
+            } catch (e) {
+                this.logger?.warn?.('Rollout gate check failed:', e.message || e);
+                return {
+                    allowed: false,
+                    required,
+                    tier,
+                    unavailable: true,
+                    message: '⚠️ DarkLock could not verify this feature rollout right now. Please try again shortly.'
+                };
+            }
+        }
+
+        return { allowed: true, required, tier };
     }
 
-    async applySubscriptionUpdate({ guildId, userId = null, plan = 'free', status = 'inactive', currentPeriodEnd = undefined, stripeCustomerId = null, stripeSubscriptionId = null }) {
+    async applySubscriptionUpdate({ guildId, userId = null, plan = 'free', status = 'inactive', currentPeriodEnd = undefined, stripeCustomerId = null, stripeSubscriptionId = null, sourceType = 'stripe' }) {
         if (!guildId) {
             this.logger?.warn('Subscription update received without guildId');
             return null;
         }
 
         const allowedPlans = new Set(['free', 'pro', 'enterprise']);
-        const allowedStatuses = new Set(['active', 'trialing', 'inactive', 'past_due', 'canceled']);
+        const allowedStatuses = new Set(['active', 'trialing', 'inactive', 'past_due', 'canceled', 'unpaid']);
 
         const normalizedPlan = allowedPlans.has(plan) ? plan : 'free';
         const normalizedStatus = allowedStatuses.has(status) ? status : 'inactive';
 
-        const previous = await this.database.getGuildSubscription(guildId).catch(() => null);
+        const previous = await this.database.getGuildSubscription(guildId);
         const updatePayload = {
             plan: normalizedPlan,
             status: normalizedStatus,
             stripe_customer_id: stripeCustomerId,
-            stripe_subscription_id: stripeSubscriptionId
+            stripe_subscription_id: stripeSubscriptionId,
+            source_type: sourceType,
+            source_id: stripeSubscriptionId,
+            source_user_id: userId
         };
 
         if (currentPeriodEnd !== undefined) {
@@ -3484,12 +3461,14 @@ class SecurityBot {
 
     async shutdown() {
         this.logger.info('🔄 Shutting down bot...');
-        
+
+        this.globalAnnouncementService?.stop?.();
+
         // Stop log rotation timer
         if (this.logRotation) {
             this.logRotation.stop();
         }
-        
+
         if (this.dashboard && this.dashboard.server) {
             try {
                 this.dashboard.server.close(() => {
@@ -3499,18 +3478,38 @@ class SecurityBot {
                 this.logger.warn('Dashboard shutdown error:', error.message);
             }
         }
-        
+
         if (this.database) {
             await this.database.close();
         }
-        
+
         this.client.destroy();
         this.logger.info('✅ Bot shutdown complete');
     }
 
+    async applyConfiguredAutoroles(member) {
+        const botMember = member.guild.members.me;
+        if (!botMember?.permissions?.has('ManageRoles')) {
+            this.logger.warn(`[AUTOROLE] DarkLock needs Manage Roles in ${member.guild.name}`);
+            return;
+        }
+
+        const configured = await this.database.all(
+            'SELECT role_id FROM autoroles WHERE guild_id = ? ORDER BY id ASC',
+            [member.guild.id]
+        );
+        const roles = configured
+            .map(row => member.guild.roles.cache.get(row.role_id))
+            .filter(role => role && role.editable && !role.managed && !member.roles.cache.has(role.id));
+
+        if (roles.length === 0) return;
+        await member.roles.add(roles, 'DarkLock autorole assignment');
+        this.logger.info(`[AUTOROLE] Assigned ${roles.length} role(s) to ${member.user.username} in ${member.guild.name}`);
+    }
+
     formatWelcomeMessage(messageTemplate, member) {
         const { EmbedBuilder } = require('discord.js');
-        
+
         if (!messageTemplate) {
             return { content: `Welcome ${member.user} to **${member.guild.name}**!` };
         }
@@ -3543,7 +3542,7 @@ class SecurityBot {
 
             if (customization.embedTitle) embed.setTitle(customization.embedTitle);
             if (customization.imageUrl) embed.setImage(customization.imageUrl);
-            
+
             return { embeds: [embed] };
         }
 
@@ -3603,7 +3602,7 @@ class SecurityBot {
     // Handle channel-based ticket creation
     async handleTicketCreate(interaction) {
         const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionsBitField, ChannelType } = require('discord.js');
-        
+
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
         try {
@@ -3737,7 +3736,7 @@ Please describe your issue in detail. A staff member will assist you shortly.
     // Handle ticket close
     async handleTicketClose(interaction) {
         const { EmbedBuilder } = require('discord.js');
-        
+
         await interaction.deferReply();
 
         try {
@@ -3764,7 +3763,7 @@ Please describe your issue in detail. A staff member will assist you shortly.
 
             const isOwner = interaction.user.id === ticket.user_id;
             const isStaff = config && interaction.member.roles.cache.has(config.ticket_staff_role);
-            const isAdmin = interaction.member.permissions.has(PermissionsBitField.Flags.Administrator);
+            const isAdmin = interaction.member.permissions.has(PermissionFlagsBits.Administrator);
 
             if (!isOwner && !isStaff && !isAdmin) {
                 return await interaction.editReply({
@@ -3895,7 +3894,7 @@ The channel will be deleted in 10 seconds...
 
             // Create ticket channel
             const channelName = `ticket-${interaction.user.username}-${ticketId}`.toLowerCase().replace(/[^a-z0-9-]/g, '');
-            
+
             const ticketChannel = await interaction.guild.channels.create({
                 name: channelName,
                 type: ChannelType.GuildText,
@@ -4098,9 +4097,9 @@ Our support team will reach out shortly. Please check the ticket channel for upd
             // Update original panel message to disable claim button (if found)
             try {
                 const messages = await interaction.channel.messages.fetch({ limit: 50 });
-                const welcomeMessage = messages.find(msg => 
-                    msg.author.id === this.client.user.id && 
-                    msg.embeds.length > 0 && 
+                const welcomeMessage = messages.find(msg =>
+                    msg.author.id === this.client.user.id &&
+                    msg.embeds.length > 0 &&
                     msg.embeds[0].title?.includes('Ticket #')
                 );
 
@@ -4207,11 +4206,11 @@ Our support team will reach out shortly. Please check the ticket channel for upd
             // Create buttons for each category
             const buttons = [];
             const categoryNames = Object.keys(helpCategories);
-            
+
             for (let i = 0; i < categoryNames.length; i += 5) {
                 const row = new ActionRowBuilder();
                 const slice = categoryNames.slice(i, i + 5);
-                
+
                 slice.forEach(category => {
                     const info = helpCategories[category];
                     row.addComponents(
@@ -4222,7 +4221,7 @@ Our support team will reach out shortly. Please check the ticket channel for upd
                             .setStyle(ButtonStyle.Secondary)
                     );
                 });
-                
+
                 buttons.push(row);
             }
 
@@ -4265,7 +4264,7 @@ Our support team will reach out shortly. Please check the ticket channel for upd
 
         try {
             const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-            
+
             const subject = interaction.fields.getTextInputValue('help-subject');
             const reason = interaction.fields.getTextInputValue('help-reason');
             const description = interaction.fields.getTextInputValue('help-description');
@@ -4406,7 +4405,6 @@ if (require.main === module) {
 }
 
 module.exports = SecurityBot;
-
 
 
 

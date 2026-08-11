@@ -377,5 +377,134 @@
     "getStarted": "Commencer",
     "addDarklock": "Ajouter Darklock",
     "backToPlatform": "Retour a la plateforme"
+  },
+  "publicContent": {
+    "platformHome": {
+      "heroBadge": "Plateforme Darklock",
+      "heroTitle": "Bienvenue chez Darklock.",
+      "heroLead": "Darklock est une plateforme de securite pour les communautes Discord et les personnes qui les gerent. Elle detecte les raids, le spam et le phishing en temps reel, et donne aux administrateurs et moderateurs un seul endroit pour voir ce qui se passe et agir.",
+      "addToDiscord": "Ajouter a Discord",
+      "seeRidgeline": "Voir Ridgeline",
+      "aboutBadge": "A propos de Darklock",
+      "aboutTitle": "Concu pour proteger les communautes.",
+      "aboutText": "Darklock a commence comme un bot de moderation Discord concu pour arreter les raids et le spam sans donner de travail supplementaire aux moderateurs. Il est devenu une petite plateforme de securite, mais l'objectif n'a pas change : offrir aux proprietaires de serveurs une veritable protection et des reponses claires, avec une configuration qui prend quelques minutes au lieu d'un manuel. Ridgeline, notre future application de messagerie, est la prochaine etape dans cette meme direction.",
+      "availableNow": "Disponible maintenant",
+      "comingSoon": "Bientot disponible",
+      "learnMore": "En savoir plus",
+      "botDesc": "Un bot de moderation Discord gratuit qui detecte les raids, le spam et le phishing en temps reel, avec des journaux clairs et une configuration qui prend quelques minutes, pas un manuel.",
+      "ridgelineDesc": "Notre future application de messagerie securisee, concue pour les equipes et communautes qui veulent une communication privee et chiffree sans compromis.",
+      "mapBadge": "Plan du site",
+      "mapTitle": "Chaque recoin de Darklock, cartographie.",
+      "mapSub": "Un plan de routes en direct du site public, de la plateforme, de l'espace compte et des API publiques. Cliquez sur un noeud pour y acceder directement."
+    },
+    "site": {
+      "heroEyebrow": "Securite et moderation Discord",
+      "heroTitle": "Protegez votre serveur Discord sans compliquer la moderation.",
+      "heroLede": "Darklock aide les proprietaires de serveurs a arreter les raids, gerer la moderation, verifier les membres, examiner les incidents et controler les parametres depuis un seul tableau de bord.",
+      "addDarklock": "Ajouter Darklock",
+      "openDashboard": "Ouvrir le tableau de bord",
+      "note1": "Application verifiable",
+      "note2": "Controles par serveur",
+      "note3": "Historique d'audit clair",
+      "proof1": "Protection contre les raids et le spam",
+      "proof2": "Moderation et journalisation",
+      "proof3": "Verification et securite des membres",
+      "proof4": "Tickets et appels",
+      "footerTagline": "Outils de securite et de moderation pour les communautes Discord.",
+      "footerProductHeading": "Produit",
+      "footerPlatformHeading": "Plateforme",
+      "footerPlatformHome": "Accueil de la plateforme",
+      "footerDownloads": "Telechargements",
+      "footerHelpHeading": "Aide",
+      "footerDocumentation": "Documentation",
+      "footerReportBug": "Signaler un bug",
+      "footerLegalHeading": "Mentions legales",
+      "footerPrivacy": "Confidentialite",
+      "footerTerms": "Conditions",
+      "footerTrademark": "Discord est une marque deposee de Discord Inc. Darklock n'est pas affilie a Discord Inc."
+    },
+    "footer": {
+      "tagline": "Securite pour les communautes numeriques, les applications web et l'infrastructure qui les soutient.",
+      "platformHeading": "Plateforme",
+      "applications": "Applications",
+      "discordBot": "Bot Discord",
+      "ridgeline": "Ridgeline",
+      "resourcesHeading": "Ressources",
+      "documentation": "Documentation",
+      "platformUpdates": "Mises a jour de la plateforme",
+      "systemStatus": "Etat du systeme",
+      "reportBug": "Signaler un bug",
+      "legalHeading": "Mentions legales",
+      "privacyPolicy": "Politique de confidentialite",
+      "termsOfService": "Conditions d'utilisation",
+      "security": "Securite",
+      "copyright": "© 2026 Darklock. Tous droits reserves."
+    },
+    "docs": {
+      "title": "Documentation",
+      "lead": "Tout ce dont vous avez besoin pour demarrer avec Darklock. De la configuration initiale aux reglages avances, ce guide couvre toute la plateforme."
+    },
+    "downloads": {
+      "title": "Telechargements",
+      "lead": "Applications de bureau et mobiles pour l'ecosysteme Darklock. Toutes les applications sont gratuites."
+    },
+    "legal": {
+      "privacyTitle": "Politique de confidentialite",
+      "termsTitle": "Conditions d'utilisation",
+      "securityTitle": "Securite",
+      "securityLead": "Comment nous protegeons vos donnees et securisons la plateforme."
+    },
+    "ridgeline": {
+      "badge": "Beta privee",
+      "title": "Une messagerie privee qui vous ressemble.",
+      "lead": "Ridgeline reunit conversations privees, profils personnalises, partage de medias et parametres d'apparence personnels dans une seule application de messagerie.",
+      "viewDownloads": "Voir les telechargements",
+      "exploreFeatures": "Explorer les fonctionnalites",
+      "point1": "Concu pour le bureau",
+      "point2": "Controles d'apparence personnels",
+      "point3": "Acces aux appareils controlable"
+    },
+    "status": {
+      "kicker": "Telemetrie d'infrastructure en direct",
+      "title": "Statut de la plateforme Darklock",
+      "lead": "Etat du service en temps reel, verifications des points de terminaison et diagnostics de sante.",
+      "liveChecks": "Verifications des points de terminaison en direct",
+      "uptimePattern": "Modele de disponibilite sur 90 jours",
+      "platformServices": "Services de la plateforme",
+      "announcements": "Annonces et incidents",
+      "footerNote": "Les donnees de statut sont mises a jour automatiquement toutes les 12 secondes via les API de la plateforme en direct."
+    },
+    "siteSecondary": {
+      "footer": {
+        "tagline": "Securite Discord et moderation multi-serveurs. Anti-raid, anti-nuke, anti-phishing, verification, tickets et appels — depuis un seul tableau de bord.",
+        "productHeading": "Produit",
+        "features": "Fonctionnalites",
+        "pricing": "Tarifs",
+        "addBot": "Ajouter le bot",
+        "resourcesHeading": "Ressources",
+        "documentation": "Documentation",
+        "bugReports": "Signalement de bugs",
+        "sitemap": "Plan du site",
+        "communityHeading": "Communaute",
+        "supportServer": "Serveur de support",
+        "addToDiscord": "Ajouter a Discord",
+        "legalHeading": "Mentions legales",
+        "privacy": "Confidentialite",
+        "terms": "Conditions",
+        "notAffiliated": "Non affilie a Discord Inc."
+      },
+      "pages": {
+        "features": { "kicker": "Fonctionnalites", "title": "Tout ce que fait Darklock", "lead": "Des couches de securite, des outils de moderation clairs et la possibilite de gerer tous vos serveurs comme un seul reseau. Activez ce dont vous avez besoin — chaque systeme fonctionne independamment." },
+        "pricing": { "kicker": "Tarifs", "title": "Commencez gratuitement. Passez a niveau quand cela compte.", "lead": "La protection de base ne coute rien, pour toujours. Pro renforce un seul serveur avec anti-nuke, sauvegardes et outils avances. Enterprise couvre tous les serveurs que vous possedez ou gerez — et beneficie des nouvelles fonctionnalites en premier." },
+        "documentation": { "kicker": "Documentation", "title": "Documentation Darklock", "lead": "Tout ce dont vous avez besoin pour configurer et faire fonctionner Darklock. Pour la reference complete des commandes, utilisez /help dans votre serveur." },
+        "bugReports": { "kicker": "Signalement de bugs", "title": "Signaler un bug", "lead": "Chaque signalement est examine par l'equipe. Plus vous donnez de details — en particulier les etapes de reproduction — plus vite nous pouvons corriger le probleme." },
+        "support": { "kicker": "Support", "title": "Comment pouvons-nous vous aider ?", "lead": "Choisissez le canal qui vous convient. Pour la plupart des questions, le serveur de support est la reponse la plus rapide." },
+        "sitemap": { "kicker": "Plan du site", "title": "Chaque page, au meme endroit", "lead": "Toutes les pages publiques du site du bot, de la plateforme et des espaces de compte Darklock." },
+        "addBot": { "kicker": "Ajouter le bot", "title": "Operationnel en environ une minute", "lead": "Invitez Darklock, executez une commande, et votre serveur est protege avec des parametres surs. Ajustez le reste plus tard depuis le tableau de bord.", "cta": "Ajouter Darklock a Discord" },
+        "privacy": { "kicker": "Mentions legales", "title": "Politique de confidentialite" },
+        "terms": { "kicker": "Mentions legales", "title": "Conditions d'utilisation" },
+        "security": { "kicker": "Securite", "title": "Comment Darklock protege vos donnees", "lead": "Un produit de securite doit respecter la meme norme qu'il impose. Voici comment nous construisons, exploitons et surveillons Darklock." }
+      }
+    }
   }
 }

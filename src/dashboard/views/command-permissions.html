@@ -33,11 +33,20 @@
         display: flex;
         gap: 1rem;
         flex-wrap: wrap;
-        align-items: center;
+        align-items: flex-end;
         margin: 1rem 0;
       }
+      .permissions-search {
+        display: grid;
+        flex: 1 1 320px;
+        gap: 0.4rem;
+        min-width: 0;
+        font-weight: 600;
+      }
       .permissions-toolbar input[type="search"] {
-        min-width: 260px;
+        box-sizing: border-box;
+        width: 100%;
+        min-width: 0;
         padding: 0.5rem 0.7rem;
       }
       .toggle-wrap {
@@ -57,10 +66,71 @@
         color: #f3c97a;
         font-size: 0.92rem;
       }
+      .permissions-table {
+        display: grid;
+        gap: 0.75rem;
+      }
+      .permission-row {
+        display: grid;
+        grid-template-columns: minmax(12rem, 0.8fr) minmax(18rem, 1.2fr);
+        gap: 1rem;
+        align-items: start;
+        padding: 1rem;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.03);
+      }
+      .permission-label {
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .permission-label strong {
+        display: block;
+        line-height: 1.4;
+      }
+      .permission-label .muted {
+        margin-top: 0.25rem;
+      }
+      .permission-controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        min-width: 0;
+      }
+      .permission-role {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        min-width: 0;
+        padding: 0.45rem 0.6rem;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .permission-role span {
+        overflow-wrap: anywhere;
+      }
+      .permission-role input {
+        flex: 0 0 auto;
+        margin: 0;
+      }
+      .permission-role:focus-within {
+        outline: 2px solid #00d4ff;
+        outline-offset: 2px;
+      }
+      .permissions-empty,
+      #permissions-area > .error {
+        padding: 1rem;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 8px;
+      }
+      #permissions-area > .error {
+        color: #ff9b9e;
+        border-color: rgba(242, 63, 66, 0.42);
+      }
       .permission-row-legacy {
         opacity: 0.78;
         border-left: 3px solid #9b7a3d;
-        padding-left: 0.5rem;
       }
       .legacy-badge {
         display: inline-block;
@@ -78,7 +148,36 @@
         font-size: 0.86rem;
         font-style: italic;
       }
+      .permissions-actions {
+        margin-top: 1.5rem;
+      }
+      @media (max-width: 720px) {
+        .permissions-toolbar {
+          align-items: stretch;
+        }
+        .permissions-search,
+        .toggle-wrap {
+          flex-basis: 100%;
+        }
+        .permission-row {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 0.75rem;
+          padding: 0.85rem;
+        }
+        .permission-role {
+          flex: 1 1 calc(50% - 0.5rem);
+        }
+        .permissions-actions .btn {
+          width: 100%;
+        }
+      }
+      @media (max-width: 440px) {
+        .permission-role {
+          flex-basis: 100%;
+        }
+      }
     </style>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body>
   <div class="container">
@@ -86,7 +185,10 @@
     <p>Choose which roles can use which commands. Server owners can grant per-command or per-group access.</p>
 
     <div class="permissions-toolbar">
-      <input id="commandSearch" type="search" placeholder="Search commands, aliases, and moved targets">
+      <label class="permissions-search" for="commandSearch">
+        <span>Search commands</span>
+        <input id="commandSearch" type="search" placeholder="Name, alias, or moved target">
+      </label>
       <label class="toggle-wrap" for="showLegacyCommands">
         <input id="showLegacyCommands" type="checkbox">
         Show legacy commands
@@ -99,7 +201,7 @@
       <div id="loading">Loading…</div>
     </div>
 
-    <div style="margin-top:1.5rem;">
+    <div class="permissions-actions">
       <button id="saveBtn" class="btn btn-primary">Save Permissions</button>
     </div>
   </div>

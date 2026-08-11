@@ -168,7 +168,7 @@ module.exports = {
         const reason = interaction.options.getString('reason');
         
         // Check if this is a ticket channel
-        const ticket = await modmail.getTicketByChannel(interaction.channel.id);
+        const ticket = await modmail.getTicketByChannel(interaction.channel.id, interaction.guild.id);
         if (!ticket) {
             return interaction.reply({
                 content: '❌ This command can only be used in a ModMail ticket channel.',
@@ -177,14 +177,14 @@ module.exports = {
         }
 
         await interaction.reply('🔒 Closing ticket...');
-        await modmail.closeTicket(ticket.id, interaction.user.id, reason);
+        await modmail.closeTicket(ticket.id, interaction.user.id, reason, interaction.guild.id);
     },
 
     async reply(interaction, modmail) {
         const message = interaction.options.getString('message');
         
         // Check if this is a ticket channel
-        const ticket = await modmail.getTicketByChannel(interaction.channel.id);
+        const ticket = await modmail.getTicketByChannel(interaction.channel.id, interaction.guild.id);
         if (!ticket) {
             return interaction.reply({
                 content: '❌ This command can only be used in a ModMail ticket channel.',
@@ -200,7 +200,7 @@ module.exports = {
             react: () => Promise.resolve()
         };
 
-        const success = await modmail.forwardToUser(fakeMessage, ticket.id);
+        const success = await modmail.forwardToUser(fakeMessage, ticket.id, interaction.guild.id);
 
         if (success) {
             const embed = new EmbedBuilder()
@@ -258,7 +258,7 @@ module.exports = {
                 }
 
                 // Check if in ticket channel
-                const ticket = await modmail.getTicketByChannel(interaction.channel.id);
+                const ticket = await modmail.getTicketByChannel(interaction.channel.id, interaction.guild.id);
                 if (!ticket) {
                     return interaction.reply({
                         content: '❌ This command can only be used in a ModMail ticket channel.',
@@ -273,7 +273,7 @@ module.exports = {
                     react: () => Promise.resolve()
                 };
 
-                const success = await modmail.forwardToUser(fakeMessage, ticket.id);
+                const success = await modmail.forwardToUser(fakeMessage, ticket.id, interaction.guild.id);
                 if (success) {
                     const embed = new EmbedBuilder()
                         .setAuthor({ 

@@ -1,634 +1,1107 @@
-/**
- * DiscordLogger — Event Logging System
- * 
- * Sends rich embeds to configured Discord channels when events happen:
- * - Message edits (log_edits toggle)
- * - Message deletes (log_deletes toggle)
- * - Member joins / leaves (log_members toggle)
- * - Role updates (log_roles toggle)
- * - Channel create/delete (log_channels toggle)
- * - Moderation actions to mod_log_channel
- * 
- * Channel resolution order:
- *   specialized channel → log_channel_id fallback
- * All channels come from guild_configs, toggles from guild_customization.
- */
-
 'use strict';
 
-const { EmbedBuilder, AuditLogEvent } = require('discord.js');
+const {
+    AuditLogEvent,
+    EmbedBuilder,
+    PermissionFlagsBits
+} = require('discord.js');
+const {
+    isSensitiveLogKey,
+    sanitizeForLog,
+    sanitizeLogString
+} = require('../security/LogSanitizer');
+
+const CATEGORIES = Object.freeze({
+    moderation: { enabled: 'log_moderation_enabled', channel: 'log_channel_moderation', color: '#e85d3f', footer: 'DarkLock Moderation' },
+    security: { enabled: 'log_security_enabled', channel: 'log_channel_security', color: '#e0a11b', footer: 'DarkLock Security' },
+    audit: { enabled: 'log_audit_enabled', channel: 'log_channel_audit', color: '#4f7dd9', footer: 'DarkLock Server Audit' },
+    member: { enabled: 'log_member_enabled', channel: 'log_channel_member', color: '#3fa66b', footer: 'DarkLock Members' },
+    message: { enabled: 'log_message_enabled', channel: 'log_channel_message', color: '#875fc7', footer: 'DarkLock Messages' },
+    ticket: { enabled: 'log_ticket_enabled', channel: 'log_channel_ticket', color: '#5865c7', footer: 'DarkLock Tickets' },
+    dashboard: { enabled: 'log_dashboard_enabled', channel: 'log_channel_dashboard', color: '#199eb3', footer: 'DarkLock Dashboard' },
+    invite: { enabled: 'log_invite_enabled', channel: 'log_channel_invite', color: '#4f7dd9', footer: 'DarkLock Invites' },
+    webhook: { enabled: 'log_webhook_enabled', channel: 'log_channel_webhook', color: '#d0782d', footer: 'DarkLock Webhooks' },
+    voice: { enabled: 'log_voice_enabled', channel: 'log_channel_voice', color: '#6b7280', footer: 'DarkLock Voice' }
+});
+
+const MODERATION_EVENTS = new Set([
+    'ban', 'unban', 'kick', 'timeout', 'timeout_removed', 'warn', 'warning',
+    'strike', 'quarantine', 'unquarantine', 'purge', 'slowmode', 'lock',
+    'unlock', 'lockdown', 'unlockdown', 'mod_note_added', 'mod_note_removed',
+    'appeal_created', 'appeal_accepted', 'appeal_denied', 'case_created',
+    'case_edited', 'case_deleted'
+]);
+
+const SENSITIVE_KEY = /(token|secret|password|credential|api[_-]?key|authorization|cookie|notification_settings)/i;
 
 class DiscordLogger {
     constructor(bot) {
         this.bot = bot;
         this.db = bot.database;
-        // Cache guild config + customization to avoid DB hammering
-        this._configCache = new Map();   // guildId → { config, custom, expire }
-        this.CACHE_TTL = 30 * 1000;      // 30 seconds
-        this._burst = new Map();         // guildId:category → recent send timestamps
-        this._suppressed = new Map();    // guildId:category → suppress-until timestamp
+        this._configCache = new Map();
+        this._queues = new Map();
+        this._burst = new Map();
+        this._duplicates = new Map();
+        this._channelWarnings = new Map();
+        this._messageRemovalContexts = new Map();
+        this._dashboardBatches = new Map();
+        this._dashboardSuppressions = new Map();
+        this.CACHE_TTL = 30 * 1000;
         this.BURST_WINDOW_MS = 60 * 1000;
         this.BURST_LIMITS = {
-            messages: 8,
-            members: 12,
-            server: 8,
-            voice: 3
+            moderation: 20,
+            security: 15,
+            audit: 12,
+            member: 15,
+            message: 8,
+            ticket: 15,
+            dashboard: 12,
+            invite: 8,
+            webhook: 8,
+            voice: 5
         };
     }
 
-    // ── Internal helpers ────────────────────────────────────────────────
+    _parseJson(value) {
+        if (!value) return {};
+        if (typeof value === 'object') return value;
+        try { return JSON.parse(value); } catch { return {}; }
+    }
 
-    async _getGuildSettings(guildId) {
-        const cached = this._configCache.get(guildId);
-        if (cached && Date.now() < cached.expire) return cached;
+    _hasOwn(obj, key) {
+        return !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+    }
 
-        const config = await this.db.getGuildConfig(guildId).catch(() => ({})) || {};
-        const custom = await this.db.get(
-            'SELECT * FROM guild_customization WHERE guild_id = ?', [guildId]
-        ).catch(() => null) || {};
+    _bool(value, fallback = false) {
+        if (value === undefined || value === null) return fallback;
+        if (typeof value === 'string') return !['0', 'false', 'off', 'no', ''].includes(value.toLowerCase());
+        return !!value;
+    }
 
-        // Parse notification_settings JSON blob if present
-        let notif = {};
+    async _getGuildSettings(guildId, forceRefresh = false) {
+        const key = String(guildId);
+        const cached = this._configCache.get(key);
+        if (!forceRefresh && cached && Date.now() < cached.expire) return cached;
+
+        let config = {};
         try {
-            if (config.notification_settings) {
-                notif = typeof config.notification_settings === 'string'
-                    ? JSON.parse(config.notification_settings)
-                    : config.notification_settings;
-            }
-        } catch (_) {}
+            config = this.bot.configService
+                ? await this.bot.configService.get(key, forceRefresh)
+                : await this.db.getGuildConfig(key);
+        } catch (_) {
+            config = await this.db.getGuildConfig(key).catch(() => ({}));
+        }
 
-        const result = { config, custom, notif, expire: Date.now() + this.CACHE_TTL };
-        this._configCache.set(guildId, result);
+        const custom = await this.db.get(
+            'SELECT * FROM guild_customization WHERE guild_id = ?', [key]
+        ).catch(() => null) || {};
+        const raw = this._parseJson(config?.notification_settings);
+
+        const first = (...values) => values.find(value => value !== undefined && value !== null && value !== '');
+        const anyConfiguredChannel = !!first(
+            raw.log_channel_default,
+            raw.log_channel_moderation,
+            raw.log_channel_security,
+            config.log_channel_id,
+            config.logs_channel_id,
+            config.mod_log_channel,
+            config.alert_channel
+        );
+
+        const normalized = {
+            ...raw,
+            logging_enabled: this._hasOwn(raw, 'logging_enabled')
+                ? this._bool(raw.logging_enabled)
+                : anyConfiguredChannel,
+            logging_style: ['compact', 'standard', 'detailed'].includes(raw.logging_style)
+                ? raw.logging_style
+                : (this._bool(custom.log_compact || raw.log_compact) ? 'compact' : 'standard'),
+            log_message_content_enabled: this._hasOwn(raw, 'log_message_content_enabled')
+                ? this._bool(raw.log_message_content_enabled)
+                : this._bool(raw.log_show_content, false),
+            log_moderation_enabled: this._hasOwn(raw, 'log_moderation_enabled')
+                ? this._bool(raw.log_moderation_enabled)
+                : this._bool(custom.mod_logging, true),
+            log_security_enabled: this._hasOwn(raw, 'log_security_enabled')
+                ? this._bool(raw.log_security_enabled)
+                : this._bool(raw.notify_security_alerts, true),
+            log_audit_enabled: this._hasOwn(raw, 'log_audit_enabled')
+                ? this._bool(raw.log_audit_enabled)
+                : this._bool(custom.log_roles || custom.log_channels, false),
+            log_member_enabled: this._hasOwn(raw, 'log_member_enabled')
+                ? this._bool(raw.log_member_enabled)
+                : this._bool(custom.log_members, true),
+            log_message_enabled: this._hasOwn(raw, 'log_message_enabled')
+                ? this._bool(raw.log_message_enabled)
+                : this._bool(custom.log_edits || custom.log_deletes, false),
+            log_ticket_enabled: this._hasOwn(raw, 'log_ticket_enabled')
+                ? this._bool(raw.log_ticket_enabled)
+                : this._bool(raw.notify_new_tickets, true),
+            log_dashboard_enabled: this._hasOwn(raw, 'log_dashboard_enabled')
+                ? this._bool(raw.log_dashboard_enabled)
+                : this._bool(raw.notify_settings_changes, true),
+            log_invite_enabled: this._hasOwn(raw, 'log_invite_enabled')
+                ? this._bool(raw.log_invite_enabled)
+                : this._bool(raw.granular_events?.invite_create || raw.granular_events?.invite_delete, false),
+            log_webhook_enabled: this._hasOwn(raw, 'log_webhook_enabled')
+                ? this._bool(raw.log_webhook_enabled)
+                : this._bool(raw.granular_events?.webhook_update, false),
+            log_voice_enabled: this._hasOwn(raw, 'log_voice_enabled')
+                ? this._bool(raw.log_voice_enabled)
+                : this._bool(raw.granular_events?.voice, false),
+            log_channel_default: first(raw.log_channel_default, config.log_channel_id, config.logs_channel_id),
+            log_channel_moderation: first(raw.log_channel_moderation, config.mod_log_channel),
+            log_channel_security: first(raw.log_channel_security, raw.automod_log_channel, config.alert_channel),
+            log_channel_audit: first(raw.log_channel_audit, raw.server_changes_channel),
+            log_channel_member: first(raw.log_channel_member, raw.join_leave_channel),
+            log_channel_message: first(raw.log_channel_message, raw.message_log_channel),
+            log_channel_ticket: first(raw.log_channel_ticket, config.ticket_log_channel),
+            log_channel_dashboard: first(raw.log_channel_dashboard),
+            log_channel_invite: first(raw.log_channel_invite),
+            log_channel_webhook: first(raw.log_channel_webhook),
+            log_channel_voice: first(raw.log_channel_voice),
+            granular_events: raw.granular_events && typeof raw.granular_events === 'object'
+                ? raw.granular_events
+                : {}
+        };
+
+        const result = { config: config || {}, custom, notif: normalized, expire: Date.now() + this.CACHE_TTL };
+        this._configCache.set(key, result);
         return result;
     }
 
-    /** Resolve the best log channel for a given category */
-    async _getLogChannel(guild, category = 'general') {
-        const { config, notif } = await this._getGuildSettings(guild.id);
-
-        const tryChannel = (id) => {
-            if (!id) return null;
-            const ch = guild.channels.cache.get(String(id));
-            if (ch && ch.isTextBased() && ch.permissionsFor(guild.members.me)?.has('SendMessages')) return ch;
-            return null;
-        };
-
-        // Category-specific channels (from notification_settings JSON)
-        if (category === 'messages') {
-            const ch = tryChannel(notif.message_log_channel);
-            if (ch) return ch;
-        }
-        if (category === 'members') {
-            const ch = tryChannel(notif.join_leave_channel);
-            if (ch) return ch;
-        }
-        if (category === 'automod') {
-            const ch = tryChannel(notif.automod_log_channel);
-            if (ch) return ch;
-        }
-        if (category === 'mod') {
-            const ch = tryChannel(config.mod_log_channel);
-            if (ch) return ch;
-        }
-        if (category === 'server') {
-            const ch = tryChannel(notif.server_changes_channel);
-            if (ch) return ch;
-        }
-
-        // Fall back to the general log channel
-        return tryChannel(config.log_channel_id);
+    async getSettings(guildId, forceRefresh = false) {
+        return (await this._getGuildSettings(guildId, forceRefresh)).notif;
     }
 
-    _settingEnabled(settings, toggleKey, eventKey, defaultValue = false) {
-        const custom = settings?.custom || {};
-        const granular = settings?.notif?.granular_events || {};
+    _eventEnabled(settings, category, eventKey) {
+        const meta = CATEGORIES[category];
+        if (!meta || !settings.logging_enabled || !settings[meta.enabled]) return false;
+        if (eventKey && this._hasOwn(settings.granular_events, eventKey)) {
+            return this._bool(settings.granular_events[eventKey]);
+        }
+        return true;
+    }
 
-        if (eventKey && Object.prototype.hasOwnProperty.call(granular, eventKey)) {
-            return !!granular[eventKey];
+    async _resolveChannel(guild, category, settings) {
+        const meta = CATEGORIES[category];
+        if (!meta) return null;
+
+        const ids = [settings[meta.channel], settings.log_channel_default]
+            .filter(Boolean)
+            .map(String)
+            .filter((id, index, list) => list.indexOf(id) === index);
+
+        for (const id of ids) {
+            let channel = guild.channels.cache.get(id) || null;
+            if (!channel && guild.channels.fetch) {
+                channel = await guild.channels.fetch(id).catch(() => null);
+            }
+            if (!channel?.isTextBased?.()) continue;
+
+            const permissions = channel.permissionsFor?.(guild.members.me);
+            if (!permissions?.has(PermissionFlagsBits.ViewChannel) ||
+                !permissions?.has(PermissionFlagsBits.SendMessages) ||
+                !permissions?.has(PermissionFlagsBits.EmbedLinks)) {
+                continue;
+            }
+            return channel;
         }
 
-        if (toggleKey && custom[toggleKey] !== undefined && custom[toggleKey] !== null) {
-            return !!custom[toggleKey];
+        const warningKey = `${guild.id}:${category}:${ids.join(',') || 'unset'}`;
+        const lastWarning = this._channelWarnings.get(warningKey) || 0;
+        if (Date.now() - lastWarning > 10 * 60 * 1000) {
+            this._channelWarnings.set(warningKey, Date.now());
+            this.bot.logger?.warn?.(
+                `[DiscordLogger] No usable ${category} log channel for guild ${guild.id}; ` +
+                'the channel is unset, deleted, or missing View Channel/Send Messages/Embed Links.'
+            );
         }
-
-        return defaultValue;
-    }
-
-    _notifBool(settings, key, defaultValue = false) {
-        const notif = settings?.notif || {};
-        if (Object.prototype.hasOwnProperty.call(notif, key)) return !!notif[key];
-        return defaultValue;
-    }
-
-    _resolveEmbedColor(settings, fallbackHex) {
-        const customHex = String(settings?.notif?.log_embed_color || '').trim();
-        if (/^#[0-9a-fA-F]{6}$/.test(customHex)) return customHex;
-        return fallbackHex;
-    }
-
-    _applyAvatarIfEnabled(embed, user, settings) {
-        if (!this._notifBool(settings, 'log_show_avatars', true)) return;
-        if (!user?.displayAvatarURL) return;
-        embed.setThumbnail(user.displayAvatarURL({ dynamic: true }));
-    }
-
-    _normalizeModAction(action) {
-        const key = String(action || '').toLowerCase().trim();
-        if (!key) return 'action';
-        if (key === 'mute') return 'timeout';
-        if (key === 'untimeout') return 'unmute';
-        return key;
-    }
-
-    _getCustomModCard(settings, action) {
-        const cards = settings?.notif?.custom_log_cards;
-        if (!cards || !cards.enabled) return null;
-
-        const actionKey = this._normalizeModAction(action);
-        const card = cards[actionKey];
-        if (!card || typeof card !== 'object') return null;
-
-        const title = String(card.title || '').trim().substring(0, 80);
-        const icon = String(card.icon || '').trim();
-        const color = /^#[0-9a-fA-F]{6}$/.test(String(card.color || '').trim())
-            ? String(card.color).trim()
-            : null;
-
-        return {
-            title: title || null,
-            icon: icon ? Array.from(icon).slice(0, 2).join('') : null,
-            color
-        };
+        return null;
     }
 
     _allowBurst(guildId, category) {
-        const limit = this.BURST_LIMITS[category];
-        if (!limit) return true;
-
+        const limit = this.BURST_LIMITS[category] || 10;
         const key = `${guildId}:${category}`;
-        const now = Date.now();
-        const cutoff = now - this.BURST_WINDOW_MS;
-        const recent = (this._burst.get(key) || []).filter(ts => ts > cutoff);
-
+        const cutoff = Date.now() - this.BURST_WINDOW_MS;
+        const recent = (this._burst.get(key) || []).filter(timestamp => timestamp > cutoff);
         if (recent.length >= limit) {
             this._burst.set(key, recent);
             return false;
         }
-
-        recent.push(now);
+        recent.push(Date.now());
         this._burst.set(key, recent);
         return true;
     }
 
-    _isSuppressed(guildId, category) {
+    _isDuplicate(key, ttlMs = 5000) {
+        if (!key) return false;
         const now = Date.now();
-        const specific = this._suppressed.get(`${guildId}:${category}`) || 0;
-        const all = this._suppressed.get(`${guildId}:*`) || 0;
-        return now < specific || now < all;
-    }
-
-    suppress(guildId, category = '*', ms = 60000) {
-        this._suppressed.set(`${guildId}:${category}`, Date.now() + ms);
-    }
-
-    async _send(guild, category, embed) {
-        try {
-            if (this._isSuppressed(guild.id, category)) return false;
-            if (!this._allowBurst(guild.id, category)) return false;
-            const channel = await this._getLogChannel(guild, category);
-            if (!channel) return false;
-            await channel.send({ embeds: [embed] });
-            return true;
-        } catch (err) {
-            this.bot.logger?.debug(`[DiscordLogger] Failed to send ${category} log: ${err.message}`);
-            return false;
+        const previous = this._duplicates.get(key) || 0;
+        this._duplicates.set(key, now);
+        if (this._duplicates.size > 500) {
+            for (const [entry, timestamp] of this._duplicates) {
+                if (now - timestamp > 30000) this._duplicates.delete(entry);
+            }
         }
+        return now - previous < ttlMs;
+    }
+
+    _enqueue(key, operation) {
+        const previous = this._queues.get(key) || Promise.resolve();
+        const next = previous.catch(() => {}).then(operation);
+        this._queues.set(key, next);
+        next.finally(() => {
+            if (this._queues.get(key) === next) this._queues.delete(key);
+        }).catch(() => {});
+        return next;
+    }
+
+    async _send(guild, category, embed, options = {}) {
+        if (!guild || !CATEGORIES[category]) return false;
+        const settings = options.settings || await this.getSettings(guild.id);
+        if (!options.force && !this._eventEnabled(settings, category, options.eventKey)) return false;
+        if (!options.force && this._isDuplicate(options.dedupeKey)) return false;
+        if (!options.force && !this._allowBurst(guild.id, category)) return false;
+
+        const channel = await this._resolveChannel(guild, category, settings);
+        if (!channel) return false;
+
+        return this._enqueue(`${guild.id}:${category}`, async () => {
+            try {
+                await channel.send({ embeds: [embed] });
+                return true;
+            } catch (error) {
+                this.bot.logger?.warn?.(`[DiscordLogger] Failed to send ${category} log in ${guild.id}: ${error.message}`);
+                return false;
+            }
+        });
+    }
+
+    _sanitize(value, maxLength = 1024) {
+        if (value === undefined || value === null || value === '') return 'Unknown';
+        let text = sanitizeLogString(value)
+            .replace(/https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[^\s)]+/gi, '[redacted webhook]')
+            .replace(/```/g, "'''")
+            .trim();
+        if (!text) text = 'Unknown';
+        return text.slice(0, maxLength);
+    }
+
+    _safeValue(value, maxLength = 1024) {
+        if (Array.isArray(value)) return this._sanitize(value.join(', '), maxLength);
+        if (value && typeof value === 'object') {
+            const parts = [];
+            for (const [key, item] of Object.entries(value)) {
+                if (this._isSensitiveKey(key) || /content|raw|body|payload/i.test(key)) continue;
+                if (item === undefined || item === null || typeof item === 'object') continue;
+                parts.push(`${key.replace(/_/g, ' ')}: ${this._sanitize(item, 180)}`);
+                if (parts.length >= 8) break;
+            }
+            return parts.length ? this._sanitize(parts.join('\n'), maxLength) : 'Recorded internally';
+        }
+        return this._sanitize(value, maxLength);
+    }
+
+    _isSensitiveKey(key) {
+        const normalized = String(key || '').toLowerCase();
+        if (isSensitiveLogKey(normalized) || SENSITIVE_KEY.test(normalized)) return true;
+        if (normalized === 'log_channel_webhook') return false;
+        return /webhook.*(?:url|token|secret)|^(?:webhook|external_webhook|webhook_primary)$/.test(normalized);
+    }
+
+    sanitizeAuditData(value) {
+        return sanitizeForLog(value, { maxArrayLength: 20 });
+    }
+
+    _dashboardChanges(before, after) {
+        const oldData = before && typeof before === 'object' && !Array.isArray(before) ? before : {};
+        const newData = after && typeof after === 'object' && !Array.isArray(after) ? after : {};
+        const keys = [...new Set([...Object.keys(oldData), ...Object.keys(newData)])];
+        return keys
+            .filter(key => JSON.stringify(oldData[key]) !== JSON.stringify(newData[key]))
+            .map(key => ({
+                key,
+                before: this._isSensitiveKey(key) ? '[redacted]' : oldData[key],
+                after: this._isSensitiveKey(key) ? '[redacted]' : newData[key]
+            }));
+    }
+
+    _user(userOrId) {
+        if (!userOrId) return 'Unknown';
+        const id = userOrId.id || userOrId.user?.id || (typeof userOrId === 'string' ? userOrId : null);
+        const name = userOrId.username || userOrId.user?.username || userOrId.displayName || null;
+        const mentionable = /^\d{16,20}$/.test(String(id || ''));
+        if (mentionable && name) return `${this._sanitize(name, 80)} (<@${id}>)\n\`${id}\``;
+        if (mentionable) return `<@${id}>\n\`${id}\``;
+        if (id && name) return `${this._sanitize(name, 80)}\n\`${this._sanitize(id, 80)}\``;
+        if (id) return `\`${this._sanitize(id, 120)}\``;
+        return this._sanitize(userOrId, 256);
+    }
+
+    _channel(channelOrId) {
+        if (!channelOrId) return 'Unknown';
+        const id = channelOrId.id || (typeof channelOrId === 'string' ? channelOrId : null);
+        return id ? `<#${id}>\n\`${id}\`` : this._sanitize(channelOrId, 256);
+    }
+
+    _field(name, value, inline = false) {
+        return { name: this._sanitize(name, 256), value: this._safeValue(value, 1024), inline };
+    }
+
+    _buildEmbed(category, data, settings) {
+        const meta = CATEGORIES[category];
+        const timestamp = Number(data.timestamp) || Date.now();
+        const style = settings.logging_style || 'standard';
+        const embed = new EmbedBuilder()
+            .setColor(data.color || meta.color)
+            .setTitle(this._sanitize(data.title || 'Activity Logged', 256))
+            .setFooter({ text: data.footer || meta.footer })
+            .setTimestamp(timestamp);
+
+        if (data.description && style !== 'compact') {
+            embed.setDescription(this._sanitize(data.description, 2048));
+        }
+
+        const fields = (data.fields || [])
+            .filter(field => field && field.value !== undefined && field.value !== null && field.value !== '')
+            .map(field => this._field(field.name, field.value, !!field.inline));
+
+        if (style !== 'compact' && !fields.some(field => field.name === 'Time')) {
+            fields.push(this._field('Time', `<t:${Math.floor(timestamp / 1000)}:F>`, true));
+        }
+        if (fields.length) embed.addFields(fields.slice(0, 25));
+
+        if (data.user?.displayAvatarURL && style === 'detailed') {
+            embed.setThumbnail(data.user.displayAvatarURL({ dynamic: true }));
+        }
+        return embed;
+    }
+
+    _titleFromAction(action, fallback = 'Activity Logged') {
+        const normalized = String(action || '').trim().replace(/[_-]+/g, ' ');
+        if (!normalized) return fallback;
+        return normalized.replace(/\b\w/g, char => char.toUpperCase());
     }
 
     async _executor(guild, type, targetId) {
-        if (!type || !guild.members.me?.permissions?.has('ViewAuditLog')) return null;
+        if (!type || !guild.members.me?.permissions?.has(PermissionFlagsBits.ViewAuditLog)) return null;
         try {
-            const logs = await guild.fetchAuditLogs({ type, limit: 5 });
-            const entry = logs.entries.find(e => {
-                const age = Date.now() - e.createdTimestamp;
-                return age < 15000 && (!targetId || e.target?.id === targetId);
+            const logs = await guild.fetchAuditLogs({ type, limit: 6 });
+            const entry = logs.entries.find(candidate => {
+                const recent = Date.now() - candidate.createdTimestamp < 15000;
+                return recent && (!targetId || String(candidate.target?.id) === String(targetId));
             });
-            return entry ? { user: entry.executor, reason: entry.reason } : null;
+            return entry ? {
+                user: entry.executor,
+                reason: entry.reason,
+                action: entry.action,
+                createdTimestamp: entry.createdTimestamp
+            } : null;
         } catch {
             return null;
         }
     }
 
-    // ── Public logging methods ───────────────────────────────────────────
+    async logModeration(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const action = String(data.action || 'moderation_action').toLowerCase().replace(/[\s-]+/g, '_');
+        const fields = [
+            { name: 'Action', value: this._titleFromAction(action), inline: true },
+            { name: 'Target', value: this._user(data.target || data.targetId), inline: true },
+            { name: 'Moderator', value: data.moderator ? this._user(data.moderator) : (data.moderatorId ? this._user(data.moderatorId) : 'Automatic'), inline: true },
+            { name: 'Reason', value: data.reason || 'No reason provided' },
+            data.duration ? { name: 'Duration', value: data.duration, inline: true } : null,
+            data.caseId ? { name: 'Case ID', value: `#${String(data.caseId).replace(/^#/, '')}`, inline: true } : null,
+            data.channel ? { name: 'Channel', value: this._channel(data.channel), inline: true } : null,
+            data.details ? { name: 'Details', value: data.details } : null
+        ];
+        const embed = this._buildEmbed('moderation', {
+            title: data.title || this._titleFromAction(action, 'Moderation Action'),
+            fields,
+            user: data.target,
+            timestamp: data.timestamp
+        }, settings);
+        return this._send(guild, 'moderation', embed, {
+            settings,
+            eventKey: action,
+            dedupeKey: `${guild.id}:moderation:${action}:${data.target?.id || data.targetId || 'none'}:${data.caseId || ''}`
+        });
+    }
 
-    /**
-     * Log a deleted message
-     */
+    async logSecurity(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const event = String(data.event || data.type || 'security_alert').toLowerCase().replace(/[\s-]+/g, '_');
+        const fields = [
+            { name: 'Severity', value: data.severity || 'Medium', inline: true },
+            { name: data.actorLabel || 'User', value: this._user(data.user || data.actor || data.userId), inline: true },
+            { name: 'Action Taken', value: data.action || data.actionTaken || 'Logged for staff review' },
+            data.reason || data.evidence ? { name: 'Reason / Evidence', value: data.reason || data.evidence } : null,
+            data.channel ? { name: 'Channel', value: this._channel(data.channel), inline: true } : null,
+            data.affected ? { name: 'Affected', value: data.affected, inline: true } : null,
+            data.module ? { name: 'Module', value: data.module, inline: true } : null,
+            data.incidentId ? { name: 'Incident ID', value: `#${String(data.incidentId).replace(/^#/, '')}`, inline: true } : null,
+            data.details ? { name: 'Summary', value: data.details } : null
+        ];
+        const embed = this._buildEmbed('security', {
+            title: data.title || this._titleFromAction(event, 'Security Alert'),
+            fields,
+            user: data.user || data.actor,
+            timestamp: data.timestamp
+        }, settings);
+        return this._send(guild, 'security', embed, {
+            settings,
+            eventKey: event,
+            dedupeKey: `${guild.id}:security:${event}:${data.user?.id || data.userId || 'none'}:${data.incidentId || ''}`
+        });
+    }
+
+    async logAudit(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const event = String(data.event || 'server_update').toLowerCase().replace(/[\s-]+/g, '_');
+        const fields = [
+            { name: 'Object', value: data.object || data.target || 'Unknown', inline: true },
+            data.executor ? { name: 'Executor', value: this._user(data.executor), inline: true } : null,
+            data.before !== undefined ? { name: 'Before', value: data.before } : null,
+            data.after !== undefined ? { name: 'After', value: data.after } : null,
+            data.changes ? { name: 'Changes', value: data.changes } : null,
+            data.reason ? { name: 'Reason', value: data.reason } : null
+        ];
+        const embed = this._buildEmbed('audit', {
+            title: data.title || this._titleFromAction(event, 'Server Updated'),
+            fields,
+            timestamp: data.timestamp
+        }, settings);
+        return this._send(guild, 'audit', embed, {
+            settings,
+            eventKey: event,
+            dedupeKey: `${guild.id}:audit:${event}:${data.targetId || data.objectId || ''}`
+        });
+    }
+
+    async logMember(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const event = String(data.event || 'member_update').toLowerCase().replace(/[\s-]+/g, '_');
+        const fields = [
+            { name: 'User', value: this._user(data.user || data.userId), inline: true },
+            data.accountAge ? { name: 'Account Age', value: data.accountAge, inline: true } : null,
+            data.memberType ? { name: 'Account Type', value: data.memberType, inline: true } : null,
+            data.invite ? { name: 'Invite Used', value: data.invite, inline: true } : null,
+            data.verification ? { name: 'Verification', value: data.verification, inline: true } : null,
+            data.risk ? { name: 'Risk Summary', value: data.risk } : null,
+            data.changes ? { name: 'Changes', value: data.changes } : null,
+            data.executor ? { name: 'Executor', value: this._user(data.executor), inline: true } : null,
+            data.memberCount !== undefined ? { name: 'Member Count', value: String(data.memberCount), inline: true } : null
+        ];
+        const embed = this._buildEmbed('member', {
+            title: data.title || this._titleFromAction(event, 'Member Updated'),
+            fields,
+            user: data.user,
+            timestamp: data.timestamp,
+            color: data.color
+        }, settings);
+        return this._send(guild, 'member', embed, {
+            settings,
+            eventKey: event,
+            dedupeKey: `${guild.id}:member:${event}:${data.user?.id || data.userId || ''}:${data.changeKey || ''}`
+        });
+    }
+
+    async logMessage(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const event = String(data.event || 'message_event').toLowerCase().replace(/[\s-]+/g, '_');
+        const fields = [
+            data.author || data.authorId ? { name: 'Author', value: this._user(data.author || data.authorId), inline: true } : null,
+            data.channel || data.channelId ? { name: 'Channel', value: this._channel(data.channel || data.channelId), inline: true } : null,
+            data.messageId ? { name: 'Message ID', value: `\`${data.messageId}\``, inline: true } : null,
+            data.metadata ? { name: 'Metadata', value: data.metadata } : null,
+            settings.log_message_content_enabled && data.before ? { name: 'Before', value: data.before } : null,
+            settings.log_message_content_enabled && data.after ? { name: 'After', value: data.after } : null,
+            settings.log_message_content_enabled && data.preview ? { name: 'Message Preview', value: data.preview } : null,
+            !settings.log_message_content_enabled && data.hasContent ? { name: 'Content', value: 'Hidden by the message content setting' } : null,
+            data.jumpUrl ? { name: 'Context', value: `[View message](${data.jumpUrl})`, inline: true } : null
+        ];
+        const embed = this._buildEmbed('message', {
+            title: data.title || this._titleFromAction(event, 'Message Activity'),
+            fields,
+            user: data.author,
+            timestamp: data.timestamp
+        }, settings);
+        return this._send(guild, 'message', embed, {
+            settings,
+            eventKey: event,
+            dedupeKey: `${guild.id}:message:${event}:${data.messageId || data.batchId || ''}`
+        });
+    }
+
+    async logTicket(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const event = String(data.event || 'ticket_update').toLowerCase().replace(/[\s-]+/g, '_');
+        const fields = [
+            { name: 'Ticket ID', value: data.ticketId ? `#${String(data.ticketId).replace(/^#/, '')}` : 'Unknown', inline: true },
+            data.user || data.userId ? { name: 'User', value: this._user(data.user || data.userId), inline: true } : null,
+            data.staff || data.staffId ? { name: 'Staff Member', value: this._user(data.staff || data.staffId), inline: true } : null,
+            data.channel || data.channelId ? { name: 'Channel', value: this._channel(data.channel || data.channelId), inline: true } : null,
+            data.status ? { name: 'Status', value: data.status, inline: true } : null,
+            data.reason ? { name: 'Reason', value: data.reason } : null,
+            data.details ? { name: 'Details', value: data.details } : null
+        ];
+        const embed = this._buildEmbed('ticket', {
+            title: data.title || this._titleFromAction(event, 'Ticket Updated'),
+            fields,
+            timestamp: data.timestamp
+        }, settings);
+        return this._send(guild, 'ticket', embed, {
+            settings,
+            eventKey: event,
+            dedupeKey: `${guild.id}:ticket:${event}:${data.ticketId || ''}`
+        });
+    }
+
+    async logDashboard(guild, data = {}) {
+        const settings = await this.getSettings(guild.id);
+        const event = String(data.event || 'configuration_changed').toLowerCase().replace(/[\s-]+/g, '_');
+        const setting = String(data.setting || data.settingKey || 'Configuration');
+        const sensitive = this._isSensitiveKey(setting);
+        const changes = this._dashboardChanges(data.before, data.after);
+        const visibleChanges = changes.slice(0, 12).map(change => {
+            const label = this._titleFromAction(change.key);
+            return `**${label}:** ${this._safeValue(change.before, 120)} -> ${this._safeValue(change.after, 120)}`;
+        });
+        if (changes.length > visibleChanges.length) {
+            visibleChanges.push(`...and ${changes.length - visibleChanges.length} more change(s)`);
+        }
+        const fields = [
+            { name: 'Admin', value: this._user(data.admin || data.adminId), inline: true },
+            { name: 'Setting', value: this._titleFromAction(setting), inline: true },
+            { name: 'Source', value: data.source || 'Dashboard', inline: true },
+            visibleChanges.length ? { name: 'Changes', value: visibleChanges.join('\n') } : null,
+            !visibleChanges.length ? { name: 'Old Value', value: sensitive ? '[redacted]' : data.before } : null,
+            !visibleChanges.length ? { name: 'New Value', value: sensitive ? '[redacted]' : data.after } : null
+        ];
+        const embed = this._buildEmbed('dashboard', {
+            title: data.title || this._titleFromAction(event, 'Configuration Changed'),
+            fields,
+            timestamp: data.timestamp
+        }, settings);
+        return this._send(guild, 'dashboard', embed, {
+            settings,
+            eventKey: event,
+            dedupeKey: `${guild.id}:dashboard:${event}:${setting}:${this._safeValue(data.after, 80)}`
+        });
+    }
+
+    queueDashboardChange(guild, data = {}) {
+        if (!guild) return false;
+        const adminId = data.admin?.id || data.adminId || 'unknown';
+        const source = data.source || 'Dashboard';
+        const key = `${guild.id}:${adminId}:${source}`;
+        const suppressedUntil = this._dashboardSuppressions.get(key) || 0;
+        if (suppressedUntil > Date.now()) return false;
+        if (suppressedUntil) this._dashboardSuppressions.delete(key);
+        let batch = this._dashboardBatches.get(key);
+        if (!batch) {
+            batch = {
+                guild,
+                admin: data.admin || data.adminId,
+                source,
+                before: {},
+                after: {},
+                timer: null
+            };
+            this._dashboardBatches.set(key, batch);
+        }
+        const setting = String(data.setting || data.settingKey || 'configuration');
+        if (!Object.prototype.hasOwnProperty.call(batch.before, setting)) batch.before[setting] = data.before;
+        batch.after[setting] = data.after;
+        clearTimeout(batch.timer);
+        batch.timer = setTimeout(() => {
+            this._dashboardBatches.delete(key);
+            this.logDashboard(guild, {
+                event: 'settings_updated',
+                title: 'Settings Updated',
+                admin: batch.admin,
+                setting: `${Object.keys(batch.after).length} setting(s)`,
+                before: batch.before,
+                after: batch.after,
+                source: batch.source
+            }).catch(() => {});
+        }, 750);
+        batch.timer.unref?.();
+        return true;
+    }
+
+    cancelQueuedDashboardChanges(guildId, adminId = 'unknown', source = 'Dashboard') {
+        const key = `${guildId}:${adminId || 'unknown'}:${source}`;
+        this._dashboardSuppressions.set(key, Date.now() + 1500);
+        const batch = this._dashboardBatches.get(key);
+        if (!batch) return false;
+        clearTimeout(batch.timer);
+        this._dashboardBatches.delete(key);
+        return true;
+    }
+
+    markMessageRemoval(message, context = {}) {
+        if (!message?.id) return;
+        this._messageRemovalContexts.set(String(message.id), {
+            event: this._sanitize(context.event || 'automod_message_deleted', 80).toLowerCase().replace(/[\s-]+/g, '_'),
+            title: this._sanitize(context.title || 'Filtered Message Removed', 120),
+            module: this._sanitize(context.module || 'Security filter', 120),
+            expires: Date.now() + 30000
+        });
+    }
+
+    async _isPrivateTicketChannel(guild, channel) {
+        if (!guild || !channel) return false;
+        const channelId = String(channel.id || channel.channelId || '');
+        if (!channelId) return false;
+        const bundle = await this._getGuildSettings(guild.id).catch(() => ({ config: {} }));
+        const categoryIds = [bundle.config?.ticket_category_id, bundle.config?.ticket_category]
+            .filter(Boolean)
+            .map(String);
+        const parentId = String(channel.parentId || channel.parent?.id || '');
+        if (parentId && categoryIds.includes(parentId)) return true;
+        if (!this.db?.get) return false;
+        const active = await this.db.get(
+            'SELECT channel_id FROM active_tickets WHERE guild_id = ? AND channel_id = ? LIMIT 1',
+            [String(guild.id), channelId]
+        ).catch(() => null);
+        return !!active;
+    }
+
+    async sendTestLog(guild, category) {
+        if (!CATEGORIES[category]) throw new Error('Unknown logging category');
+        const settings = await this.getSettings(guild.id, true);
+        const embed = this._buildEmbed(category, {
+            title: `${this._titleFromAction(category)} Log Test`,
+            description: 'This is a test from the DarkLock notification settings page.',
+            fields: [
+                { name: 'Server', value: guild.name, inline: true },
+                { name: 'Result', value: 'Channel routing and embed permissions are working.', inline: false }
+            ]
+        }, settings);
+        return this._send(guild, category, embed, { settings, force: true });
+    }
+
     async logMessageDelete(message) {
-        if (!message.guild || message.author?.bot) return;
-
-        const settings = await this._getGuildSettings(message.guild.id);
-        if (!this._settingEnabled(settings, 'log_deletes', 'message_delete', false)) return;
-
-        const compact = this._notifBool(settings, 'log_compact', false);
-        const showContent = this._notifBool(settings, 'log_show_content', true);
-        const content = showContent
-            ? (message.content?.substring(0, 1024) || '*[No text content]*')
-            : '*[Hidden by log privacy setting]*';
-        const attachments = message.attachments?.size > 0
-            ? [...message.attachments.values()].map(a => a.url).join('\n').substring(0, 512)
-            : null;
-
-        const embed = new EmbedBuilder()
-            .setColor(this._resolveEmbedColor(settings, '#e74c3c'))
-            .setTitle('🗑️ Message Deleted')
-            .addFields(compact
-                ? [
-                    { name: '👤 Author', value: message.author ? `<@${message.author.id}>` : '*Unknown*', inline: true },
-                    { name: '📍 Channel', value: `<#${message.channelId}>`, inline: true },
-                    { name: 'Content', value: content }
-                ]
-                : [
-                    { name: '👤 Author', value: message.author ? `${message.author.username}\n<@${message.author.id}>\n\`${message.author.id}\`` : '*Unknown*', inline: true },
-                    { name: '📍 Channel', value: `<#${message.channelId}>\n\`${message.channelId}\``, inline: true },
-                    { name: '📝 Content', value: content }
-                ])
-            .setFooter({ text: `Message ID: ${message.id}` })
-            .setTimestamp();
-
-        this._applyAvatarIfEnabled(embed, message.author, settings);
-        if (attachments) {
-            embed.addFields({ name: '📎 Attachments', value: attachments });
+        if (!message?.guild || message.author?.bot) return false;
+        if (await this._isPrivateTicketChannel(message.guild, message.channel)) return false;
+        const context = this._messageRemovalContexts.get(String(message.id));
+        if (context) this._messageRemovalContexts.delete(String(message.id));
+        for (const [messageId, entry] of this._messageRemovalContexts) {
+            if (entry.expires < Date.now()) this._messageRemovalContexts.delete(messageId);
         }
-
-        await this._send(message.guild, 'messages', embed);
+        const attachments = [...(message.attachments?.values?.() || [])]
+            .map(file => `${file.name || 'attachment'} (${file.contentType || 'unknown type'}, ${file.size || 0} bytes)`)
+            .join('\n');
+        return this.logMessage(message.guild, {
+            event: context?.event || 'message_deleted',
+            title: context?.title || 'Message Deleted',
+            author: message.author,
+            channel: message.channel,
+            channelId: message.channelId,
+            messageId: message.id,
+            preview: this._sanitize(message.content || '', 700),
+            hasContent: !!message.content,
+            metadata: [context?.module ? `Removed by ${context.module}` : null, attachments || (message.attachments?.size ? `${message.attachments.size} attachment(s)` : 'No attachments')].filter(Boolean).join('\n'),
+            timestamp: message.createdTimestamp || Date.now()
+        });
     }
 
-    /**
-     * Log an edited message
-     */
+    async logMessageDeleteBulk(messages, channel) {
+        const guild = channel?.guild || messages?.first?.()?.guild;
+        if (!guild) return false;
+        if (await this._isPrivateTicketChannel(guild, channel)) return false;
+        const authors = new Set();
+        let attachments = 0;
+        for (const message of messages?.values?.() || []) {
+            if (message.author?.id) authors.add(message.author.id);
+            attachments += message.attachments?.size || 0;
+        }
+        return this.logMessage(guild, {
+            event: 'message_bulk_deleted',
+            title: 'Messages Bulk Deleted',
+            channel,
+            channelId: channel?.id,
+            batchId: `${channel?.id}:${Date.now()}`,
+            metadata: `${messages?.size || 0} messages, ${authors.size} authors, ${attachments} attachments`
+        });
+    }
+
     async logMessageEdit(oldMessage, newMessage) {
-        if (!newMessage.guild || newMessage.author?.bot) return;
-        if (oldMessage.content === newMessage.content) return;
-
-        const settings = await this._getGuildSettings(newMessage.guild.id);
-        if (!this._settingEnabled(settings, 'log_edits', 'message_edit', false)) return;
-
-        const compact = this._notifBool(settings, 'log_compact', false);
-        const showContent = this._notifBool(settings, 'log_show_content', true);
-
-        const oldContent = showContent
-            ? (oldMessage.content?.substring(0, 512) || '*[Content unavailable]*')
-            : '*[Hidden by log privacy setting]*';
-        const newContent = showContent
-            ? (newMessage.content?.substring(0, 512) || '*[No content]*')
-            : '*[Hidden by log privacy setting]*';
-
-        const embed = new EmbedBuilder()
-            .setColor(this._resolveEmbedColor(settings, '#f39c12'))
-            .setTitle('✏️ Message Edited')
-            .addFields(compact
-                ? [
-                    { name: '👤 Author', value: `<@${newMessage.author.id}>`, inline: true },
-                    { name: '📍 Channel', value: `<#${newMessage.channelId}>`, inline: true },
-                    { name: 'Before → After', value: `${oldContent}\n→\n${newContent}` }
-                ]
-                : [
-                    { name: '👤 Author', value: `${newMessage.author.username}\n<@${newMessage.author.id}>`, inline: true },
-                    { name: '📍 Channel', value: `<#${newMessage.channelId}>`, inline: true },
-                    { name: '🔗 Jump to Message', value: `[Click here](${newMessage.url})`, inline: true },
-                    { name: '📝 Before', value: oldContent },
-                    { name: '📝 After', value: newContent }
-                ])
-            .setFooter({ text: `Message ID: ${newMessage.id}` })
-            .setTimestamp();
-
-        this._applyAvatarIfEnabled(embed, newMessage.author, settings);
-
-        await this._send(newMessage.guild, 'messages', embed);
+        if (!newMessage?.guild || newMessage.author?.bot) return false;
+        if (await this._isPrivateTicketChannel(newMessage.guild, newMessage.channel)) return false;
+        if (oldMessage.pinned !== newMessage.pinned) {
+            return this.logMessage(newMessage.guild, {
+                event: newMessage.pinned ? 'message_pinned' : 'message_unpinned',
+                title: newMessage.pinned ? 'Message Pinned' : 'Message Unpinned',
+                author: newMessage.author,
+                channel: newMessage.channel,
+                messageId: newMessage.id,
+                jumpUrl: newMessage.url,
+                metadata: 'Message metadata changed'
+            });
+        }
+        if (oldMessage.content === newMessage.content) return false;
+        return this.logMessage(newMessage.guild, {
+            event: 'message_edited',
+            title: 'Message Edited',
+            author: newMessage.author,
+            channel: newMessage.channel,
+            messageId: newMessage.id,
+            before: this._sanitize(oldMessage.content || 'Content unavailable', 700),
+            after: this._sanitize(newMessage.content || 'No text content', 700),
+            hasContent: !!(oldMessage.content || newMessage.content),
+            jumpUrl: newMessage.url
+        });
     }
 
-    /**
-     * Log a member joining
-     */
     async logMemberJoin(member) {
-        const settings = await this._getGuildSettings(member.guild.id);
-        if (!this._settingEnabled(settings, 'log_members', 'join', true)) return;
-
-        const accountAge = Date.now() - member.user.createdTimestamp;
-        const days = Math.floor(accountAge / 86400000);
-        const isNew = days < 7;
-
-        const embed = new EmbedBuilder()
-            .setColor(this._resolveEmbedColor(settings, isNew ? '#e74c3c' : '#2ecc71'))
-            .setTitle(`📥 Member Joined${isNew ? ' ⚠️ New Account' : ''}`)
-            .addFields(
-                { name: '👤 User', value: `${member.user.username}\n<@${member.id}>\n\`${member.id}\``, inline: true },
-                { name: '🏠 Member Count', value: `${member.guild.memberCount}`, inline: true },
-                { name: '📅 Account Created', value: `<t:${Math.floor(member.user.createdTimestamp / 1000)}:R>`, inline: true }
-            )
-            .setFooter({ text: `User ID: ${member.id}` })
-            .setTimestamp();
-
-        this._applyAvatarIfEnabled(embed, member.user, settings);
-
-        if (isNew) {
-            embed.addFields({ name: '⚠️ Warning', value: `Account is only **${days} day${days === 1 ? '' : 's'}** old` });
-        }
-
-        await this._send(member.guild, 'members', embed);
+        const ageMs = Date.now() - member.user.createdTimestamp;
+        const ageDays = Math.floor(ageMs / 86400000);
+        let invite = null;
+        let inviterId = null;
+        try {
+            inviterId = await this.bot.inviteTracker?.getInviter?.(member.guild.id, member.id);
+            if (inviterId) invite = `Invited by <@${inviterId}>`;
+        } catch (_) {}
+        const memberResult = await this.logMember(member.guild, {
+            event: member.user.bot ? 'bot_joined' : 'member_joined',
+            title: member.user.bot ? 'Bot Joined' : 'Member Joined',
+            user: member.user,
+            accountAge: `<t:${Math.floor(member.user.createdTimestamp / 1000)}:R>`,
+            memberType: member.user.bot ? 'Bot' : 'Human',
+            invite,
+            verification: 'Pending or managed by server policy',
+            risk: ageDays < 7 ? `New account (${ageDays} day${ageDays === 1 ? '' : 's'} old)` : 'No automatic risk flag',
+            memberCount: member.guild.memberCount,
+            color: ageDays < 7 ? '#d0782d' : undefined
+        });
+        if (inviterId) await this.logInviteUsed(member.guild, member, inviterId).catch(() => {});
+        return memberResult;
     }
 
-    /**
-     * Log a member leaving
-     */
+    async logInviteUsed(guild, member, inviterId) {
+        const settings = await this.getSettings(guild.id);
+        const embed = this._buildEmbed('invite', {
+            title: 'Invite Used',
+            fields: [
+                { name: 'Member', value: this._user(member.user), inline: true },
+                { name: 'Inviter', value: this._user(inviterId), inline: true },
+                { name: 'Member Count', value: String(guild.memberCount), inline: true }
+            ]
+        }, settings);
+        return this._send(guild, 'invite', embed, {
+            settings,
+            eventKey: 'invite_used',
+            dedupeKey: `${guild.id}:invite_used:${member.id}`
+        });
+    }
+
     async logMemberLeave(member) {
-        const settings = await this._getGuildSettings(member.guild.id);
-        if (!this._settingEnabled(settings, 'log_members', 'leave', true)) return;
-
-        const joinedAt = member.joinedAt
-            ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>`
-            : '*Unknown*';
-        const roles = member.roles.cache
-            .filter(r => r.name !== '@everyone')
-            .map(r => `<@&${r.id}>`)
-            .join(', ') || '*None*';
-
-        const embed = new EmbedBuilder()
-            .setColor(this._resolveEmbedColor(settings, '#7f8c8d'))
-            .setTitle('📤 Member Left')
-            .addFields(
-                { name: '👤 User', value: `${member.user.username}\n<@${member.id}>\n\`${member.id}\``, inline: true },
-                { name: '🏠 Remaining', value: `${member.guild.memberCount}`, inline: true },
-                { name: '📅 Joined At', value: joinedAt, inline: true },
-                { name: '🏷️ Roles', value: roles.substring(0, 1024) }
-            )
-            .setFooter({ text: `User ID: ${member.id}` })
-            .setTimestamp();
-
-        this._applyAvatarIfEnabled(embed, member.user, settings);
-
-        await this._send(member.guild, 'members', embed);
-    }
-
-    /**
-     * Log a moderation action (ban, kick, warn, timeout, etc.)
-     * Used by moderation commands and auto-mod systems.
-     */
-    async logModAction(guild, { action, target, moderator, reason, duration, details } = {}) {
-        const settings = await this._getGuildSettings(guild.id);
-        const actionKey = this._normalizeModAction(action || 'mod_action');
-        if (!this._settingEnabled(settings, 'mod_logging', actionKey, true)) return;
-
-        const colors = {
-            ban: '#e74c3c', kick: '#e67e22', timeout: '#f39c12',
-            warn: '#f1c40f', unban: '#2ecc71', unmute: '#2ecc71',
-            purge: '#3498db', lockdown: '#9b59b6'
-        };
-
-        const icons = {
-            ban: '🔨', kick: '👢', timeout: '🔇', warn: '⚠️',
-            unban: '✅', unmute: '🔊', purge: '🗑️', lockdown: '🔒'
-        };
-
-        const actionStr = this._normalizeModAction(action || 'action');
-        const customCard = this._getCustomModCard(settings, actionStr);
-        const resolvedColor = customCard?.color || this._resolveEmbedColor(settings, colors[actionStr] || '#5865F2');
-        const resolvedIcon = customCard?.icon || icons[actionStr] || '⚖️';
-        const resolvedTitle = customCard?.title || `Moderation: ${action?.toUpperCase() || 'ACTION'}`;
-        const embed = new EmbedBuilder()
-            .setColor(resolvedColor)
-            .setTitle(`${resolvedIcon} ${resolvedTitle}`)
-            .addFields(
-                { name: '👤 Target', value: target ? `${target.username || target.username || target.id}\n<@${target.id}>` : '*Unknown*', inline: true },
-                { name: '🛡️ Moderator', value: moderator ? `${moderator.username || moderator.username}\n<@${moderator.id}>` : '*Automatic*', inline: true },
-                { name: '📋 Reason', value: reason || '*No reason provided*', inline: false }
-            )
-            .setTimestamp();
-
-        if (duration) embed.addFields({ name: '⏱️ Duration', value: String(duration), inline: true });
-        if (details) embed.addFields({ name: '📎 Details', value: String(details).substring(0, 1024) });
-
-        this._applyAvatarIfEnabled(embed, target, settings);
-
-        await this._send(guild, 'mod', embed);
-    }
-
-    /**
-     * Log a role creation or deletion
-     */
-    async logRoleEvent(role, type, oldRole = null) {
-        const settings = await this._getGuildSettings(role.guild.id);
-        if (!this._settingEnabled(settings, 'log_roles', 'role_update', false)) return;
-        const actionType = type === 'create' ? AuditLogEvent.RoleCreate : type === 'delete' ? AuditLogEvent.RoleDelete : AuditLogEvent.RoleUpdate;
-        const audit = await this._executor(role.guild, actionType, role.id);
-
-        const embed = new EmbedBuilder()
-            .setColor(type === 'create' ? '#2ecc71' : type === 'delete' ? '#e74c3c' : '#f39c12')
-            .setTitle(type === 'create' ? '➕ Role Created' : type === 'delete' ? '➖ Role Deleted' : '✏️ Role Updated')
-            .addFields(
-                { name: '🏷️ Role', value: `${role.name}\n\`${role.id}\``, inline: true },
-                { name: '🎨 Color', value: role.hexColor || '#000000', inline: true },
-                { name: '📊 Position', value: String(role.position), inline: true }
-            )
-            .setFooter({ text: `Role ID: ${role.id}` })
-            .setTimestamp();
-
-        if (oldRole && oldRole.name !== role.name) embed.addFields({ name: 'Name Changed', value: `${oldRole.name} → ${role.name}` });
-        if (oldRole && oldRole.permissions.bitfield !== role.permissions.bitfield) {
-            embed.addFields({ name: 'Permissions Changed', value: 'Role permissions were updated.' });
+        const kick = await this._executor(member.guild, AuditLogEvent.MemberKick, member.id);
+        if (kick) {
+            return this.logModeration(member.guild, {
+                action: 'kick',
+                title: 'Member Kicked',
+                target: member.user,
+                moderator: kick.user,
+                reason: kick.reason
+            });
         }
-        if (audit?.user) embed.addFields({ name: 'Executor', value: `${audit.user.username}\n<@${audit.user.id}>`, inline: true });
-        if (audit?.reason) embed.addFields({ name: 'Reason', value: audit.reason.substring(0, 1024) });
-
-        await this._send(role.guild, 'server', embed);
+        return this.logMember(member.guild, {
+            event: 'member_left',
+            title: 'Member Left',
+            user: member.user,
+            changes: member.joinedTimestamp
+                ? `Joined <t:${Math.floor(member.joinedTimestamp / 1000)}:R>`
+                : 'Join time unavailable',
+            memberCount: member.guild.memberCount,
+            color: '#6b7280'
+        });
     }
 
-    /**
-     * Log a channel creation or deletion
-     */
-    async logChannelEvent(channel, type, oldChannel = null) {
-        const settings = await this._getGuildSettings(channel.guild.id);
-        if (!this._settingEnabled(settings, 'log_channels', `channel_${type}`, false)) return;
-        const actionType = type === 'create' ? AuditLogEvent.ChannelCreate : type === 'delete' ? AuditLogEvent.ChannelDelete : AuditLogEvent.ChannelUpdate;
-        const audit = await this._executor(channel.guild, actionType, channel.id);
-
-        const typeNames = { 0: 'Text', 2: 'Voice', 4: 'Category', 5: 'Announcement', 13: 'Stage', 15: 'Forum' };
-
-        const embed = new EmbedBuilder()
-            .setColor(type === 'create' ? '#2ecc71' : type === 'delete' ? '#e74c3c' : '#f39c12')
-            .setTitle(type === 'create' ? '➕ Channel Created' : type === 'delete' ? '➖ Channel Deleted' : '✏️ Channel Updated')
-            .addFields(
-                { name: '📌 Name', value: `#${channel.name}`, inline: true },
-                { name: '📂 Type', value: typeNames[channel.type] || 'Unknown', inline: true },
-                { name: '🗂️ Category', value: channel.parent?.name || '*None*', inline: true }
-            )
-            .setFooter({ text: `Channel ID: ${channel.id}` })
-            .setTimestamp();
-
-        if (oldChannel && oldChannel.name !== channel.name) embed.addFields({ name: 'Name Changed', value: `#${oldChannel.name} → #${channel.name}` });
-        if (audit?.user) embed.addFields({ name: 'Executor', value: `${audit.user.username}\n<@${audit.user.id}>`, inline: true });
-        if (audit?.reason) embed.addFields({ name: 'Reason', value: audit.reason.substring(0, 1024) });
-
-        await this._send(channel.guild, 'server', embed);
-    }
-
-    async logBanEvent(ban, type) {
-        const settings = await this._getGuildSettings(ban.guild.id);
-        if (!this._settingEnabled(settings, 'mod_logging', type, true)) return;
-
-        const actionStr = this._normalizeModAction(type);
-        const customCard = this._getCustomModCard(settings, actionStr);
-        const defaultColor = type === 'ban' ? '#e74c3c' : '#2ecc71';
-        const defaultTitle = type === 'ban' ? 'Member Banned' : 'Member Unbanned';
-        const defaultIcon = type === 'ban' ? '🔨' : '✅';
-
-        const audit = await this._executor(ban.guild, type === 'ban' ? AuditLogEvent.MemberBanAdd : AuditLogEvent.MemberBanRemove, ban.user.id);
-        const embed = new EmbedBuilder()
-            .setColor(customCard?.color || defaultColor)
-            .setTitle(`${customCard?.icon || defaultIcon} ${customCard?.title || defaultTitle}`)
-            .addFields(
-                { name: 'Target', value: `${ban.user.username}\n<@${ban.user.id}>\n\`${ban.user.id}\``, inline: true },
-                { name: 'Executor', value: audit?.user ? `${audit.user.username}\n<@${audit.user.id}>` : '*Unknown*', inline: true },
-                { name: 'Reason', value: audit?.reason || ban.reason || '*No reason provided*' }
-            )
-            .setTimestamp();
-
-        this._applyAvatarIfEnabled(embed, ban.user, settings);
-        await this._send(ban.guild, 'mod', embed);
+    async logUserUpdate(oldUser, newUser) {
+        const changes = [];
+        if (oldUser.username !== newUser.username) changes.push(`Username: ${oldUser.username} -> ${newUser.username}`);
+        if (oldUser.globalName !== newUser.globalName) changes.push(`Global name: ${oldUser.globalName || 'None'} -> ${newUser.globalName || 'None'}`);
+        if (!changes.length) return false;
+        const guilds = this.bot.client?.guilds?.cache?.filter?.(guild => guild.members.cache.has(newUser.id));
+        if (!guilds?.size) return false;
+        const results = await Promise.all(guilds.map(guild => this.logMember(guild, {
+            event: 'member_name_changed',
+            title: 'Member Name Changed',
+            user: newUser,
+            changes: changes.join('\n'),
+            changeKey: changes.join('|')
+        })));
+        return results.some(Boolean);
     }
 
     async logMemberUpdate(oldMember, newMember) {
-        const settings = await this._getGuildSettings(newMember.guild.id);
         const changes = [];
-        const hadTimeoutChange = oldMember.communicationDisabledUntilTimestamp !== newMember.communicationDisabledUntilTimestamp;
-        if (oldMember.nickname !== newMember.nickname && this._settingEnabled(settings, 'log_members', 'nickname', false)) {
-            changes.push(`Nickname: ${oldMember.nickname || oldMember.user.username} → ${newMember.nickname || newMember.user.username}`);
+        let event = 'member_updated';
+        if (oldMember.nickname !== newMember.nickname) {
+            event = 'member_nickname_changed';
+            changes.push(`Nickname: ${oldMember.nickname || oldMember.user.username} -> ${newMember.nickname || newMember.user.username}`);
         }
-        if (hadTimeoutChange &&
-            this._settingEnabled(settings, 'mod_logging', 'timeout', false)) {
-            changes.push(newMember.communicationDisabledUntilTimestamp
-                ? `Timeout until <t:${Math.floor(newMember.communicationDisabledUntilTimestamp / 1000)}:F>`
-                : 'Timeout removed');
+
+        const addedRoles = newMember.roles.cache.filter(role => !oldMember.roles.cache.has(role.id));
+        const removedRoles = oldMember.roles.cache.filter(role => !newMember.roles.cache.has(role.id));
+        if (addedRoles.size || removedRoles.size) {
+            event = 'member_roles_changed';
+            if (addedRoles.size) changes.push(`Added: ${addedRoles.map(role => role.toString()).join(', ')}`);
+            if (removedRoles.size) changes.push(`Removed: ${removedRoles.map(role => `@${role.name}`).join(', ')}`);
         }
-        if (!changes.length) return;
 
-        const timeoutOnly = hadTimeoutChange && changes.length === 1;
-        const timeoutAction = newMember.communicationDisabledUntilTimestamp ? 'timeout' : 'unmute';
-        const timeoutCard = timeoutOnly ? this._getCustomModCard(settings, timeoutAction) : null;
-        const timeoutIcon = newMember.communicationDisabledUntilTimestamp ? '🔇' : '🔊';
-        const timeoutTitle = newMember.communicationDisabledUntilTimestamp ? 'Member Timed Out' : 'Timeout Removed';
+        const timeoutChanged = oldMember.communicationDisabledUntilTimestamp !== newMember.communicationDisabledUntilTimestamp;
+        if (timeoutChanged) {
+            const audit = await this._executor(newMember.guild, AuditLogEvent.MemberUpdate, newMember.id);
+            return this.logModeration(newMember.guild, {
+                action: newMember.communicationDisabledUntilTimestamp ? 'timeout' : 'timeout_removed',
+                title: newMember.communicationDisabledUntilTimestamp ? 'Member Timed Out' : 'Timeout Removed',
+                target: newMember.user,
+                moderator: audit?.user,
+                reason: audit?.reason,
+                duration: newMember.communicationDisabledUntilTimestamp
+                    ? `Until <t:${Math.floor(newMember.communicationDisabledUntilTimestamp / 1000)}:F>`
+                    : null
+            });
+        }
+        if (!changes.length) return false;
 
-        const audit = await this._executor(newMember.guild, AuditLogEvent.MemberUpdate, newMember.id);
-        const embed = new EmbedBuilder()
-            .setColor(timeoutCard?.color || '#f39c12')
-            .setTitle(timeoutOnly ? `${timeoutCard?.icon || timeoutIcon} ${timeoutCard?.title || timeoutTitle}` : '👤 Member Updated')
-            .addFields(
-                { name: 'Target', value: `${newMember.user.username}\n<@${newMember.id}>`, inline: true },
-                { name: 'Changes', value: changes.join('\n').substring(0, 1024), inline: false }
-            )
-            .setTimestamp();
-        if (audit?.user) embed.addFields({ name: 'Executor', value: `${audit.user.username}\n<@${audit.user.id}>`, inline: true });
-        if (audit?.reason) embed.addFields({ name: 'Reason', value: audit.reason.substring(0, 1024) });
-        await this._send(newMember.guild, 'members', embed);
+        const audit = await this._executor(newMember.guild, AuditLogEvent.MemberRoleUpdate, newMember.id);
+        return this.logMember(newMember.guild, {
+            event,
+            title: this._titleFromAction(event),
+            user: newMember.user,
+            changes: changes.join('\n'),
+            executor: audit?.user,
+            changeKey: changes.join('|')
+        });
+    }
+
+    async logModAction(guild, data = {}) {
+        return this.logModeration(guild, data);
+    }
+
+    async logRoleEvent(role, type, oldRole = null) {
+        const auditType = type === 'create' ? AuditLogEvent.RoleCreate : type === 'delete' ? AuditLogEvent.RoleDelete : AuditLogEvent.RoleUpdate;
+        const audit = await this._executor(role.guild, auditType, role.id);
+        const changes = [];
+        if (oldRole?.name !== undefined && oldRole.name !== role.name) changes.push(`Name: ${oldRole.name} -> ${role.name}`);
+        if (oldRole && oldRole.permissions.bitfield !== role.permissions.bitfield) {
+            changes.push(`Permissions: ${oldRole.permissions.bitfield.toString()} -> ${role.permissions.bitfield.toString()}`);
+        }
+        if (oldRole && oldRole.color !== role.color) changes.push(`Color: ${oldRole.hexColor} -> ${role.hexColor}`);
+        return this.logAudit(role.guild, {
+            event: `role_${type}`,
+            title: `Role ${this._titleFromAction(type)}`,
+            object: `${role.name}\n\`${role.id}\``,
+            objectId: role.id,
+            executor: audit?.user,
+            changes: changes.length ? changes.join('\n') : `Position: ${role.position}`,
+            reason: audit?.reason
+        });
+    }
+
+    async logChannelEvent(channel, type, oldChannel = null) {
+        const auditType = type === 'create' ? AuditLogEvent.ChannelCreate : type === 'delete' ? AuditLogEvent.ChannelDelete : AuditLogEvent.ChannelUpdate;
+        const audit = await this._executor(channel.guild, auditType, channel.id);
+        const changes = [];
+        if (oldChannel?.name !== undefined && oldChannel.name !== channel.name) changes.push(`Name: #${oldChannel.name} -> #${channel.name}`);
+        if (oldChannel?.parentId !== undefined && oldChannel.parentId !== channel.parentId) changes.push('Category changed');
+        if (oldChannel?.permissionOverwrites?.cache && channel.permissionOverwrites?.cache) {
+            const before = JSON.stringify(oldChannel.permissionOverwrites.cache.map(item => [item.id, item.allow.bitfield.toString(), item.deny.bitfield.toString()]));
+            const after = JSON.stringify(channel.permissionOverwrites.cache.map(item => [item.id, item.allow.bitfield.toString(), item.deny.bitfield.toString()]));
+            if (before !== after) changes.push('Permission overwrites changed');
+        }
+        return this.logAudit(channel.guild, {
+            event: `channel_${type}`,
+            title: `Channel ${this._titleFromAction(type)}`,
+            object: `#${channel.name}\n\`${channel.id}\``,
+            objectId: channel.id,
+            executor: audit?.user,
+            changes: changes.length ? changes.join('\n') : `Type: ${channel.type}`,
+            reason: audit?.reason
+        });
+    }
+
+    async logBanEvent(ban, type) {
+        const auditType = type === 'ban' ? AuditLogEvent.MemberBanAdd : AuditLogEvent.MemberBanRemove;
+        const audit = await this._executor(ban.guild, auditType, ban.user.id);
+        return this.logModeration(ban.guild, {
+            action: type,
+            title: type === 'ban' ? 'Member Banned' : 'Member Unbanned',
+            target: ban.user,
+            moderator: audit?.user,
+            reason: audit?.reason || ban.reason
+        });
     }
 
     async logInviteEvent(invite, type) {
-        const settings = await this._getGuildSettings(invite.guild.id);
-        if (!this._settingEnabled(settings, null, `invite_${type}`, false)) return;
-
-        const audit = await this._executor(invite.guild, type === 'create' ? AuditLogEvent.InviteCreate : AuditLogEvent.InviteDelete, invite.code);
-        const embed = new EmbedBuilder()
-            .setColor(type === 'create' ? '#2ecc71' : '#e74c3c')
-            .setTitle(type === 'create' ? '✉️ Invite Created' : '✉️ Invite Deleted')
-            .addFields(
-                { name: 'Code', value: `\`${invite.code}\``, inline: true },
-                { name: 'Channel', value: invite.channel ? `${invite.channel}` : '*Unknown*', inline: true },
-                { name: 'Inviter', value: invite.inviter ? `${invite.inviter.username}\n<@${invite.inviter.id}>` : (audit?.user ? `${audit.user.username}\n<@${audit.user.id}>` : '*Unknown*'), inline: true }
-            )
-            .setTimestamp();
-        await this._send(invite.guild, 'server', embed);
+        const settings = await this.getSettings(invite.guild.id);
+        const event = `invite_${type}`;
+        const auditType = type === 'create' ? AuditLogEvent.InviteCreate : AuditLogEvent.InviteDelete;
+        const audit = await this._executor(invite.guild, auditType, null);
+        const embed = this._buildEmbed('invite', {
+            title: `Invite ${this._titleFromAction(type)}`,
+            fields: [
+                { name: 'Code', value: `\`${invite.code || 'Unknown'}\``, inline: true },
+                { name: 'Channel', value: this._channel(invite.channel), inline: true },
+                { name: 'Inviter', value: this._user(invite.inviter || audit?.user), inline: true },
+                invite.maxUses ? { name: 'Maximum Uses', value: String(invite.maxUses), inline: true } : null,
+                invite.expiresTimestamp ? { name: 'Expires', value: `<t:${Math.floor(invite.expiresTimestamp / 1000)}:R>`, inline: true } : null
+            ]
+        }, settings);
+        return this._send(invite.guild, 'invite', embed, { settings, eventKey: event, dedupeKey: `${invite.guild.id}:${event}:${invite.code}` });
     }
 
     async logWebhookUpdate(channel) {
-        const settings = await this._getGuildSettings(channel.guild.id);
-        if (!this._settingEnabled(settings, null, 'webhook_update', true)) return;
-
-        const audit = await this._executor(channel.guild, AuditLogEvent.WebhookUpdate, channel.id);
-        const embed = new EmbedBuilder()
-            .setColor('#f39c12')
-            .setTitle('🪝 Webhook Updated')
-            .addFields(
-                { name: 'Channel', value: `${channel}\n\`${channel.id}\``, inline: true },
-                { name: 'Executor', value: audit?.user ? `${audit.user.username}\n<@${audit.user.id}>` : '*Unknown*', inline: true }
-            )
-            .setTimestamp();
-        if (audit?.reason) embed.addFields({ name: 'Reason', value: audit.reason.substring(0, 1024) });
-        await this._send(channel.guild, 'server', embed);
+        const entries = await Promise.all([
+            AuditLogEvent.WebhookCreate,
+            AuditLogEvent.WebhookUpdate,
+            AuditLogEvent.WebhookDelete
+        ].map(type => this._executor(channel.guild, type, null)));
+        const audit = entries.filter(Boolean).sort((a, b) => b.createdTimestamp - a.createdTimestamp)[0] || null;
+        const action = audit?.action === AuditLogEvent.WebhookCreate
+            ? 'created'
+            : audit?.action === AuditLogEvent.WebhookDelete ? 'deleted' : 'updated';
+        const settings = await this.getSettings(channel.guild.id);
+        const embed = this._buildEmbed('webhook', {
+            title: `Webhook ${this._titleFromAction(action)}`,
+            fields: [
+                { name: 'Channel', value: this._channel(channel), inline: true },
+                { name: 'Executor', value: this._user(audit?.user), inline: true },
+                audit?.reason ? { name: 'Reason', value: audit.reason } : null
+            ]
+        }, settings);
+        return this._send(channel.guild, 'webhook', embed, {
+            settings,
+            eventKey: `webhook_${action}`,
+            dedupeKey: `${channel.guild.id}:webhook:${channel.id}:${action}`
+        });
     }
 
     async logGuildUpdate(oldGuild, newGuild) {
-        const settings = await this._getGuildSettings(newGuild.id);
-        if (!this._settingEnabled(settings, null, 'guild_update', true)) return;
-
         const changes = [];
-        if (oldGuild.name !== newGuild.name) changes.push(`Name: ${oldGuild.name} → ${newGuild.name}`);
-        if (oldGuild.verificationLevel !== newGuild.verificationLevel) changes.push(`Verification level: ${oldGuild.verificationLevel} → ${newGuild.verificationLevel}`);
-        if (!changes.length) return;
+        if (oldGuild.name !== newGuild.name) changes.push(`Name: ${oldGuild.name} -> ${newGuild.name}`);
+        if (oldGuild.icon !== newGuild.icon) changes.push('Server icon changed');
+        if (oldGuild.verificationLevel !== newGuild.verificationLevel) changes.push(`Verification level: ${oldGuild.verificationLevel} -> ${newGuild.verificationLevel}`);
+        if (oldGuild.explicitContentFilter !== newGuild.explicitContentFilter) changes.push(`Content filter: ${oldGuild.explicitContentFilter} -> ${newGuild.explicitContentFilter}`);
+        if (!changes.length) return false;
         const audit = await this._executor(newGuild, AuditLogEvent.GuildUpdate, newGuild.id);
-        const embed = new EmbedBuilder()
-            .setColor('#f39c12')
-            .setTitle('🏠 Server Updated')
-            .addFields({ name: 'Changes', value: changes.join('\n').substring(0, 1024) })
-            .setTimestamp();
-        if (audit?.user) embed.addFields({ name: 'Executor', value: `${audit.user.username}\n<@${audit.user.id}>`, inline: true });
-        await this._send(newGuild, 'server', embed);
+        return this.logAudit(newGuild, {
+            event: 'guild_updated',
+            title: 'Server Updated',
+            object: `${newGuild.name}\n\`${newGuild.id}\``,
+            objectId: newGuild.id,
+            executor: audit?.user,
+            changes: changes.join('\n')
+        });
     }
 
     async logThreadEvent(thread, type, oldThread = null) {
-        const settings = await this._getGuildSettings(thread.guild.id);
-        if (!this._settingEnabled(settings, null, `thread_${type}`, false)) return;
+        const changes = [];
+        if (oldThread?.name !== undefined && oldThread.name !== thread.name) changes.push(`Name: ${oldThread.name} -> ${thread.name}`);
+        if (oldThread?.archived !== undefined && oldThread.archived !== thread.archived) changes.push(`Archived: ${oldThread.archived} -> ${thread.archived}`);
+        return this.logAudit(thread.guild, {
+            event: `thread_${type}`,
+            title: `Thread ${this._titleFromAction(type)}`,
+            object: `${thread.name}\n\`${thread.id}\``,
+            objectId: thread.id,
+            changes: changes.length ? changes.join('\n') : `Parent: ${thread.parent?.name || 'Unknown'}`
+        });
+    }
 
-        const embed = new EmbedBuilder()
-            .setColor(type === 'create' ? '#2ecc71' : type === 'delete' ? '#e74c3c' : '#f39c12')
-            .setTitle(type === 'create' ? '🧵 Thread Created' : type === 'delete' ? '🧵 Thread Deleted' : '🧵 Thread Updated')
-            .addFields(
-                { name: 'Thread', value: `${thread.name}\n\`${thread.id}\``, inline: true },
-                { name: 'Parent', value: thread.parent ? `${thread.parent}` : '*Unknown*', inline: true }
-            )
-            .setTimestamp();
-        if (oldThread && oldThread.name !== thread.name) embed.addFields({ name: 'Name Changed', value: `${oldThread.name} → ${thread.name}` });
-        await this._send(thread.guild, 'server', embed);
+    async logEmojiEvent(item, type, kind = 'emoji', oldItem = null) {
+        const changes = oldItem?.name !== undefined && oldItem.name !== item.name
+            ? `Name: ${oldItem.name} -> ${item.name}`
+            : null;
+        const auditMap = kind === 'sticker'
+            ? { create: AuditLogEvent.StickerCreate, update: AuditLogEvent.StickerUpdate, delete: AuditLogEvent.StickerDelete }
+            : { create: AuditLogEvent.EmojiCreate, update: AuditLogEvent.EmojiUpdate, delete: AuditLogEvent.EmojiDelete };
+        const audit = await this._executor(item.guild, auditMap[type], item.id);
+        return this.logAudit(item.guild, {
+            event: `${kind}_${type}`,
+            title: `${this._titleFromAction(kind)} ${this._titleFromAction(type)}`,
+            object: `${item.name || 'Unknown'}\n\`${item.id}\``,
+            objectId: item.id,
+            executor: audit?.user,
+            changes
+        });
+    }
+
+    async logAutoModerationRule(rule, type, oldRule = null) {
+        const changes = oldRule?.name !== undefined && oldRule.name !== rule.name
+            ? `Name: ${oldRule.name} -> ${rule.name}`
+            : `Trigger type: ${rule.triggerType}`;
+        return this.logAudit(rule.guild, {
+            event: `automod_rule_${type}`,
+            title: `AutoMod Rule ${this._titleFromAction(type)}`,
+            object: `${rule.name}\n\`${rule.id}\``,
+            objectId: rule.id,
+            changes
+        });
+    }
+
+    async logAutoModerationAction(execution) {
+        const guild = execution.guild;
+        if (!guild) return false;
+        return this.logSecurity(guild, {
+            event: 'automod_action',
+            title: 'AutoMod Action Executed',
+            userId: execution.userId,
+            channel: execution.channel,
+            action: this._titleFromAction(execution.action?.type || 'rule action'),
+            reason: execution.matchedKeyword ? `Matched configured keyword: ${this._sanitize(execution.matchedKeyword, 120)}` : 'Matched an AutoMod rule',
+            module: 'Discord AutoMod',
+            details: { ruleId: execution.ruleId, alertSystemMessageId: execution.alertSystemMessageId }
+        });
     }
 
     async logVoiceState(oldState, newState) {
         const guild = newState.guild || oldState.guild;
         const member = newState.member || oldState.member;
-        if (!guild || !member) return;
-        const settings = await this._getGuildSettings(guild.id);
-        if (!this._settingEnabled(settings, null, 'voice', false)) return;
-
-        const oldChannel = oldState.channel;
-        const newChannel = newState.channel;
-        if (oldChannel?.id === newChannel?.id) return;
-        const action = !oldChannel ? 'joined' : !newChannel ? 'left' : 'moved';
-        const embed = new EmbedBuilder()
-            .setColor('#5865F2')
-            .setTitle('🔊 Voice State Updated')
-            .addFields(
-                { name: 'Member', value: `${member.user.username}\n<@${member.id}>`, inline: true },
-                { name: 'Action', value: action, inline: true },
-                { name: 'Channel', value: newChannel ? `${newChannel}` : `${oldChannel}`, inline: true }
-            )
-            .setTimestamp();
-        if (action === 'moved') embed.addFields({ name: 'Move', value: `${oldChannel} → ${newChannel}` });
-        await this._send(guild, 'voice', embed);
+        if (!guild || !member) return false;
+        const stateChanges = [];
+        if (oldState.serverMute !== newState.serverMute) stateChanges.push(`Server mute: ${newState.serverMute ? 'On' : 'Off'}`);
+        if (oldState.serverDeaf !== newState.serverDeaf) stateChanges.push(`Server deafen: ${newState.serverDeaf ? 'On' : 'Off'}`);
+        if (oldState.selfMute !== newState.selfMute) stateChanges.push(`Self mute: ${newState.selfMute ? 'On' : 'Off'}`);
+        if (oldState.selfDeaf !== newState.selfDeaf) stateChanges.push(`Self deafen: ${newState.selfDeaf ? 'On' : 'Off'}`);
+        const channelChanged = oldState.channelId !== newState.channelId;
+        if (!channelChanged && !stateChanges.length) return false;
+        const action = channelChanged
+            ? (!oldState.channelId ? 'joined' : !newState.channelId ? 'left' : 'moved')
+            : 'state changed';
+        const settings = await this.getSettings(guild.id);
+        const embed = this._buildEmbed('voice', {
+            title: `Voice Channel ${this._titleFromAction(action)}`,
+            fields: [
+                { name: 'Member', value: this._user(member.user), inline: true },
+                { name: 'From', value: this._channel(oldState.channel), inline: true },
+                { name: 'To', value: this._channel(newState.channel), inline: true },
+                stateChanges.length ? { name: 'Changes', value: stateChanges.join('\n') } : null
+            ],
+            user: member.user
+        }, settings);
+        return this._send(guild, 'voice', embed, {
+            settings,
+            eventKey: `voice_${action.replace(/\s+/g, '_')}`,
+            dedupeKey: `${guild.id}:voice:${member.id}:${oldState.channelId || ''}:${newState.channelId || ''}:${stateChanges.join('|')}`
+        });
     }
 
-    /** Invalidate cache for a guild (call when settings change) */
+    suppress() {
+        // Kept for compatibility. Event sources should use granular category settings.
+    }
+
     invalidateCache(guildId) {
-        this._configCache.delete(guildId);
+        this._configCache.delete(String(guildId));
     }
 }
+
+DiscordLogger.CATEGORIES = CATEGORIES;
+DiscordLogger.MODERATION_EVENTS = MODERATION_EVENTS;
 
 module.exports = DiscordLogger;

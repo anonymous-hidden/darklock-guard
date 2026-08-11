@@ -40,7 +40,10 @@ module.exports = {
                 .setDescription('Restore channels'))
             .addBooleanOption(opt => opt
                 .setName('restore_settings')
-                .setDescription('Restore server settings')))
+                .setDescription('Restore server settings'))
+            .addBooleanOption(opt => opt
+                .setName('dry_run')
+                .setDescription('Preview what would be restored without making changes')))
         .addSubcommand(sub => sub
             .setName('delete')
             .setDescription('Delete a backup')
@@ -141,7 +144,7 @@ module.exports = {
         }
 
         // Count what was backed up
-        const backupData = await backup.getBackupData(result.backupId);
+        const backupData = await backup.getBackupData(result.backupId, interaction.guildId);
         const roleCount = backupData?.data?.roles?.length || 0;
         const channelCount = (backupData?.data?.channels?.categories?.length || 0) + 
                             (backupData?.data?.channels?.channels?.length || 0);
@@ -213,7 +216,7 @@ module.exports = {
         await interaction.deferReply();
 
         const info = await backup.getBackupInfo(backupId, interaction.guildId);
-        const result = await backup.getBackupDataWithVerification(backupId, true);
+        const result = await backup.getBackupDataWithVerification(backupId, true, interaction.guildId);
 
         if (!info || !result) {
             return interaction.editReply({ content: '❌ Backup not found.' });
@@ -248,11 +251,11 @@ module.exports = {
 
         // Add backup contents summary
         const contents = [];
-        if (data.data.roles) contents.push(`**Roles:** ${data.data.roles.length}`);
-        if (data.data.channels?.channels) contents.push(`**Channels:** ${data.data.channels.channels.length}`);
-        if (data.data.channels?.categories) contents.push(`**Categories:** ${data.data.channels.categories.length}`);
-        if (data.data.emojis) contents.push(`**Emojis:** ${data.data.emojis.length}`);
-        if (data.data.bans) contents.push(`**Bans:** ${data.data.bans.length}`);
+        if (data?.data?.roles) contents.push(`**Roles:** ${data.data.roles.length}`);
+        if (data?.data?.channels?.channels) contents.push(`**Channels:** ${data.data.channels.channels.length}`);
+        if (data?.data?.channels?.categories) contents.push(`**Categories:** ${data.data.channels.categories.length}`);
+        if (data?.data?.emojis) contents.push(`**Emojis:** ${data.data.emojis.length}`);
+        if (data?.data?.bans) contents.push(`**Bans:** ${data.data.bans.length}`);
 
         if (contents.length > 0) {
             embed.addFields({ name: 'Contents', value: contents.join('\n'), inline: false });
@@ -266,11 +269,37 @@ module.exports = {
         const restoreRoles = interaction.options.getBoolean('restore_roles') ?? true;
         const restoreChannels = interaction.options.getBoolean('restore_channels') ?? true;
         const restoreSettings = interaction.options.getBoolean('restore_settings') ?? false;
+        const dryRun = interaction.options.getBoolean('dry_run') ?? false;
 
         // Verify backup exists
         const info = await backup.getBackupInfo(backupId, interaction.guildId);
         if (!info) {
-            return interaction.reply({ content: '❌ Backup not found.', ephemeral: true });
+            return interaction.reply({ content: '❌ Backup not found for this server. Use `/serverbackup list` to see valid IDs.', ephemeral: true });
+        }
+
+        // Dry-run: preview only, no confirmation and no changes.
+        if (dryRun) {
+            await interaction.deferReply({ ephemeral: true });
+            const preview = await backup.restoreBackup(interaction.guildId, backupId, {
+                restoreRoles, restoreChannels, restoreSettings, dryRun: true
+            });
+            if (!preview.success) {
+                return interaction.editReply({ content: `❌ ${preview.error}` });
+            }
+            const p = preview.preview;
+            const dryEmbed = new EmbedBuilder()
+                .setTitle('🔎 Restore Dry-Run (no changes made)')
+                .setColor(0x3498DB)
+                .addFields(
+                    { name: 'Backup', value: backupId, inline: false },
+                    { name: '👥 Roles', value: `Total: ${p.roles.total}\nWould create: ${p.roles.wouldCreate}\nWould skip: ${p.roles.wouldSkip}`, inline: true },
+                    { name: '📁 Channels', value: `Categories: ${p.categories.total}\nChannels: ${p.channels.total}`, inline: true },
+                    { name: '⚙️ Settings', value: `${p.settings.included ? 'In backup' : 'None'}${p.settings.wouldApply ? ' • will apply' : ''}`, inline: true },
+                    { name: '🔨 Bans in backup', value: `${p.bans.total}`, inline: true }
+                )
+                .setFooter({ text: 'Run without dry_run to perform the restore.' })
+                .setTimestamp();
+            return interaction.editReply({ embeds: [dryEmbed] });
         }
 
         // Confirmation embed
@@ -456,7 +485,7 @@ module.exports = {
         await interaction.deferReply();
 
         // Use the new integrity-verified method
-        const result = await backup.getBackupDataWithVerification(backupId, true);
+        const result = await backup.getBackupDataWithVerification(backupId, true, interaction.guildId);
 
         if (!result) {
             return interaction.editReply({ content: '❌ Backup not found or failed to load.' });

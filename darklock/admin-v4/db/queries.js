@@ -6,6 +6,11 @@
 'use strict';
 
 const db = require('../../utils/database');
+const {
+  fingerprintAuditValue,
+  sanitizeForLog,
+  sanitizeLogString,
+} = require('../../../src/security/LogSanitizer');
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  OVERVIEW / STATS
@@ -176,7 +181,9 @@ async function getAccountById(userId) {
 }
 
 async function updateAccountRole(userId, role) {
-  return db.run(`UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?`, [role, userId]);
+  const result = await db.run(`UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?`, [role, userId]);
+  await db.revokeAllUserSessions(userId);
+  return result;
 }
 
 async function setAccountPlan(userId, plan, assignedBy) {
@@ -203,11 +210,15 @@ async function setAccountPlan(userId, plan, assignedBy) {
     await db.run(`UPDATE users SET role = ?, updated_at = datetime('now') WHERE id = ?`, [mappedRole, userId]);
   }
 
+  await db.revokeAllUserSessions(userId);
+
   return getAccountById(userId);
 }
 
 async function banAccount(userId) {
-  return db.run(`UPDATE users SET active = 0, updated_at = datetime('now') WHERE id = ?`, [userId]);
+  const result = await db.run(`UPDATE users SET active = 0, updated_at = datetime('now') WHERE id = ?`, [userId]);
+  await db.revokeAllUserSessions(userId);
+  return result;
 }
 
 async function unbanAccount(userId) {
@@ -220,7 +231,9 @@ async function deleteAccount(userId) {
 }
 
 async function resetAccountPassword(userId, hashedPassword) {
-  return db.run(`UPDATE users SET password = ?, updated_at = datetime('now') WHERE id = ?`, [hashedPassword, userId]);
+  const result = await db.run(`UPDATE users SET password = ?, password_changed_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`, [hashedPassword, userId]);
+  await db.revokeAllUserSessions(userId);
+  return result;
 }
 
 async function getAccountSessions(userId) {
@@ -371,7 +384,11 @@ async function setRolePermission(roleId, permission, granted) {
 }
 
 async function updateAdminRole(adminId, newRole) {
-  return db.run(`UPDATE admins SET role = ?, updated_at = datetime('now') WHERE id = ?`, [newRole, adminId]);
+  return db.run(`
+    UPDATE admins
+    SET role = ?, auth_epoch = auth_epoch + 1, updated_at = datetime('now')
+    WHERE id = ?
+  `, [newRole, adminId]);
 }
 
 async function deleteAdmin(adminId) {
@@ -496,12 +513,45 @@ async function deletePoll(id) {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  TASKS
 // ═══════════════════════════════════════════════════════════════════════════════
-async function getTasks({ status, assigned_role, assigned_user_id, limit = 100, offset = 0 } = {}) {
+function parseStoredStringArray(value) {
+  if (Array.isArray(value)) return value.filter(item => typeof item === 'string');
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter(item => typeof item === 'string') : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function hydrateTask(task) {
+  if (!task) return null;
+  const { links_json, ...record } = task;
+  return { ...record, links: parseStoredStringArray(links_json) };
+}
+
+async function getTasks({
+  status,
+  assigned_role,
+  assigned_user_id,
+  task_type,
+  severity,
+  priority,
+  date_from,
+  date_to,
+  limit = 100,
+  offset = 0,
+} = {}) {
   const where = [];
   const params = [];
   if (status) { where.push('status = ?'); params.push(status); }
   if (assigned_role) { where.push('assigned_role = ?'); params.push(assigned_role); }
   if (assigned_user_id) { where.push('assigned_user_id = ?'); params.push(assigned_user_id); }
+  if (task_type) { where.push('task_type = ?'); params.push(task_type); }
+  if (severity) { where.push('severity = ?'); params.push(severity); }
+  if (priority) { where.push('priority = ?'); params.push(priority); }
+  if (date_from) { where.push('created_at >= ?'); params.push(date_from); }
+  if (date_to) { where.push('created_at <= ?'); params.push(date_to); }
   const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const tasks = await db.all(`
@@ -515,23 +565,26 @@ async function getTasks({ status, assigned_role, assigned_user_id, limit = 100, 
   `, [...params, limit, offset]);
 
   const total = await db.get(`SELECT COUNT(*) AS total FROM admin_tasks ${whereClause}`, params);
-  return { tasks: tasks || [], total: total?.total || 0 };
+  return { tasks: (tasks || []).map(hydrateTask), total: total?.total || 0 };
 }
 
 async function getTaskById(id) {
   const task = await db.get(`SELECT * FROM admin_tasks WHERE id = ?`, [id]);
   if (!task) return null;
   const comments = await db.all(`SELECT * FROM admin_task_comments WHERE task_id = ? ORDER BY created_at ASC`, [id]);
-  return { ...task, comments: comments || [] };
+  return { ...hydrateTask(task), comments: comments || [] };
 }
 
 async function createTask({
   id,
   title,
   description,
+  task_type,
+  severity,
   priority,
   status,
   category,
+  links,
   assigned_role,
   assigned_user_id,
   requested_by,
@@ -540,16 +593,19 @@ async function createTask({
 }) {
   await db.run(`
     INSERT INTO admin_tasks (
-      id, title, description, priority, status, category, assigned_role, assigned_user_id,
+      id, title, description, task_type, severity, priority, status, category, links_json, assigned_role, assigned_user_id,
       requested_by, created_by, due_date, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
   `, [
     id,
     title,
-    description,
+    description || '',
+    task_type || 'task',
+    severity || 'none',
     priority || 'normal',
     status || 'requested',
     category || null,
+    JSON.stringify(Array.isArray(links) ? links : []),
     assigned_role || null,
     assigned_user_id || null,
     requested_by || null,
@@ -568,26 +624,37 @@ async function updateTask(id, patch = {}) {
     SET
       title = COALESCE(?, title),
       description = COALESCE(?, description),
+      task_type = COALESCE(?, task_type),
+      severity = COALESCE(?, severity),
       priority = COALESCE(?, priority),
       status = COALESCE(?, status),
       category = COALESCE(?, category),
+      links_json = COALESCE(?, links_json),
       assigned_role = COALESCE(?, assigned_role),
       assigned_user_id = COALESCE(?, assigned_user_id),
       approved_by = COALESCE(?, approved_by),
       due_date = COALESCE(?, due_date),
-      completed_at = CASE WHEN COALESCE(?, status) = 'complete' THEN datetime('now') ELSE completed_at END,
+      completed_at = CASE
+        WHEN ? IN ('fixed', 'complete', 'closed') THEN datetime('now')
+        WHEN ? IS NOT NULL THEN NULL
+        ELSE completed_at
+      END,
       updated_at = datetime('now')
     WHERE id = ?
   `, [
     patch.title,
     patch.description,
+    patch.task_type,
+    patch.severity,
     patch.priority,
     patch.status,
     patch.category,
+    patch.links === undefined ? null : JSON.stringify(patch.links),
     patch.assigned_role,
     patch.assigned_user_id,
     patch.approved_by,
     patch.due_date,
+    patch.status,
     patch.status,
     id,
   ]);
@@ -637,6 +704,73 @@ async function getLatestAppUpdate(channel = 'stable', app = 'secure-guard') {
   return stable || db.get(`SELECT * FROM app_updates WHERE app = ? ORDER BY published_at DESC LIMIT 1`, [validApp]);
 }
 
+async function getLatestSignedRidgelineUpdate(channel = 'stable') {
+  return db.get(`
+    SELECT metadata_json, metadata_signature
+    FROM app_updates
+    WHERE app = 'ridgeline' AND channel = ?
+      AND metadata_json IS NOT NULL AND metadata_signature IS NOT NULL
+    ORDER BY published_at DESC, metadata_sequence DESC
+    LIMIT 1
+  `, [channel]);
+}
+
+async function upsertSignedRidgelineUpdate({ envelope, sourceCommit, publishedBy }) {
+  const payload = envelope.payload;
+  const artifact = payload.artifacts[0];
+  const title = payload.releaseNotes.title;
+  const changelog = JSON.stringify(payload.releaseNotes);
+  const id = `ridgeline-${payload.channel}-${payload.version}`;
+  await db.run(`
+    INSERT INTO app_updates (
+      id, app, version, title, changelog, download_url, force_update, min_version,
+      channel, platform, file_size, published_by, published_at, release_id,
+      metadata_sequence, key_id, metadata_json, metadata_signature, classification,
+      urgency, expires_at, revoked, rollout_percentage, rollout_paused, source_commit,
+      artifact_sha256, artifact_sha512, artifact_size, architecture, installer_type
+    ) VALUES (?, 'ridgeline', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(app, version) DO UPDATE SET
+      title = excluded.title,
+      changelog = excluded.changelog,
+      download_url = excluded.download_url,
+      force_update = excluded.force_update,
+      min_version = excluded.min_version,
+      channel = excluded.channel,
+      platform = excluded.platform,
+      file_size = excluded.file_size,
+      published_by = excluded.published_by,
+      published_at = excluded.published_at,
+      release_id = excluded.release_id,
+      metadata_sequence = excluded.metadata_sequence,
+      key_id = excluded.key_id,
+      metadata_json = excluded.metadata_json,
+      metadata_signature = excluded.metadata_signature,
+      classification = excluded.classification,
+      urgency = excluded.urgency,
+      expires_at = excluded.expires_at,
+      revoked = excluded.revoked,
+      rollout_percentage = excluded.rollout_percentage,
+      rollout_paused = excluded.rollout_paused,
+      source_commit = excluded.source_commit,
+      artifact_sha256 = excluded.artifact_sha256,
+      artifact_sha512 = excluded.artifact_sha512,
+      artifact_size = excluded.artifact_size,
+      architecture = excluded.architecture,
+      installer_type = excluded.installer_type
+    WHERE excluded.metadata_sequence > COALESCE(app_updates.metadata_sequence, 0)
+  `, [
+    id, payload.version, title, changelog, artifact.url,
+    payload.urgency === 'recommended' ? 0 : 1, payload.minimumSupportedVersion,
+    payload.channel, artifact.platform, String(artifact.size), publishedBy,
+    payload.publishedAt, payload.releaseId, payload.metadataSequence, payload.keyId,
+    JSON.stringify(payload), envelope.signature, payload.classification, payload.urgency,
+    payload.expiresAt, payload.revoked ? 1 : 0, payload.rollout.percentage,
+    payload.rollout.paused ? 1 : 0, sourceCommit, artifact.sha256, artifact.sha512,
+    artifact.size, artifact.arch, artifact.installerType,
+  ]);
+  return getAppUpdateById(id);
+}
+
 async function getAllLatestUpdates(channel = 'stable') {
   const results = {};
   for (const app of VALID_APPS) {
@@ -667,6 +801,27 @@ async function createAppUpdate({ id, app, version, title, changelog, download_ur
 
 async function deleteAppUpdate(id) {
   return db.run(`DELETE FROM app_updates WHERE id = ?`, [id]);
+}
+
+async function recordAppUpdateEvent({ id, app, version, event, errorCode, platform, architecture }) {
+  await db.run(`
+    INSERT INTO app_update_events (id, app, version, event, error_code, platform, architecture)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `, [id, app, version, event, errorCode || null, platform || null, architecture || null]);
+  await db.run(`DELETE FROM app_update_events WHERE created_at < datetime('now', '-90 days')`).catch(() => {});
+}
+
+async function getAppUpdateEventSummary(version) {
+  const params = ['ridgeline'];
+  const versionFilter = version ? 'AND version = ?' : '';
+  if (version) params.push(version);
+  return db.all(`
+    SELECT version, event, error_code, COUNT(*) AS count
+    FROM app_update_events
+    WHERE app = ? ${versionFilter}
+    GROUP BY version, event, error_code
+    ORDER BY version DESC, event ASC
+  `, params);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -830,13 +985,20 @@ async function deleteShopProduct(id) {
 // ═══════════════════════════════════════════════════════════════════════════════
 //  BUG REPORTS
 // ═══════════════════════════════════════════════════════════════════════════════
-async function getBugReports({ source, status, severity, limit = 50, offset = 0 } = {}) {
+function hydrateBugReport(report) {
+  if (!report) return null;
+  const { attachment_urls_json, ...record } = report;
+  return { ...record, attachment_urls: parseStoredStringArray(attachment_urls_json) };
+}
+
+async function getBugReports({ source, status, severity, assigned_to, limit = 50, offset = 0 } = {}) {
   let where = [];
   let params = [];
 
   if (source)   { where.push(`source = ?`);   params.push(source); }
   if (status)   { where.push(`status = ?`);   params.push(status); }
   if (severity) { where.push(`severity = ?`); params.push(severity); }
+  if (assigned_to) { where.push(`assigned_to = ?`); params.push(assigned_to); }
 
   const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
@@ -846,19 +1008,51 @@ async function getBugReports({ source, status, severity, limit = 50, offset = 0 
     db.get(`SELECT COUNT(*) as total FROM bug_reports_v2 ${whereClause}`, params),
   ]);
 
-  return { reports: rows || [], total: countRow?.total || 0 };
+  return { reports: (rows || []).map(hydrateBugReport), total: countRow?.total || 0 };
 }
 
 async function getBugReportById(id) {
-  return db.get(`SELECT * FROM bug_reports_v2 WHERE id = ?`, [id]);
+  const report = await db.get(`SELECT * FROM bug_reports_v2 WHERE id = ?`, [id]);
+  if (!report) return null;
+  const comments = await db.all(
+    `SELECT * FROM admin_bug_comments WHERE bug_report_id = ? ORDER BY created_at ASC`,
+    [id]
+  );
+  return { ...hydrateBugReport(report), comments: comments || [] };
 }
 
 async function createBugReport(data) {
-  const { source, reporter, email, title, description, severity, app_version, environment, logs, user_agent, ip_address } = data;
+  const {
+    source,
+    reporter,
+    email,
+    title,
+    description,
+    severity,
+    app_version,
+    environment,
+    reproduction_steps,
+    expected_result,
+    actual_result,
+    browser,
+    device,
+    attachment_urls,
+    logs,
+    user_agent,
+    ip_address,
+  } = data;
   const result = await db.run(`
-    INSERT INTO bug_reports_v2 (source, reporter, email, title, description, severity, app_version, environment, logs, user_agent, ip_address)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [source || 'site', reporter, email, title, description, severity || 'medium', app_version, environment, logs, user_agent, ip_address]);
+    INSERT INTO bug_reports_v2 (
+      source, reporter, email, title, description, severity, app_version, environment,
+      reproduction_steps, expected_result, actual_result, browser, device, attachment_urls_json,
+      logs, user_agent, ip_address
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    source || 'site', reporter, email, title, description, severity || 'medium', app_version, environment,
+    reproduction_steps, expected_result, actual_result, browser, device,
+    JSON.stringify(Array.isArray(attachment_urls) ? attachment_urls : []),
+    logs, user_agent, ip_address,
+  ]);
   return getBugReportById(result.lastID);
 }
 
@@ -876,20 +1070,51 @@ async function updateBugReport(id, { status, internal_notes, assigned_to, severi
 }
 
 async function deleteBugReport(id) {
+  await db.run(`DELETE FROM admin_bug_comments WHERE bug_report_id = ?`, [id]);
   return db.run(`DELETE FROM bug_reports_v2 WHERE id = ?`, [id]);
+}
+
+async function addBugReportComment({ id, bug_report_id, admin_id, admin_email, comment }) {
+  await db.run(`
+    INSERT INTO admin_bug_comments (id, bug_report_id, admin_id, admin_email, comment, created_at)
+    VALUES (?, ?, ?, ?, ?, datetime('now'))
+  `, [id, bug_report_id, admin_id || null, admin_email || null, comment]);
+  return db.get(`SELECT * FROM admin_bug_comments WHERE id = ?`, [id]);
+}
+
+async function getBugReportAssignees() {
+  return db.all(`
+    SELECT id, username, display_name, role
+    FROM admins
+    WHERE active = 1 AND role IN ('owner', 'coowner', 'admin', 'bug_tester')
+    ORDER BY CASE role WHEN 'owner' THEN 1 WHEN 'coowner' THEN 2 WHEN 'admin' THEN 3 ELSE 4 END,
+      COALESCE(display_name, username, id)
+  `);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  AUDIT TRAIL
 // ═══════════════════════════════════════════════════════════════════════════════
 async function logAudit({ admin_id, admin_email, action, category, target_type, target_id, old_value, new_value, ip_address, user_agent }) {
+  const fingerprintSecret = process.env.ADMIN_JWT_SECRET;
+  const safeIpAddress = typeof ip_address === 'string' && ip_address.startsWith('hmac-sha256:')
+    ? ip_address
+    : fingerprintAuditValue(ip_address, fingerprintSecret);
+  const safeUserAgent = typeof user_agent === 'string' && user_agent.startsWith('hmac-sha256:')
+    ? user_agent
+    : fingerprintAuditValue(user_agent, fingerprintSecret);
+  const safeText = (value, maxLength, fallback = null) => {
+    if (value === undefined || value === null || value === '') return fallback;
+    return sanitizeLogString(String(value)).slice(0, maxLength);
+  };
   return db.run(`
     INSERT INTO admin_audit_trail (admin_id, admin_email, action, category, target_type, target_id, old_value, new_value, ip_address, user_agent)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [admin_id, admin_email, action, category || 'general', target_type, target_id,
-      old_value ? JSON.stringify(old_value) : null,
-      new_value ? JSON.stringify(new_value) : null,
-      ip_address, user_agent]);
+  `, [safeText(admin_id, 160), null, safeText(action, 160, 'admin_action'), safeText(category, 80, 'general'),
+      safeText(target_type, 80), safeText(target_id, 200),
+      old_value ? JSON.stringify(sanitizeForLog(old_value)) : null,
+      new_value ? JSON.stringify(sanitizeForLog(new_value)) : null,
+      safeIpAddress, safeUserAgent]);
 }
 
 async function getAuditLogs({ category, search, limit = 100, offset = 0 } = {}) {
@@ -951,11 +1176,11 @@ module.exports = {
   // tasks
   getTasks, getTaskById, createTask, updateTask, addTaskComment, deleteTask,
   // app updates
-  getAppUpdates, getAppUpdateById, getLatestAppUpdate, getAllLatestUpdates, getAppUpdateHistory, createAppUpdate, deleteAppUpdate,
+  getAppUpdates, getAppUpdateById, getLatestAppUpdate, getLatestSignedRidgelineUpdate, upsertSignedRidgelineUpdate, getAllLatestUpdates, getAppUpdateHistory, createAppUpdate, deleteAppUpdate, recordAppUpdateEvent, getAppUpdateEventSummary,
   // shop
   getShopProducts, getShopProductById, createShopProduct, updateShopProduct, setShopProductPublished, deleteShopProduct,
   // bug reports
-  getBugReports, getBugReportById, createBugReport, updateBugReport, deleteBugReport,
+  getBugReports, getBugReportById, createBugReport, updateBugReport, deleteBugReport, addBugReportComment, getBugReportAssignees,
   // audit
   logAudit, getAuditLogs,
   // config

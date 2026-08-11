@@ -6,6 +6,14 @@
 const express = require('express');
 const { enforceTierLimits } = require('../../services/tier-enforcement');
 
+function isGuildAccessAuthorized(result) {
+    return result === true || (
+        result !== null &&
+        typeof result === 'object' &&
+        result.authorized === true
+    );
+}
+
 /**
  * Create settings routes
  * @param {Object} dashboard - Dashboard instance
@@ -21,9 +29,9 @@ function createSettingsRoutes(dashboard) {
     router.get('/guilds/:guildId/settings', authenticateToken, async (req, res) => {
         try {
             const { guildId } = req.params;
-            
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId, false);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 
@@ -47,8 +55,8 @@ function createSettingsRoutes(dashboard) {
             const { guildId } = req.params;
             const updates = req.body;
 
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 
@@ -70,16 +78,21 @@ function createSettingsRoutes(dashboard) {
                 });
             }
 
+            const currentConfig = dashboard.bot.configService
+                ? await dashboard.bot.configService.get(guildId)
+                : await dashboard.bot.database.getGuildConfig(guildId);
+            const beforeData = Object.fromEntries(
+                Object.keys(tierCheck.allowed).map(key => [key, currentConfig?.[key] ?? null])
+            );
+
             // Write through ConfigService (validates, persists, invalidates cache, emits events)
             const configService = dashboard.bot.configService;
-            if (configService) {
-                const result = await configService.update(guildId, tierCheck.allowed, req.user.userId);
-                if (!result.success) {
-                    return res.status(400).json({ error: result.errors.join(', ') });
-                }
-            } else {
-                // Fallback: direct DB write if ConfigService not initialized
-                await dashboard.bot.database.updateGuildConfig(guildId, tierCheck.allowed);
+            if (!configService) {
+                return res.status(503).json({ error: 'Configuration service is unavailable' });
+            }
+            const result = await configService.update(guildId, tierCheck.allowed, req.user.userId);
+            if (!result.success) {
+                return res.status(400).json({ error: result.errors.join(', ') });
             }
 
             // Log the change
@@ -89,6 +102,7 @@ function createSettingsRoutes(dashboard) {
                     adminTag: req.user.username,
                     guildId,
                     eventType: 'settings_update',
+                    beforeData,
                     afterData: tierCheck.allowed
                 });
             }
@@ -107,13 +121,13 @@ function createSettingsRoutes(dashboard) {
         try {
             const { guildId } = req.params;
 
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId, false);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 
             const config = await dashboard.bot.database.getGuildConfig(guildId);
-            
+
             // Use explicit boolean conversion - 1 = enabled, 0/null/undefined = disabled
             // This ensures OFF settings stay OFF (fixes ?? true bug that defaulted NULL to enabled)
             // FIXED: Use correct column names that actually exist in guild_configs table
@@ -145,8 +159,8 @@ function createSettingsRoutes(dashboard) {
             const { guildId, feature } = req.params;
             const { enabled } = req.body;
 
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 
@@ -176,6 +190,10 @@ function createSettingsRoutes(dashboard) {
                 updateData[column] = enabled ? 1 : 0;
             }
 
+            const currentConfig = dashboard.bot.configService
+                ? await dashboard.bot.configService.get(guildId)
+                : await dashboard.bot.database.getGuildConfig(guildId);
+
             // Tier enforcement: block pro/enterprise features on free tier
             const tierCheck = await enforceTierLimits(dashboard.bot, guildId, updateData);
             if (tierCheck.blocked.length > 0) {
@@ -190,13 +208,12 @@ function createSettingsRoutes(dashboard) {
 
             // Write through ConfigService (validates, persists, invalidates cache, emits events)
             const configService = dashboard.bot.configService;
-            if (configService) {
-                const result = await configService.update(guildId, tierCheck.allowed, req.user.userId);
-                if (!result.success) {
-                    return res.status(400).json({ error: result.errors.join(', ') });
-                }
-            } else {
-                await dashboard.bot.database.updateGuildConfig(guildId, tierCheck.allowed);
+            if (!configService) {
+                return res.status(503).json({ error: 'Configuration service is unavailable' });
+            }
+            const result = await configService.update(guildId, tierCheck.allowed, req.user.userId);
+            if (!result.success) {
+                return res.status(400).json({ error: result.errors.join(', ') });
             }
 
             // Log the change
@@ -206,7 +223,8 @@ function createSettingsRoutes(dashboard) {
                     adminTag: req.user.username,
                     guildId,
                     eventType: 'feature_toggle',
-                    afterData: { feature, enabled }
+                    beforeData: Object.fromEntries(columns.map(column => [column, currentConfig?.[column] ?? null])),
+                    afterData: updateData
                 });
             }
 
@@ -224,8 +242,8 @@ function createSettingsRoutes(dashboard) {
         try {
             const { guildId } = req.params;
 
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId, false);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 
@@ -257,8 +275,8 @@ function createSettingsRoutes(dashboard) {
             const { guildId } = req.params;
             const thresholds = req.body;
 
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 
@@ -285,15 +303,18 @@ function createSettingsRoutes(dashboard) {
                 }
             }
 
+            const currentConfig = dashboard.bot.configService
+                ? await dashboard.bot.configService.get(guildId)
+                : await dashboard.bot.database.getGuildConfig(guildId);
+
             // Write through ConfigService (validates, persists, invalidates cache, emits events)
             const configService = dashboard.bot.configService;
-            if (configService) {
-                const result = await configService.update(guildId, updates, req.user.userId);
-                if (!result.success) {
-                    return res.status(400).json({ error: result.errors.join(', ') });
-                }
-            } else {
-                await dashboard.bot.database.updateGuildConfig(guildId, updates);
+            if (!configService) {
+                return res.status(503).json({ error: 'Configuration service is unavailable' });
+            }
+            const result = await configService.update(guildId, updates, req.user.userId);
+            if (!result.success) {
+                return res.status(400).json({ error: result.errors.join(', ') });
             }
 
             if (dashboard.bot.logger) {
@@ -302,6 +323,7 @@ function createSettingsRoutes(dashboard) {
                     adminTag: req.user.username,
                     guildId,
                     eventType: 'thresholds_update',
+                    beforeData: Object.fromEntries(Object.keys(updates).map(key => [key, currentConfig?.[key] ?? null])),
                     afterData: updates
                 });
             }
@@ -320,8 +342,8 @@ function createSettingsRoutes(dashboard) {
         try {
             const { guildId } = req.params;
 
-            const hasAccess = await dashboard.checkGuildAccess(req.user.userId, guildId);
-            if (!hasAccess) {
+            const accessResult = await dashboard.checkGuildAccess(req.user.userId, guildId, false);
+            if (!isGuildAccessAuthorized(accessResult)) {
                 return res.status(403).json({ error: 'No access to this guild' });
             }
 

@@ -223,10 +223,10 @@ const eightBallResponses = {
 
 async function handle8Ball(interaction) {
     const question = interaction.options.getString('question');
-    
+
     const allResponses = [...eightBallResponses.positive, ...eightBallResponses.neutral, ...eightBallResponses.negative];
     const response = allResponses[Math.floor(Math.random() * allResponses.length)];
-    
+
     let color;
     if (eightBallResponses.positive.includes(response)) color = '#00ff00';
     else if (eightBallResponses.negative.includes(response)) color = '#ff0000';
@@ -250,7 +250,7 @@ async function handleDice(interaction) {
 
     const rolls = [];
     let total = 0;
-    
+
     for (let i = 0; i < count; i++) {
         const roll = Math.floor(Math.random() * sides) + 1;
         rolls.push(roll);
@@ -285,7 +285,7 @@ async function handleCoinFlip(interaction) {
 
 async function handleAvatar(interaction) {
     const user = interaction.options.getUser('user') || interaction.user;
-    
+
     const embed = new EmbedBuilder()
         .setTitle(`${user.username}'s Avatar`)
         .setColor('#5865F2')
@@ -363,7 +363,7 @@ async function handleMeme(interaction) {
             } finally {
                 clearTimeout(timeout);
             }
-        } catch (fallbackError) {
+        } catch (fallbackError) {https://cdn.discordapp.com/attachments/1453285626097963111/1524127894463316240/IMG_8955.jpg?ex=6a4e9e36&is=6a4d4cb6&hm=6cab281b2b141b516d05d118b6aa2801b41953f0c0f465f90568c5770b9172b0&
             console.warn(`Meme fetch unavailable: ${error.message}; fallback failed: ${fallbackError.message}`);
         }
 
@@ -393,7 +393,7 @@ async function handleJoke(interaction) {
         await editReplySafely(interaction, { embeds: [embed] });
     } catch (error) {
         console.error('Joke fetch error:', error);
-        
+
         // Fallback jokes
         const fallbackJokes = [
             { setup: 'Why did the scarecrow win an award?', punchline: 'Because he was outstanding in his field!' },
@@ -402,9 +402,9 @@ async function handleJoke(interaction) {
             { setup: 'What did the ocean say to the beach?', punchline: 'Nothing, it just waved!' },
             { setup: 'Why did the bicycle fall over?', punchline: 'Because it was two tired!' }
         ];
-        
+
         const joke = fallbackJokes[Math.floor(Math.random() * fallbackJokes.length)];
-        
+
         const embed = new EmbedBuilder()
             .setTitle('😂 Random Joke')
             .setColor('#ffaa00')
@@ -440,7 +440,7 @@ async function handlePoll(interaction) {
             fetchReply: true,
         });
 
-        // Store poll in database
+        // Store poll in the database.
         const endTime = new Date(Date.now() + durationHours * 3600000);
         const bot = interaction.client.bot;
         try {
@@ -473,7 +473,7 @@ async function handleRPS(interaction) {
 
     let result;
     let color;
-    
+
     if (userChoice === botChoice) {
         result = '🤝 It\'s a tie!';
         color = '#ffaa00';

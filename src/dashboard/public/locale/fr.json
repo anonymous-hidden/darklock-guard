@@ -53,5 +53,21 @@
   "time.hours_ago": "Il y a {{count}}h",
   "time.days_ago": "Il y a {{count}}j",
   "time.days_old": "{{count}}j d'âge",
-  "time.unknown": "Inconnu"
+  "time.unknown": "Inconnu",
+  "queue.count.filtered": "{{count}} résultats",
+  "queue.notes.btn_edit": "Modifier les notes",
+  "queue.toast.no_selection": "Aucun utilisateur sélectionné",
+  "queue.toast.cancelled": "Annulé",
+  "queue.toast.note_empty": "La note est vide",
+  "queue.toast.note_saved": "Note enregistrée",
+  "queue.toast.note_save_failed": "Échec de l'enregistrement de la note",
+  "queue.batch.summary_base": "Action groupée {{action}} : {{success}} réussies",
+  "queue.batch.summary_already": ", {{already}} déjà traitées",
+  "queue.batch.summary_failed": ", {{failed}} échouées",
+  "captcha.start_failed": "Échec du démarrage du captcha",
+  "captcha.prompt": "Saisissez le code captcha",
+  "captcha.entry_cancelled": "Saisie du captcha annulée",
+  "captcha.passed": "Captcha réussi",
+  "captcha.failed": "Échec du captcha",
+  "captcha.flow_error": "Erreur du processus de captcha"
 }

@@ -13,6 +13,7 @@
  */
 
 const jwt = require('jsonwebtoken');
+const { resolveGuildEntitlement } = require('../../services/tier-enforcement');
 
 /**
  * Create authentication middleware factory
@@ -116,16 +117,30 @@ function createAuthMiddleware(options = {}) {
             if (!userId) {
                 return res.status(401).json({ error: 'Unauthorized - valid JWT required' });
             }
-            
-            const row = await bot.database.get(`SELECT is_pro FROM users WHERE id = ?`, [userId]);
-            if (!row || !row.is_pro) {
+
+            const guildId = req.params?.guildId || req.query?.guildId || req.body?.guildId;
+            if (!guildId) {
+                return res.status(400).json({ error: 'Guild ID required' });
+            }
+            const entitlement = await resolveGuildEntitlement(bot, guildId);
+            if (entitlement.state === 'unavailable') {
+                return res.status(503).json({
+                    error: 'Plan verification is temporarily unavailable',
+                    code: 'ENTITLEMENT_UNAVAILABLE'
+                });
+            }
+            if (!['pro', 'enterprise'].includes(entitlement.tier)) {
                 return res.status(403).json({ error: 'Pro subscription required' });
             }
+            req.guildEntitlement = entitlement;
             next();
-        } catch (e) { 
+        } catch (e) {
             logger.error?.('[Security] Pro gating error:', e) ||
                 console.error('[Security] Pro gating error:', e);
-            return res.status(500).json({ error: 'Authentication error' }); 
+            return res.status(503).json({
+                error: 'Plan verification is temporarily unavailable',
+                code: 'ENTITLEMENT_UNAVAILABLE'
+            });
         }
     }
 
@@ -140,17 +155,27 @@ function createAuthMiddleware(options = {}) {
                 return res.status(401).json({ error: 'Unauthorized - valid JWT required' });
             }
             
-            const row = await bot.database.get(`SELECT is_pro, trial_expires FROM users WHERE id = ?`, [userId]);
-            if (!row) {
-                return res.status(403).json({ error: 'Pro subscription required' });
+            const guildId = req.params?.guildId || req.query?.guildId || req.body?.guildId;
+            if (!guildId) {
+                return res.status(400).json({ error: 'Guild ID required' });
             }
-            
-            // Check if Pro or valid trial
-            if (row.is_pro) {
+            const entitlement = await resolveGuildEntitlement(bot, guildId);
+            if (entitlement.state === 'unavailable') {
+                return res.status(503).json({
+                    error: 'Plan verification is temporarily unavailable',
+                    code: 'ENTITLEMENT_UNAVAILABLE'
+                });
+            }
+            if (['pro', 'enterprise'].includes(entitlement.tier)) {
+                req.guildEntitlement = entitlement;
                 return next();
             }
-            
-            if (row.trial_expires && new Date(row.trial_expires) > new Date()) {
+
+            const row = await bot.database.get(
+                'SELECT trial_expires FROM users WHERE id = ? OR discord_id = ?',
+                [userId, userId]
+            );
+            if (row?.trial_expires && new Date(row.trial_expires) > new Date()) {
                 req.user.isTrial = true;
                 return next();
             }
@@ -159,7 +184,10 @@ function createAuthMiddleware(options = {}) {
         } catch (e) { 
             logger.error?.('[Security] Pro/Trial gating error:', e) ||
                 console.error('[Security] Pro/Trial gating error:', e);
-            return res.status(500).json({ error: 'Authentication error' }); 
+            return res.status(503).json({
+                error: 'Plan verification is temporarily unavailable',
+                code: 'ENTITLEMENT_UNAVAILABLE'
+            });
         }
     }
 

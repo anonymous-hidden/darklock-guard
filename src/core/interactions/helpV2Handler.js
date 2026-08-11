@@ -1,13 +1,13 @@
 /**
  * Help System Interaction Handler - REBUILT
- * 
+ *
  * This is the SINGLE handler for all /help interactions.
  * It handles:
  * 1. Category button clicks → update embed
- * 2. Back button clicks → return to main menu  
+ * 2. Back button clicks → return to main menu
  * 3. Ticket button clicks → show modal (NO defer!)
  * 4. Modal submissions → defer → create ticket → editReply
- * 
+ *
  * CRITICAL RULES:
  * - NEVER defer before showModal (Discord will reject)
  * - ALWAYS use update() for navigation (changes existing message)
@@ -15,7 +15,7 @@
  * - Modal submit MUST deferReply() immediately
  */
 
-const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
+const { EmbedBuilder } = require('discord.js');
 const helpCommand = require('../../commands/utility/help');
 
 // Import constants from help command
@@ -45,7 +45,7 @@ function registerHelpHandlers(bot) {
 async function handleHelpInteraction(interaction, bot) {
     // Check if this is a help v2 interaction
     const customId = interaction.customId || '';
-    
+
     if (!customId.startsWith(PREFIX)) {
         return false; // Not our interaction
     }
@@ -78,7 +78,7 @@ async function handleHelpInteraction(interaction, bot) {
         return false;
     } catch (error) {
         bot.logger?.error('[HelpV2] Interaction error:', error);
-        
+
         // Try to respond with error
         const errorMessage = '❌ An error occurred. Please try again.';
         try {
@@ -102,16 +102,17 @@ async function handleHelpInteraction(interaction, bot) {
  */
 async function handleCategoryButton(interaction, bot) {
     const categoryKey = interaction.customId.replace(ID_CAT, '');
-    
+
     if (!CATEGORIES[categoryKey]) {
-        return interaction.update({ 
+        return interaction.update({
             content: 'Unknown help page. Please run `/help` again.',
             embeds: [helpCommand.buildMainEmbed(interaction.client)],
             components: helpCommand.buildMainComponents()
         });
     }
 
-    const embed = helpCommand.buildCategoryEmbed(categoryKey);
+    const commandsList = await helpCommand.resolveAvailableCommands(categoryKey, interaction, bot);
+    const embed = helpCommand.buildCategoryEmbed(categoryKey, interaction.client, commandsList);
     const components = helpCommand.buildCategoryComponents(categoryKey);
 
     // Use update() to modify the existing message
@@ -133,7 +134,7 @@ async function handleBackButton(interaction, bot) {
 /**
  * Handle ticket button click
  * Shows the ticket creation modal
- * 
+ *
  * CRITICAL: Do NOT defer before showModal!
  */
 async function handleTicketButton(interaction, bot) {
@@ -157,80 +158,61 @@ async function handleTicketModal(interaction, bot) {
 
     // Extract form values
     const subject = interaction.fields.getTextInputValue('subject');
-    const category = interaction.fields.getTextInputValue('category');
+    const topic = interaction.fields.getTextInputValue('category');
     const description = interaction.fields.getTextInputValue('description');
+    const ticketCategoryMap = {
+        moderation: 'moderation_help',
+        security: 'security_help',
+        setup: 'general_question',
+        utility: 'general_question',
+        leveling: 'general_question',
+        tickets: 'general_question'
+    };
+    const internalCategory = ticketCategoryMap[categoryKey] || 'general_question';
+    const displayCategory = CATEGORIES[categoryKey]?.label || 'General';
+    const fullDescription = `**Topic:** ${topic}\n\n**Description:**\n${description}`;
 
-    // Generate ticket ID
-    const ticketId = `TKT-${Date.now().toString(36).toUpperCase()}`;
-
-    // Build full description
-    const fullDescription = `**Category:** ${category}\n**Subject:** ${subject}\n\n**Description:**\n${description}`;
-
-    // Try to create ticket using ticket manager
-    let ticketCreated = false;
-    let ticketChannel = null;
-
-    if (bot.ticketManager && typeof bot.ticketManager.createTicket === 'function') {
-        try {
-            const result = await bot.ticketManager.createTicketChannel(
-                interaction.guild,
-                interaction.user,
-                subject,
-                fullDescription
-            );
-            if (result?.channel) {
-                ticketChannel = result.channel;
-                ticketCreated = true;
-            }
-        } catch (e) {
-            bot.logger?.warn('[HelpV2] TicketManager failed, using fallback:', e.message);
-        }
+    if (!bot.helpTicketSystem?.createTicket) {
+        bot.logger?.error('[HelpV2] Guild-scoped help ticket service is unavailable');
+        return interaction.editReply({
+            content: 'Support tickets are temporarily unavailable. No ticket was created.'
+        });
     }
 
-    // Fallback: Store ticket in database
-    if (!ticketCreated) {
-        try {
-            await bot.database.run(`
-                INSERT INTO support_tickets (
-                    ticket_id, guild_id, user_id, category, subject, description, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'open', CURRENT_TIMESTAMP)
-            `, [ticketId, interaction.guildId, interaction.user.id, category, subject, description]);
-            ticketCreated = true;
-        } catch (dbError) {
-            bot.logger?.error('[HelpV2] Failed to save ticket to DB:', dbError);
-        }
+    const result = await bot.helpTicketSystem.createTicket(
+        interaction.user.id,
+        interaction.guildId,
+        internalCategory,
+        subject,
+        fullDescription,
+        'normal'
+    );
+    if (!result?.ticketId) {
+        return interaction.editReply({
+            content: 'The support ticket could not be saved. No ticket was created.'
+        });
     }
+    const ticketId = result.ticketId;
 
     // Build confirmation embed
     const confirmEmbed = new EmbedBuilder()
-        .setTitle(ticketCreated ? '✅ Ticket Created' : '⚠️ Ticket Received')
-        .setColor(ticketCreated ? 0x00ff00 : 0xffaa00)
+        .setTitle('Support Ticket Created')
+        .setColor(0x51cf66)
         .addFields(
             { name: 'Ticket ID', value: `\`${ticketId}\``, inline: true },
-            { name: 'Category', value: category || cat.label || 'General', inline: true },
-            { name: 'Status', value: '🔄 Open', inline: true },
+            { name: 'Category', value: displayCategory, inline: true },
+            { name: 'Status', value: 'Open', inline: true },
             { name: 'Subject', value: subject, inline: false },
             { name: 'Description', value: description.slice(0, 500) + (description.length > 500 ? '...' : ''), inline: false }
         )
-        .setFooter({ text: ticketCreated 
-            ? 'A staff member will respond shortly.' 
-            : 'Your request has been logged. Staff will follow up.' 
-        })
+        .setFooter({ text: 'A staff member will respond shortly.' })
         .setTimestamp();
-
-    if (ticketChannel) {
-        confirmEmbed.addFields({ 
-            name: 'Ticket Channel', 
-            value: `${ticketChannel}`, 
-            inline: false 
-        });
-    }
 
     await interaction.editReply({ embeds: [confirmEmbed] });
 
     // Notify staff in support channel (if configured)
     try {
-        await notifyStaff(interaction, bot, ticketId, category, subject, description, cat);
+        await notifyStaff(interaction, bot, ticketId, displayCategory, subject, description, cat);
     } catch (e) {
         bot.logger?.warn('[HelpV2] Failed to notify staff:', e.message);
     }
@@ -256,7 +238,7 @@ async function notifyStaff(interaction, bot, ticketId, category, subject, descri
             'SELECT support_channel_id, mod_log_channel FROM guild_configs WHERE guild_id = ?',
             [interaction.guildId]
         );
-        
+
         if (config?.support_channel_id) {
             supportChannel = interaction.guild.channels.cache.get(config.support_channel_id);
         }
@@ -267,8 +249,8 @@ async function notifyStaff(interaction, bot, ticketId, category, subject, descri
 
     // Fallback: Look for channel by name
     if (!supportChannel) {
-        supportChannel = interaction.guild.channels.cache.find(c => 
-            c.isTextBased() && 
+        supportChannel = interaction.guild.channels.cache.find(c =>
+            c.isTextBased() &&
             (c.name.includes('support') || c.name.includes('ticket') || c.name.includes('help'))
         );
     }

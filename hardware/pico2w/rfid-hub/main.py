@@ -98,6 +98,9 @@ class PicoRfidHub:
         self.last_heartbeat_ms = now_ms()
         self.last_scan_ms = 0
         self.pending_feedback_deadline = 0
+        self.pending_challenge_id = None
+        self.pending_challenge_nonce = None
+        self.pending_challenge_deadline = 0
         self.poller = uselect.poll()
         self.poller.register(sys.stdin, uselect.POLLIN)
 
@@ -131,12 +134,18 @@ class PicoRfidHub:
     def send_scan(self, uid_string):
         self.last_scan_ms = now_ms()
         self.pending_feedback_deadline = time.ticks_add(self.last_scan_ms, 3500)
+        challenge_id = self.pending_challenge_id
+        challenge_nonce = self.pending_challenge_nonce
+        self.pending_challenge_id = None
+        self.pending_challenge_nonce = None
+        self.pending_challenge_deadline = 0
         safe_print_json({
             "type": "rfid_scan",
             "deviceId": DEVICE_ID,
             "uid": uid_string,
             "timestampMs": self.uptime_ms(),
-            "nonce": self.random_nonce()
+            "challengeId": challenge_id or "",
+            "nonce": challenge_nonce or self.random_nonce()
         })
 
     def process_serial(self):
@@ -164,6 +173,18 @@ class PicoRfidHub:
         if not isinstance(msg, dict):
             return
 
+        if msg.get("type") == "challenge":
+            challenge_id = str(msg.get("challengeId", "")).strip()
+            challenge_nonce = str(msg.get("nonce", "")).strip()
+            ttl_ms = int(msg.get("ttlMs", 0))
+            if not challenge_id or not challenge_nonce or ttl_ms < 1000 or ttl_ms > 300000:
+                return
+            self.pending_challenge_id = challenge_id
+            self.pending_challenge_nonce = challenge_nonce
+            self.pending_challenge_deadline = time.ticks_add(now_ms(), ttl_ms)
+            self.leds.command_ready()
+            return
+
         if msg.get("type") != "led":
             return
 
@@ -179,6 +200,12 @@ class PicoRfidHub:
             self.leds.command_ready()
 
     def check_feedback_timeout(self):
+        if self.pending_challenge_deadline and time.ticks_diff(self.pending_challenge_deadline, now_ms()) <= 0:
+            self.pending_challenge_id = None
+            self.pending_challenge_nonce = None
+            self.pending_challenge_deadline = 0
+            self.leds.ready()
+
         if self.pending_feedback_deadline == 0:
             return
 

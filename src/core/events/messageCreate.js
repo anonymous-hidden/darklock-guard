@@ -82,9 +82,6 @@ module.exports = {
             }
             
             // Security Manager comprehensive check
-            if (bot.securityManager) {
-                await bot.securityManager.handleMessage(message);
-            }
             
             // Analytics tracking
             if (bot.analyticsManager) {

@@ -419,6 +419,19 @@ class QuarantineSystem {
 
     // Log action to log channel
     async logAction(guild, config, action, member, options = {}) {
+        if (this.bot.discordLogger) {
+            await this.bot.discordLogger.logModeration(guild, {
+                action: action === 'release' ? 'unquarantine' : 'quarantine',
+                target: member.user,
+                moderatorId: options.moderatorId,
+                reason: options.reason || options.autoReason || options.notes,
+                details: action === 'release'
+                    ? 'Stored member roles were restored where available'
+                    : 'Member access was restricted pending review'
+            });
+            return;
+        }
+
         if (!config.log_channel_id) return;
 
         const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);

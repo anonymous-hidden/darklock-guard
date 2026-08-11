@@ -1,5 +1,68 @@
 const { SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
 
+const ACTIONABILITY_PROPERTY = Object.freeze({
+    ban: 'bannable',
+    kick: 'kickable',
+    timeout: 'moderatable'
+});
+
+function getHighestRolePosition(member) {
+    const position = member?.roles?.highest?.position;
+    return Number.isFinite(position) ? position : null;
+}
+
+async function getGuildMember(guild, userId) {
+    const cachedMember = guild?.members?.cache?.get?.(userId);
+    if (cachedMember) return cachedMember;
+
+    try {
+        return await guild?.members?.fetch?.(userId) || null;
+    } catch {
+        return null;
+    }
+}
+
+async function checkModerationTarget(interaction, user, action) {
+    const guild = interaction.guild;
+    const actionabilityProperty = ACTIONABILITY_PROPERTY[action];
+
+    if (!guild || !interaction.member || !user || !actionabilityProperty) {
+        return { allowed: false, message: 'Cannot verify whether this moderation action is safe.' };
+    }
+
+    if (user.id === guild.ownerId) {
+        return { allowed: false, message: 'You cannot moderate the server owner.' };
+    }
+
+    const targetMember = await getGuildMember(guild, user.id);
+    if (!targetMember) {
+        if (action === 'ban') return { allowed: true, member: null };
+        return { allowed: false, message: 'That user is not a member of this server.' };
+    }
+
+    const executorPosition = getHighestRolePosition(interaction.member);
+    const targetPosition = getHighestRolePosition(targetMember);
+    if (executorPosition === null || targetPosition === null) {
+        return { allowed: false, message: 'Cannot verify the role hierarchy for this action.' };
+    }
+
+    if (targetPosition >= executorPosition) {
+        return { allowed: false, message: 'You cannot moderate someone with an equal or higher role.' };
+    }
+
+    const botMember = guild.members?.me;
+    const botPosition = getHighestRolePosition(botMember);
+    if (botPosition === null || targetPosition >= botPosition) {
+        return { allowed: false, message: 'I cannot moderate someone with an equal or higher role than me.' };
+    }
+
+    if (targetMember[actionabilityProperty] !== true) {
+        return { allowed: false, message: `I cannot ${action} this user.` };
+    }
+
+    return { allowed: true, member: targetMember };
+}
+
 /**
  * /mod command - Consolidates all moderation actions
  * Replaces: ban, kick, timeout, warn, strike, purge, slowmode, lock, unlock, unban, redact
@@ -8,7 +71,6 @@ module.exports = {
     data: new SlashCommandBuilder()
         .setName('mod')
         .setDescription('🔨 Moderation actions')
-        .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
         
         .addSubcommand(sub => sub
             .setName('ban')
@@ -120,6 +182,11 @@ module.exports = {
         const reason = interaction.options.getString('reason') || 'No reason provided';
         const deleteDays = interaction.options.getInteger('delete_days') || 0;
 
+        const targetCheck = await checkModerationTarget(interaction, user, 'ban');
+        if (!targetCheck.allowed) {
+            return interaction.reply({ content: targetCheck.message, ephemeral: true });
+        }
+
         try {
             await interaction.guild.members.ban(user.id, { deleteMessageSeconds: deleteDays * 86400, reason });
             
@@ -154,8 +221,13 @@ module.exports = {
         const user = interaction.options.getUser('user');
         const reason = interaction.options.getString('reason') || 'No reason provided';
 
+        const targetCheck = await checkModerationTarget(interaction, user, 'kick');
+        if (!targetCheck.allowed) {
+            return interaction.reply({ content: targetCheck.message, ephemeral: true });
+        }
+
         try {
-            const member = await interaction.guild.members.fetch(user.id);
+            const member = targetCheck.member;
             await member.kick(reason);
             
             await bot.database.run(
@@ -189,8 +261,13 @@ module.exports = {
         const duration = interaction.options.getInteger('duration');
         const reason = interaction.options.getString('reason') || 'No reason provided';
 
+        const targetCheck = await checkModerationTarget(interaction, user, 'timeout');
+        if (!targetCheck.allowed) {
+            return interaction.reply({ content: targetCheck.message, ephemeral: true });
+        }
+
         try {
-            const member = await interaction.guild.members.fetch(user.id);
+            const member = targetCheck.member;
             await member.timeout(duration * 60 * 1000, reason);
             
             await bot.database.run(
@@ -216,6 +293,10 @@ module.exports = {
     },
 
     async handleWarn(interaction, bot) {
+        if (!interaction.member.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+            return interaction.reply({ content: 'You need the Moderate Members permission.', ephemeral: true });
+        }
+
         const user = interaction.options.getUser('user');
         const reason = interaction.options.getString('reason');
 
@@ -249,6 +330,10 @@ module.exports = {
     },
 
     async handleStrike(interaction, bot) {
+        if (!interaction.member.permissions.has(PermissionFlagsBits.ModerateMembers)) {
+            return interaction.reply({ content: 'You need the Moderate Members permission.', ephemeral: true });
+        }
+
         const user = interaction.options.getUser('user');
         const reason = interaction.options.getString('reason');
         const severity = interaction.options.getInteger('severity') || 1;

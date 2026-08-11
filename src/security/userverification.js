@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const RiskEngine = require('../utils/RiskEngine');
 const { t } = require('../../locale');
+const { generateNumericCode } = require('./verification-code');
 
 function getPublicOrigin() {
     const candidates = [
@@ -91,6 +92,9 @@ class UserVerification {
     }
 
     async verifyNewMember(member) {
+        if (this.bot.verificationService) {
+            return this.bot.verificationService.handleMemberJoin(member);
+        }
         this.bot.logger?.info(`[Verification] Intake start for ${member.user.username} (${member.id}) in guild ${member.guild.id}`);
         const config = await this.bot.database.getGuildConfig(member.guild.id);
         if (!config?.verification_enabled) {
@@ -244,7 +248,7 @@ class UserVerification {
             mode = risk.riskLevel === 'high' ? 'web' : 'button';
         } else {
             // Standard profile - respect configured verification method
-            let configuredMethod = (config?.verification_method || config?.verification_mode || 'auto').toLowerCase();
+            let configuredMethod = (config?.verification_method || config?.verification_mode || 'button').toLowerCase();
             if (configuredMethod === 'code') configuredMethod = 'button';
             mode = configuredMethod === 'auto' ? this.chooseMode(risk) : configuredMethod;
         }
@@ -330,10 +334,8 @@ class UserVerification {
         // For 'code' mode, generate a 4-6 digit numeric code. Otherwise fallback to hex string.
         let code;
         if (mode === 'code') {
-            const digits = 4 + Math.floor(Math.random() * 3); // 4..6
-            const min = Math.pow(10, digits - 1);
-            const max = Math.pow(10, digits) - 1;
-            code = String(Math.floor(Math.random() * (max - min + 1)) + min);
+            const digits = crypto.randomInt(4, 7);
+            code = generateNumericCode(digits);
         } else {
             code = crypto.randomBytes(3).toString('hex');
         }
@@ -453,7 +455,7 @@ class UserVerification {
         try {
             const cfg = await this.bot.database.getGuildConfig(member.guild.id);
             const logChannelId = cfg.mod_log_channel || cfg.log_channel_id;
-            if (logChannelId) {
+            if (!this.bot.discordLogger && logChannelId) {
                 const logChannel = member.guild.channels.cache.get(logChannelId);
                 if (logChannel) {
                     const logEmbed = new EmbedBuilder()
@@ -477,6 +479,12 @@ class UserVerification {
      * @param {import('discord.js').ModalSubmitInteraction} interaction
      */
     async handleModalSubmit(interaction) {
+        if (this.bot.verificationService) {
+            return this.bot.verificationService.safeReply(
+                interaction,
+                'This legacy verification form has expired. Use the current verification panel.'
+            );
+        }
         try {
             const userId = interaction.user.id;
             const pending = await this.bot.database.get(
@@ -745,6 +753,7 @@ class UserVerification {
     }
 
     async handleDirectMessage(message) {
+        if (this.bot.verificationService) return false;
         const { author } = message;
         this.bot.logger?.info(`[Verification] DM received from ${author.id}: "${message.content}"`);
         const pending = await this.bot.database.get(
@@ -824,7 +833,7 @@ class UserVerification {
         try {
             const cfg = await this.bot.database.getGuildConfig(guild.id);
             const logChannelId = cfg.mod_log_channel || cfg.log_channel_id;
-            if (logChannelId) {
+            if (!this.bot.discordLogger && logChannelId) {
                 const logChannel = guild.channels.cache.get(logChannelId);
                 if (logChannel) {
                     const logEmbed = new EmbedBuilder()
@@ -845,6 +854,13 @@ class UserVerification {
     }
 
     async markVerified(member, reason) {
+        if (this.bot.verificationService) {
+            return this.bot.verificationService.completeVerification(
+                member.guild.id,
+                member.id,
+                reason || 'legacy'
+            );
+        }
         try {
             const config = await this.bot.database.getGuildConfig(member.guild.id);
             // Unified key preference
@@ -868,10 +884,19 @@ class UserVerification {
                 verification_reason: reason
             });
 
+            if (this.bot.discordLogger) {
+                await this.bot.discordLogger.logMember(member.guild, {
+                    event: 'verification_passed',
+                    title: 'Member Verified',
+                    user: member.user,
+                    verification: `Passed via ${reason}`
+                }).catch(() => {});
+            }
+
             // Log verification completion to log_channel
             try {
                 const logChannelId = config.mod_log_channel || config.log_channel_id;
-                if (logChannelId) {
+                if (!this.bot.discordLogger && logChannelId) {
                     const logChannel = member.guild.channels.cache.get(logChannelId);
                     if (logChannel) {
                         const logEmbed = new EmbedBuilder()
@@ -941,6 +966,7 @@ class UserVerification {
 
     // Handle messages in guild verification channel when DM failed or user prefers channel
     async handleGuildChannelMessage(message) {
+        if (this.bot.verificationService) return false;
         try {
             const guildId = message.guild.id;
             this.bot.logger?.info(`[Verification] Channel message received in #${message.channel.name} from ${message.author.id}: "${message.content}"`);
@@ -984,6 +1010,15 @@ class UserVerification {
                 if (updated?.attempts >= this.maxAttempts) {
                     this.bot.logger?.info(`[Verification] User ${message.author.id} locked out after too many attempts in channel #${message.channel.name}`);
                     await this.bot.database.run(`UPDATE verification_queue SET status = 'failed', completed_at = CURRENT_TIMESTAMP WHERE id = ?`, [pending.id]);
+                    if (this.bot.discordLogger) {
+                        await this.bot.discordLogger.logMember(message.guild, {
+                            event: 'verification_failed',
+                            title: 'Verification Failed',
+                            user: message.author,
+                            verification: 'Failed',
+                            risk: 'Maximum verification attempts reached'
+                        }).catch(() => {});
+                    }
                     await message.reply(t(guildLang,'verification.message.lockout'));
                 } else {
                     const remaining = this.maxAttempts - updated.attempts;
@@ -1004,7 +1039,7 @@ class UserVerification {
             try {
                 const cfg = await this.bot.database.getGuildConfig(guildId);
                 const logChannelId = cfg.mod_log_channel || cfg.log_channel_id;
-                if (logChannelId) {
+                if (!this.bot.discordLogger && logChannelId) {
                     const logChannel = message.guild.channels.cache.get(logChannelId);
                     if (logChannel) {
                         const { EmbedBuilder } = require('discord.js');

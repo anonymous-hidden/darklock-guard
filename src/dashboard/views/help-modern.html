@@ -35,8 +35,10 @@
     <script src="/js/premium-gating.js"></script>
     <link rel="stylesheet" href="/css/darklock-fx.css">
     <script src="/js/darklock-fx.js" defer></script>
+    <link rel="stylesheet" href="/css/dashboard-foundation.css">
 </head>
 <body class="solid-black-theme">
+    <a class="dashboard-skip-link" href="#helpMain">Skip to help content</a>
     <!-- Animated Background -->
     <div class="bg-animation">
         <div class="orb orb-1"></div>
@@ -62,15 +64,16 @@
 
             <!-- Server Selector -->
             <div class="server-selector">
-                <div class="server-current" id="serverSelector" onclick="toggleServerDropdown()">
+                <button type="button" class="server-current" id="serverSelector" aria-haspopup="menu"
+                    aria-expanded="false" aria-controls="serverDropdown">
                     <img src="" alt="Server" class="server-icon" id="currentServerIcon" onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">
                     <div class="server-info">
                         <div class="server-name" id="currentServerName">Loading...</div>
                         <div class="server-members" id="currentServerMembers">-- members</div>
                     </div>
-                    <i class="fas fa-chevron-down server-dropdown-icon" id="serverDropdownIcon"></i>
-                </div>
-                <div class="server-dropdown" id="serverDropdown">
+                    <i class="fas fa-chevron-down server-dropdown-icon" id="serverDropdownIcon" aria-hidden="true"></i>
+                </button>
+                <div class="server-dropdown" id="serverDropdown" role="menu" aria-label="Available servers">
                     <div class="server-dropdown-header">Select Server</div>
                     <div class="server-dropdown-list" id="serverList">
                         <div class="server-dropdown-loading">Loading servers...</div>
@@ -178,11 +181,13 @@
                         <div class="user-role" id="userRole">User</div>
                     </div>
                     <div class="user-actions">
-                        <button class="user-action-btn" onclick="if(window.settingsPanel)window.settingsPanel.open()" title="Settings">
-                            <i class="fas fa-cog"></i>
+                        <button type="button" class="user-action-btn" onclick="if(window.settingsPanel)window.settingsPanel.open()"
+                            title="Settings" aria-label="Open dashboard settings">
+                            <i class="fas fa-cog" aria-hidden="true"></i>
                         </button>
-                        <button class="user-action-btn" onclick="logout()" title="Logout">
-                            <i class="fas fa-sign-out-alt"></i>
+                        <button type="button" class="user-action-btn" onclick="logout()" title="Logout"
+                            aria-label="Sign out of DarkLock">
+                            <i class="fas fa-sign-out-alt" aria-hidden="true"></i>
                         </button>
                     </div>
                 </div>
@@ -190,21 +195,22 @@
         </aside>
 
         <!-- Main Content -->
-        <main class="main-content">
+        <main class="main-content" id="helpMain" tabindex="-1">
             <!-- Header -->
             <header class="dashboard-header">
                 <div class="header-title">
-                    <button class="btn btn-ghost" id="menuToggle" onclick="toggleSidebar()">
-                        <i class="fas fa-bars"></i>
+                    <button type="button" class="btn btn-ghost" id="menuToggle" onclick="toggleSidebar()"
+                        aria-label="Toggle dashboard navigation">
+                        <i class="fas fa-bars" aria-hidden="true"></i>
                     </button>
-                    <h1>📚 Help & Documentation</h1>
+                    <h1><i class="fas fa-book-open" aria-hidden="true"></i> Help & Documentation</h1>
                 </div>
                 <div class="header-actions">
-                    <button class="btn btn-secondary" onclick="expandAll()">
+                    <button type="button" class="btn btn-secondary" onclick="expandAll()">
                         <i class="fas fa-expand-alt"></i>
                         Expand All
                     </button>
-                    <button class="btn btn-secondary" onclick="collapseAll()">
+                    <button type="button" class="btn btn-secondary" onclick="collapseAll()">
                         <i class="fas fa-compress-alt"></i>
                         Collapse All
                     </button>
@@ -217,11 +223,29 @@
                 <div class="card" style="margin-bottom: 24px;">
                     <div class="card-body">
                         <div style="position: relative;">
-                            <i class="fas fa-search" style="position: absolute; left: 16px; top: 50%; transform: translateY(-50%); color: var(--text-muted);"></i>
+                            <label class="dl-sr-only" for="searchInput">Search help and commands</label>
+                            <i class="fas fa-search" aria-hidden="true" style="position: absolute; left: 16px; top: 50%; transform: translateY(-50%); color: var(--text-muted);"></i>
                             <input type="text" id="searchInput" placeholder="Search commands, features, or documentation..." style="width: 100%; padding: 12px 16px 12px 48px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 8px; color: var(--text-primary); font-size: 15px;">
+                            <span class="dl-sr-only" id="helpSearchStatus" role="status" aria-live="polite"></span>
                         </div>
                     </div>
                 </div>
+
+                <section class="dashboard-support-card" aria-labelledby="dashboardSupportTitle">
+                    <div>
+                        <span class="dashboard-support-kicker">Need a person?</span>
+                        <h2 id="dashboardSupportTitle">DarkLock support</h2>
+                        <p>Ask the community for setup help, or send the team a reproducible bug report.</p>
+                    </div>
+                    <div class="dashboard-support-actions">
+                        <a class="btn btn-primary" href="https://discord.gg/Vsq9PUTrgb" target="_blank" rel="noopener noreferrer">
+                            <i class="fab fa-discord" aria-hidden="true"></i> Join support server
+                        </a>
+                        <a class="btn btn-secondary" href="/site/bug-reports">
+                            <i class="fas fa-bug" aria-hidden="true"></i> Report a bug
+                        </a>
+                    </div>
+                </section>
 
                 <!-- Core Security Features Section -->
                 <details class="card help-section" open>
@@ -306,7 +330,7 @@
                                 <ul class="feature-list">
                                     <li><strong>Link Scanning:</strong> Checks all URLs against known phishing databases</li>
                                     <li><strong>Pattern Analysis:</strong> Detects suspicious link structures</li>
-                                    <li><strong>Auto-Delete:</strong> Instantly removes dangerous links</li>
+                                    <li><strong>Auto-Delete:</strong> Removes detected dangerous links when configured</li>
                                     <li><strong>User Warnings:</strong> Alerts users about blocked attempts</li>
                                     <li><strong>API Integration:</strong> Optional VirusTotal, URLVoid, Google Safe Browsing</li>
                                 </ul>
@@ -342,18 +366,18 @@
                                     <i class="fas fa-user-check feature-icon"></i>
                                     <h3>Verification System</h3>
                                 </div>
-                                <p>Multi-layer verification to prevent bot accounts and ensure legitimate members.</p>
+                                <p>Configurable member verification with role safety, cooldowns, and staff review.</p>
                                 <ul class="feature-list">
-                                    <li><strong>Captcha Verification:</strong> Solve captcha to gain access</li>
-                                    <li><strong>Button Verification:</strong> Simple click-to-verify system</li>
-                                    <li><strong>Manual Approval:</strong> Staff-reviewed verification for sensitive servers</li>
-                                    <li><strong>Role Assignment:</strong> Automatically grants verified role on success</li>
-                                    <li><strong>DM Verification:</strong> Send verification prompts via direct message</li>
+                                    <li><strong>Button:</strong> One-click verification through the current server panel</li>
+                                    <li><strong>Code:</strong> Short-lived, single-use code delivered by DM and entered in a modal</li>
+                                    <li><strong>Staff approval:</strong> Configured reviewers approve or deny an active request</li>
+                                    <li><strong>Rules:</strong> Members review and accept the configured server rules</li>
+                                    <li><strong>Web:</strong> Uses DarkLock's existing personal-token verification page</li>
                                 </ul>
                                 <div class="feature-commands">
                                     <code>/verification setup</code>
-                                    <code>/verification mode [captcha/button/manual]</code>
-                                    <code>/verification role @role</code>
+                                    <code>/verification panel</code>
+                                    <code>/verification status</code>
                                 </div>
                             </div>
 
@@ -1019,7 +1043,7 @@
 
                             <div class="command-item">
                                 <div class="command-header">
-                                    <code class="command-name">/verified_setup channel|role|message</code>
+                                    <code class="command-name">/verification setup</code>
                                     <span class="badge badge-admin">Admin</span>
                                 </div>
                                 <p class="command-desc">Configure verified onboarding when verification is active</p>
@@ -1143,7 +1167,7 @@
                             <ul class="privacy-list">
                                 <li><strong>Server Data:</strong> Server ID, server name, member count, channel information</li>
                                 <li><strong>User Data:</strong> User ID, username, discriminator, avatar URL, roles</li>
-                                <li><strong>Message Data:</strong> Message content for anti-spam/phishing detection (not permanently stored)</li>
+                                <li><strong>Message Data:</strong> Message content processed by enabled anti-spam and phishing features; related security evidence may be retained under the current policy</li>
                                 <li><strong>Moderation Logs:</strong> Ban/kick/warn records, moderator actions, case notes</li>
                                 <li><strong>Security Incidents:</strong> Join patterns, suspicious activities, threat data</li>
                                 <li><strong>Settings:</strong> Bot configuration, feature toggles, custom settings per server</li>
@@ -1154,7 +1178,7 @@
                             <ul class="privacy-list">
                                 <li><strong>Security Protection:</strong> Detecting raids, spam, phishing, and malicious activity</li>
                                 <li><strong>Moderation:</strong> Tracking warnings, bans, and moderator actions</li>
-                                <li><strong>Analytics:</strong> Server statistics, usage metrics, and activity trends (dashboard only)</li>
+                                <li><strong>Analytics:</strong> Optional server statistics and activity trends when collection is enabled for the server</li>
                                 <li><strong>Bot Functionality:</strong> Welcome messages, verification, leveling, economy features</li>
                                 <li><strong>Support:</strong> Ticket system, AI assistance (if enabled)</li>
                             </ul>
@@ -1164,18 +1188,18 @@
                             <ul class="privacy-list">
                                 <li><strong>Encryption:</strong> Dashboard authentication uses JWT tokens with HTTPS</li>
                                 <li><strong>Access Control:</strong> Role-based permissions ensure only authorized users access data</li>
-                                <li><strong>Local Storage:</strong> Data stored in SQLite database on your server (self-hosted)</li>
-                                <li><strong>No Third-Party Sharing:</strong> Your data is never sold or shared with third parties</li>
-                                <li><strong>Automatic Cleanup:</strong> Old logs and unused data automatically deleted after 90 days</li>
+                                <li><strong>Storage:</strong> Data is stored by the configured DarkLock deployment with access controls around administrative records</li>
+                                <li><strong>Data Sharing:</strong> Personal data is not sold; configured service providers may process limited data needed for their feature</li>
+                                <li><strong>Retention:</strong> Retention varies by record type and deployment policy; consult the current privacy policy for details</li>
                             </ul>
 
                             <h3><i class="fas fa-user-times"></i> Data Deletion</h3>
                             <p>You have full control over your data:</p>
                             <ul class="privacy-list">
-                                <li><strong>Remove Bot:</strong> Kicking the bot deletes all server data within 48 hours</li>
-                                <li><strong>Manual Request:</strong> Contact bot administrator to request immediate data deletion</li>
+                                <li><strong>Remove Bot:</strong> Removing the bot stops new guild processing; existing records follow the applicable retention and deletion policy</li>
+                                <li><strong>Manual Request:</strong> Contact the service operator to submit a data access or deletion request</li>
                                 <li><strong>User Data:</strong> Individual users can request deletion of their personal data</li>
-                                <li><strong>Export Data:</strong> Server admins can export all data via dashboard backup feature</li>
+                                <li><strong>Export Data:</strong> Available exports depend on the enabled feature and the requester's permissions</li>
                             </ul>
 
                             <h3><i class="fas fa-code"></i> Third-Party Services</h3>
@@ -1183,16 +1207,16 @@
                             <ul class="privacy-list">
                                 <li><strong>VirusTotal:</strong> Link scanning for phishing detection - URLs checked against VirusTotal database</li>
                                 <li><strong>Google Safe Browsing:</strong> Additional phishing protection - URLs verified with Google</li>
-                                <li><strong>Stripe:</strong> Payment processing for premium features - handles payment data securely (never stored by bot)</li>
+                                <li><strong>Stripe:</strong> Payment processing for premium features; card details are handled by Stripe while DarkLock stores the references needed to track entitlements</li>
                             </ul>
-                            <p><strong>Note:</strong> All third-party integrations are optional and can be disabled. Review each service's privacy policy before enabling.</p>
+                            <p><strong>Note:</strong> Integration availability and configuration vary. Review each provider's privacy terms before enabling a feature that uses it.</p>
 
-                            <h3><i class="fas fa-balance-scale"></i> Legal Compliance</h3>
+                            <h3><i class="fas fa-balance-scale"></i> Data Rights & Platform Rules</h3>
                             <ul class="privacy-list">
-                                <li><strong>GDPR Compliant:</strong> Users in EU have right to access, rectify, and delete their data</li>
-                                <li><strong>COPPA Compliant:</strong> No collection of data from users under 13</li>
-                                <li><strong>Discord ToS:</strong> Fully compliant with Discord's Terms of Service and Developer Terms</li>
-                                <li><strong>Data Retention:</strong> Moderation logs kept for 90 days, security logs for 30 days</li>
+                                <li><strong>Data Rights:</strong> Depending on location, users may have rights to request access, correction, export, or deletion</li>
+                                <li><strong>Age Requirements:</strong> Users must meet Discord's minimum age and any requirements in their jurisdiction</li>
+                                <li><strong>Discord Rules:</strong> DarkLock is designed to operate within Discord's platform and developer rules</li>
+                                <li><strong>Data Retention:</strong> Published policy and deployment settings determine how long each record type is kept</li>
                             </ul>
 
                             <h3><i class="fas fa-envelope"></i> Contact & Questions</h3>
@@ -1200,13 +1224,12 @@
                             <ul class="privacy-list">
                                 <li><strong>Email:</strong> Contact server administrator or bot developer</li>
                                 <li><strong>Discord Support:</strong> Join bot support server for assistance</li>
-                                <li><strong>Data Requests:</strong> Response within 30 days per GDPR requirements</li>
+                                <li><strong>Data Requests:</strong> Requests are handled through the contact process in the current privacy policy</li>
                             </ul>
 
                             <div class="privacy-update">
-                                <p><strong>Last Updated:</strong> December 19, 2025</p>
-                                <p><strong>Version:</strong> 1.0.0</p>
-                                <p><em>We reserve the right to update this privacy policy. Major changes will be announced in bot updates.</em></p>
+                                <p><strong>Official policy:</strong> <a href="/site/privacy">Read the current DarkLock privacy policy</a>.</p>
+                                <p><em>This help summary does not replace the published policy.</em></p>
                             </div>
                         </div>
                     </div>
@@ -1542,6 +1565,16 @@
         let userGuilds = [];
 
         document.addEventListener('DOMContentLoaded', async () => {
+            document.getElementById('serverSelector')?.addEventListener('click', event => {
+                event.stopPropagation();
+                toggleServerDropdown();
+            });
+            document.getElementById('serverDropdown')?.addEventListener('keydown', event => {
+                if (event.key !== 'Escape') return;
+                event.preventDefault();
+                closeServerDropdown();
+                document.getElementById('serverSelector')?.focus();
+            });
             await loadUserData();
             await loadUserServers();
         });
@@ -1563,14 +1596,13 @@
                     document.getElementById('userName').textContent = data.user.globalName || data.user.username || 'User';
                     document.getElementById('userRole').textContent = data.user.role || 'User';
                     
-                    if (data.user.avatar) {
-                        document.getElementById('userAvatar').src = `https://cdn.discordapp.com/avatars/${data.user.userId || data.user.id}/${data.user.avatar}.png?size=64`;
-                    } else {
-                        document.getElementById('userAvatar').src = 'https://cdn.discordapp.com/embed/avatars/0.png';
-                    }
+                    const userId = String(data.user.userId || data.user.id || '');
+                    const avatar = typeof data.user.avatar === 'string' ? data.user.avatar : '';
+                    document.getElementById('userAvatar').src = /^\d+$/.test(userId) && /^[a-zA-Z0-9_]+$/.test(avatar)
+                        ? `https://cdn.discordapp.com/avatars/${userId}/${avatar}.png?size=64`
+                        : 'https://cdn.discordapp.com/embed/avatars/0.png';
                 }
-            } catch (error) {
-                console.error('Error loading user data:', error);
+            } catch (_) {
                 // Show guest view instead of redirecting
                 document.getElementById('userName').textContent = 'Guest';
                 document.getElementById('userRole').textContent = 'Visitor';
@@ -1583,12 +1615,13 @@
             try {
                 const response = await fetch('/api/servers/list', { credentials: 'include' });
                 if (!response.ok) {
-                    console.error('Failed to load servers:', response.status);
+                    userGuilds = [];
+                    renderServerDropdown('Servers could not be loaded.');
                     return;
                 }
                 
                 const data = await response.json();
-                userGuilds = data.servers || [];
+                userGuilds = Array.isArray(data.servers) ? data.servers : [];
                 
                 const selectedGuildId = localStorage.getItem('selectedGuildId');
                 if (selectedGuildId && userGuilds.find(g => g.id === selectedGuildId)) {
@@ -1599,8 +1632,9 @@
                 }
                 
                 renderServerDropdown();
-            } catch (error) {
-                console.error('Error loading servers:', error);
+            } catch (_) {
+                userGuilds = [];
+                renderServerDropdown('Servers could not be loaded.');
             }
         }
 
@@ -1612,41 +1646,74 @@
             document.getElementById('currentServerName').textContent = guild.name;
             document.getElementById('currentServerMembers').textContent = `${guild.memberCount || 0} members`;
             
-            // Use icon from server data (already formatted URL) or construct it
-            const iconUrl = guild.icon && guild.icon.startsWith('http') 
-                ? guild.icon
-                : guild.icon 
-                    ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=64`
-                    : 'https://cdn.discordapp.com/embed/avatars/0.png';
-            document.getElementById('currentServerIcon').src = iconUrl;
+            document.getElementById('currentServerIcon').src = resolveGuildIcon(guild);
+        }
+
+        function resolveGuildIcon(guild) {
+            const fallback = 'https://cdn.discordapp.com/embed/avatars/0.png';
+            const guildId = String(guild?.id || '');
+            const iconValue = typeof guild?.icon === 'string' ? guild.icon : '';
+            if (/^\d+$/.test(guildId) && /^[a-zA-Z0-9_]+$/.test(iconValue)) {
+                return `https://cdn.discordapp.com/icons/${guildId}/${iconValue}.png?size=64`;
+            }
+            if (iconValue.startsWith('https://')) {
+                try {
+                    const parsed = new URL(iconValue);
+                    if (['cdn.discordapp.com', 'media.discordapp.net'].includes(parsed.hostname)) {
+                        return parsed.toString();
+                    }
+                } catch (_) { /* Invalid remote icon URLs use the fallback image. */ }
+            }
+            return fallback;
         }
 
         // Render server dropdown
-        function renderServerDropdown() {
+        function renderServerDropdown(emptyMessage = 'No servers found') {
             const listEl = document.getElementById('serverList');
+            if (!listEl) return;
             if (!userGuilds.length) {
-                listEl.innerHTML = '<div class="server-dropdown-empty">No servers found</div>';
+                const empty = document.createElement('div');
+                empty.className = 'server-dropdown-empty';
+                empty.textContent = emptyMessage;
+                listEl.replaceChildren(empty);
                 return;
             }
             
-            listEl.innerHTML = userGuilds.map(guild => {
-                // Use icon from server data (already formatted URL) or construct it
-                const iconUrl = guild.icon && guild.icon.startsWith('http') 
-                    ? guild.icon
-                    : guild.icon 
-                        ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=64`
-                        : 'https://cdn.discordapp.com/embed/avatars/0.png';
-                    
-                return `
-                    <div class="server-dropdown-item" onclick="selectServer('${guild.id}')">
-                        <img src="${iconUrl}" alt="${guild.name}" class="server-dropdown-img" onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">
-                        <div class="server-dropdown-info">
-                            <div class="server-dropdown-name">${guild.name}</div>
-                            <div class="server-dropdown-members">${guild.memberCount || 0} members</div>
-                        </div>
-                    </div>
-                `;
-            }).join('');
+            const selectedGuildId = localStorage.getItem('selectedGuildId');
+            const options = userGuilds.map(guild => {
+                const guildId = String(guild.id || '');
+                const isActive = guildId === String(selectedGuildId || '');
+                const option = document.createElement('button');
+                option.type = 'button';
+                option.disabled = !guildId;
+                option.className = `server-dropdown-item${isActive ? ' active' : ''}`;
+                option.setAttribute('role', 'menuitemradio');
+                option.setAttribute('aria-checked', String(isActive));
+
+                const icon = document.createElement('img');
+                icon.src = resolveGuildIcon(guild);
+                icon.alt = '';
+                icon.className = 'server-dropdown-img';
+                icon.addEventListener('error', () => {
+                    icon.src = 'https://cdn.discordapp.com/embed/avatars/0.png';
+                }, { once: true });
+                const info = document.createElement('span');
+                info.className = 'server-dropdown-info';
+                const name = document.createElement('span');
+                name.className = 'server-dropdown-name';
+                name.textContent = guild.name || 'Unnamed server';
+                const members = document.createElement('span');
+                members.className = 'server-dropdown-members';
+                members.textContent = `${Number(guild.memberCount) || 0} members`;
+                info.append(name, members);
+                option.append(icon, info);
+                option.addEventListener('click', event => {
+                    event.stopPropagation();
+                    selectServer(guildId);
+                });
+                return option;
+            });
+            listEl.replaceChildren(...options);
         }
 
         // Toggle server dropdown
@@ -1654,27 +1721,34 @@
             serverDropdownOpen = !serverDropdownOpen;
             const dropdown = document.getElementById('serverDropdown');
             const icon = document.getElementById('serverDropdownIcon');
+            const trigger = document.getElementById('serverSelector');
+            if (!dropdown || !trigger) return;
             
             if (serverDropdownOpen) {
-                dropdown.style.display = 'block';
-                icon.style.transform = 'rotate(180deg)';
+                dropdown.classList.add('open');
+                icon?.classList.add('rotated');
+                trigger.setAttribute('aria-expanded', 'true');
+                requestAnimationFrame(() => dropdown.querySelector('button')?.focus());
             } else {
-                dropdown.style.display = 'none';
-                icon.style.transform = 'rotate(0deg)';
+                dropdown.classList.remove('open');
+                icon?.classList.remove('rotated');
+                trigger.setAttribute('aria-expanded', 'false');
             }
         }
 
         // Close server dropdown
         function closeServerDropdown() {
             serverDropdownOpen = false;
-            document.getElementById('serverDropdown').style.display = 'none';
-            document.getElementById('serverDropdownIcon').style.transform = 'rotate(0deg)';
+            document.getElementById('serverDropdown')?.classList.remove('open');
+            document.getElementById('serverDropdownIcon')?.classList.remove('rotated');
+            document.getElementById('serverSelector')?.setAttribute('aria-expanded', 'false');
         }
 
         // Select server
         function selectServer(guildId) {
             localStorage.setItem('selectedGuildId', guildId);
             updateCurrentServerDisplay(guildId);
+            renderServerDropdown();
             closeServerDropdown();
         }
 
@@ -1685,8 +1759,7 @@
 
         // Logout
         function logout() {
-            localStorage.clear();
-            window.location.href = '/logout';
+            window.location.href = '/auth/logout';
         }
 
         // Expand/collapse all
@@ -1705,25 +1778,34 @@
         searchInput.addEventListener('input', (e) => {
             clearTimeout(searchTimeout);
             searchTimeout = setTimeout(() => {
-                const term = e.target.value.toLowerCase();
+                const term = e.target.value.trim().toLowerCase();
                 const sections = document.querySelectorAll('.help-section');
+                const status = document.getElementById('helpSearchStatus');
                 
                 if (term === '') {
                     sections.forEach(section => {
                         section.style.display = 'block';
                     });
+                    if (status) status.textContent = `Showing all ${sections.length} help sections.`;
                     return;
                 }
 
+                let matches = 0;
                 sections.forEach(section => {
                     const content = section.textContent.toLowerCase();
                     if (content.includes(term)) {
                         section.style.display = 'block';
                         section.open = true;
+                        matches += 1;
                     } else {
                         section.style.display = 'none';
                     }
                 });
+                if (status) {
+                    status.textContent = matches === 1
+                        ? '1 help section matches your search.'
+                        : `${matches} help sections match your search.`;
+                }
             }, 300);
         });
 

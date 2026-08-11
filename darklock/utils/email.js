@@ -383,7 +383,7 @@ class EmailService {
             from: this.getFromAddress(),
             to: email,
             subject: `Darklock Platform Update: v${update.version} - ${update.title}`,
-            html: this.generateUpdateEmailHTML(username, update, updateTypeLabel)
+            html: this.generateUpdateEmailHTML(email, username, update, updateTypeLabel)
         };
 
         try {
@@ -398,7 +398,7 @@ class EmailService {
     /**
      * Generate update notification email HTML
      */
-    generateUpdateEmailHTML(username, update, updateTypeLabel) {
+    generateUpdateEmailHTML(email, username, update, updateTypeLabel) {
         const updateUrl = `${this.getBaseUrl()}/platform/update`;
         
         return `

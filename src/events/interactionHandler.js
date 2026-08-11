@@ -1,5 +1,6 @@
 const { EmbedBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder } = require('discord.js');
 const verificationButtons = require('./guildMemberAdd-verification');
+const { generateAlphanumericCode } = require('../security/verification-code');
 
 function getPublicOrigin() {
     const candidates = [
@@ -27,6 +28,11 @@ module.exports = {
     async execute(interaction, bot) {
         // Handle dynamic verification button (verify_<memberId>) from VerificationSystem
         if (interaction.isButton() && interaction.customId.match(/^verify_[0-9]+$/)) {
+            return interaction.reply({
+                content: 'This legacy verification button has expired. Use the current verification panel.',
+                ephemeral: true
+            });
+            /* Legacy implementation retained below for migration reference only. */
             try {
                 const memberId = interaction.customId.replace('verify_', '');
                 
@@ -239,7 +245,7 @@ module.exports = {
         }
 
         // Handle verification staff buttons (approve/deny)
-        if (interaction.isButton() && (interaction.customId.startsWith('verify_allow_') || interaction.customId.startsWith('verify_deny_'))) {
+        if (interaction.isButton() && (interaction.customId.startsWith('darklock_verify_staff_') || interaction.customId.startsWith('verify_allow_') || interaction.customId.startsWith('verify_deny_'))) {
             // delegate to guildMemberAdd-verification handler which contains permission checks
             try {
                 await verificationButtons.handleVerificationButtons(interaction, bot);
@@ -250,7 +256,13 @@ module.exports = {
         }
 
         // Handle main verification button in verification channel
-        if (interaction.isButton() && (interaction.customId === 'verify_button' || interaction.customId.startsWith('verify_method_'))) {
+        if (interaction.isButton() && (interaction.customId === 'darklock_verify_start' || interaction.customId === 'darklock_verify_channel' || interaction.customId === 'verify_button' || interaction.customId.startsWith('verify_method_'))) {
+            if (bot.verificationService) {
+                await bot.verificationService.handleVerifyButton(interaction);
+                return;
+            }
+            return interaction.reply({ content: 'Verification is temporarily unavailable.', ephemeral: true });
+            /* Legacy implementation retained below for migration reference only. */
             try {
                 const guildId = interaction.guild.id;
                 const member = interaction.member;
@@ -302,11 +314,7 @@ module.exports = {
                     if (!pending) {
                         // Generate and send a new captcha code
                         const crypto = require('crypto');
-                        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-                        let captchaCode = '';
-                        for (let i = 0; i < 6; i++) {
-                            captchaCode += chars.charAt(Math.floor(Math.random() * chars.length));
-                        }
+                        const captchaCode = generateAlphanumericCode(6);
                         const codeHash = crypto.createHash('sha256').update(captchaCode.toLowerCase()).digest('hex');
                         const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
@@ -431,6 +439,11 @@ module.exports = {
 
         // Handle user verification button (direct verify; code flow deprecated)
         if (interaction.isButton() && interaction.customId.startsWith('verify_user_')) {
+            return interaction.reply({
+                content: 'This legacy verification button has expired. Use the current verification panel.',
+                ephemeral: true
+            });
+            /* Legacy implementation retained below for migration reference only. */
             try {
                 const parts = interaction.customId.split('_'); // verify_user_<guildId>_<userId>
                 if (parts.length < 4) {
@@ -469,8 +482,19 @@ module.exports = {
             }
         }
 
+        if (interaction.isButton() && (interaction.customId?.startsWith('darklock_verify_rules_') || interaction.customId?.startsWith('verify_rules_')) && bot.verificationService) {
+            await bot.verificationService.handleRulesAction(interaction);
+            return;
+        }
+
         // Handle modal submissions (verification code)
+        if (interaction.isModalSubmit() && (interaction.customId?.startsWith('darklock_verify_code_') || interaction.customId?.startsWith('verify_code_modal_')) && bot.verificationService) {
+            await bot.verificationService.handleCodeModalSubmit(interaction);
+            return;
+        }
         if (interaction.isModalSubmit() && interaction.customId && interaction.customId.startsWith('verify_modal_')) {
+            return interaction.reply({ content: 'This legacy verification form has expired. Use the current verification panel.', ephemeral: true });
+            /* Legacy implementation retained below for migration reference only. */
             try {
                 if (bot && bot.userVerification && typeof bot.userVerification.handleModalSubmit === 'function') {
                     await bot.userVerification.handleModalSubmit(interaction);

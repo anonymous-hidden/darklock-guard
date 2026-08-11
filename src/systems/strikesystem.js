@@ -315,7 +315,7 @@ class StrikeSystem {
         }
 
         // Log strike
-        await this.logStrike(guildId, userId, moderatorId, points, options.reason, totals.active_points, actionTaken, config);
+        await this.logStrike(guildId, userId, moderatorId, points, options.reason, totals.active_points, actionTaken, config, strikeId);
 
         return { 
             strikeId, 
@@ -397,22 +397,47 @@ class StrikeSystem {
 
     // Remove strike
     async removeStrike(strikeId, removedBy, reason = null) {
-        return new Promise((resolve, reject) => {
+        const strike = await new Promise((resolve, reject) => {
+            this.db.get(
+                'SELECT * FROM user_strikes WHERE id = ?',
+                [strikeId],
+                (err, row) => {
+                    if (err) reject(err);
+                    else resolve(row || null);
+                }
+            );
+        });
+
+        if (!strike || strike.removed) return false;
+
+        const removed = await new Promise((resolve, reject) => {
             this.db.run(
                 `UPDATE user_strikes SET removed = 1, removed_by = ?, removed_at = CURRENT_TIMESTAMP, removed_reason = ?
                  WHERE id = ? AND removed = 0`,
                 [removedBy, reason, strikeId],
-                async function(err) {
+                function(err) {
                     if (err) reject(err);
-                    else if (this.changes > 0) {
-                        // Get strike info to update totals
-                        resolve(true);
-                    } else {
-                        resolve(false);
-                    }
+                    else resolve(this.changes > 0);
                 }
             );
         });
+
+        if (!removed) return false;
+
+        await this.updateUserTotals(strike.guild_id, strike.user_id);
+        const guild = await this.bot.client.guilds.fetch(strike.guild_id).catch(() => null);
+        if (guild && this.bot.discordLogger) {
+            await this.bot.discordLogger.logModeration(guild, {
+                action: 'strike_removed',
+                targetId: strike.user_id,
+                moderatorId: removedBy,
+                reason,
+                caseId: strikeId,
+                details: `${strike.points} strike point(s) removed`
+            });
+        }
+
+        return true;
     }
 
     // Clear all strikes for user
@@ -430,6 +455,18 @@ class StrikeSystem {
         });
 
         await this.updateUserTotals(guildId, userId);
+
+        const guild = await this.bot.client.guilds.fetch(guildId).catch(() => null);
+        if (result > 0 && guild && this.bot.discordLogger) {
+            await this.bot.discordLogger.logModeration(guild, {
+                action: 'strikes_cleared',
+                targetId: userId,
+                moderatorId: removedBy,
+                reason,
+                details: `${result} active strike(s) cleared`
+            });
+        }
+
         return result;
     }
 
@@ -523,11 +560,23 @@ class StrikeSystem {
     }
 
     // Log strike to channel
-    async logStrike(guildId, userId, moderatorId, points, reason, totalPoints, actionTaken, config) {
-        if (!config?.log_channel_id) return;
-
+    async logStrike(guildId, userId, moderatorId, points, reason, totalPoints, actionTaken, config, strikeId) {
         const guild = await this.bot.client.guilds.fetch(guildId).catch(() => null);
         if (!guild) return;
+
+        if (this.bot.discordLogger) {
+            await this.bot.discordLogger.logModeration(guild, {
+                action: 'strike_added',
+                targetId: userId,
+                moderatorId,
+                reason,
+                caseId: strikeId,
+                details: `${points} point(s) added; ${totalPoints} total${actionTaken ? `; automatic action: ${actionTaken}` : ''}`
+            });
+            return;
+        }
+
+        if (!config?.log_channel_id) return;
 
         const channel = await guild.channels.fetch(config.log_channel_id).catch(() => null);
         if (!channel) return;

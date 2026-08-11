@@ -27,12 +27,8 @@ module.exports = {
                 if (raidResult && raidResult.isRaid) return;
             }
 
-            // User verification via join queue (raid-safe)
-            if (bot.joinQueue) {
-                bot.joinQueue.enqueueJoin(member);
-            } else if (bot.userVerification && typeof bot.userVerification.verifyNewMember === 'function') {
-                await bot.userVerification.verifyNewMember(member);
-            }
+            // VerificationService is the single verification intake path.
+            if (bot.verificationService) await bot.verificationService.handleMemberJoin(member);
 
             // Log join
             if (bot.database) {
@@ -49,9 +45,6 @@ module.exports = {
             }
             
             // Security Manager join check
-            if (bot.securityManager) {
-                await bot.securityManager.handleMemberJoin(member);
-            }
             
             // Invite tracking
             if (bot.inviteTracker) {
